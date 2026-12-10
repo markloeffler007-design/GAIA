@@ -17,6 +17,33 @@ Der lokale Beispielpfad erkennt die angegebene Frageform mit variablem Jahr. Er 
 
 ## Installation und Konfiguration
 
+### Windows PowerShell
+
+Im Repository-Verzeichnis ausführen. Die folgenden Befehle verwenden den Python-Interpreter der virtuellen Umgebung direkt.
+
+```powershell
+if (!(Test-Path .\.venv\Scripts\python.exe)) { python -m venv .venv }
+.\.venv\Scripts\python.exe -m pip install '.[dataset,documents]'
+if (!(Test-Path .\config.toml)) { Copy-Item .\config.example.toml .\config.toml }
+```
+
+Der synthetische Score lässt sich sofort ohne Schlüssel abrufen. Für jeden Lauf ein neues Ausgabeverzeichnis wählen.
+
+```powershell
+.\.venv\Scripts\python.exe -m tests.test_runner --out runs/demo-01
+(Get-Content -Raw -Encoding UTF8 .\runs\demo-01\report.json | ConvertFrom-Json).agent.scores.all
+```
+
+Für die echte GAIA-Validierung nach Einrichtung der unten beschriebenen Zugänge:
+
+```powershell
+.\.venv\Scripts\python.exe -m gaia_agent --config config.toml validate --level 1 --limit 3 --out runs/gaia-01
+```
+
+Wer die Umgebung für die aktuelle PowerShell-Sitzung aktivieren möchte, verwendet `.\.venv\Scripts\Activate.ps1`. Danach genügt `python` als Befehlsname.
+
+### Linux und macOS
+
 ```bash
 python -m venv .venv
 . .venv/bin/activate
