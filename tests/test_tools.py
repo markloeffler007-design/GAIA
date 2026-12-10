@@ -48,7 +48,7 @@ class Tools(unittest.TestCase):
         self.assertEqual(b.call("text",{})["text"],"own material")
         with self.assertRaises(TypeError):
             b.call("text",{"path":"metadata.jsonl"})
-        for tool in ["read_file","shell","list_files","open_source"]:
+        for tool in ["read_file","shell","list_files"]:
             with self.assertRaises(ValueError):
                 b.call(tool,{})
         with self.assertRaises(ValueError):

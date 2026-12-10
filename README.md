@@ -53,7 +53,15 @@ cp config.example.toml config.toml
 
 Modellname, Modellversion, Endpunkt, Schlüsselvariable und Budgettarife stehen in `config.toml`. Der Adapter verwendet OpenAI-kompatible Chat Completions. Ein lokaler Server kann z. B. unter `http://127.0.0.1:8000/v1` laufen. Dafür den tatsächlich geladenen Modellnamen sowie bei schlüssellosem Betrieb `key_env = ""` eintragen. Das Feld `token_parameter` unterstützt `max_completion_tokens` und `max_tokens`. Das Beispiel für einen gehosteten Endpunkt liest `OPENAI_API_KEY` aus der Umgebung.
 
-Für Webrecherche liest die Konfiguration `BRAVE_API_KEY`. Die Fachdomains lassen sich vor einem Lauf in `source_domains` festlegen. Text, CSV und Python-Arithmetik sind eingebaut. PDF, Bilder und XLSX verwenden das Extra `documents`. OCR benötigt zusätzlich die ausführbare Datei `tesseract` mit dem konfigurierten Sprachpaket. Für deutsche OCR z. B. `ocr_language = "deu+eng"` und beide Sprachpakete installieren.
+### Websuche
+
+Standardmäßig nutzt der Agent die öffentliche MediaWiki-Suche der englischen Wikipedia. Dafür brauchst du keinen API-Schlüssel. In einer vorhandenen Konfiguration kannst du `search_provider = "wikipedia"` setzen. Mit `wikipedia_language = "de"` wechselst du zur deutschsprachigen Wikipedia. Der Agent liest die gefundenen Artikel selbst und protokolliert die verwendeten Passagen. Für diesen Modus muss die Wikipedia-Domain in `source_domains` erlaubt sein. [MediaWiki-Suche](https://www.mediawiki.org/wiki/API:Search)
+
+Für eine breitere, schlüssellose Websuche kannst du eine eigene SearXNG-Instanz verwenden. Setze `search_provider = "searxng"` und `searxng_url = "http://127.0.0.1:8080"` auf die Basisadresse deiner laufenden Instanz. Aktiviere in deren `settings.yml` unter `search.formats` den Eintrag `json`. SearXNG fragt seine konfigurierten Suchmaschinen über das Internet ab. Die SearXNG-Software selbst erhebt keine Gebühr pro Anfrage. [SearXNG-Installation](https://docs.searxng.org/admin/installation-docker.html) · [SearXNG-Such-API](https://docs.searxng.org/dev/search_api.html)
+
+Optional bleibt Brave mit `search_provider = "brave"` und `BRAVE_API_KEY` verfügbar. Für einen Offline-Lauf setzt du `search_provider = "none"` und verwendest einen lokalen Datensatz-Snapshot. Die Fachdomains lassen sich vor einem Lauf in `source_domains` festlegen. Das Manifest protokolliert den Suchanbieter und ob Webwerkzeuge konfiguriert sind.
+
+Text, CSV und Python-Arithmetik sind eingebaut. PDF, Bilder und XLSX verwenden das Extra `documents`. OCR benötigt zusätzlich die ausführbare Datei `tesseract` mit dem konfigurierten Sprachpaket. Für deutsche OCR z. B. `ocr_language = "deu+eng"` und beide Sprachpakete installieren.
 
 Für semantische Bildfragen `pip install '.[vision]'` ausführen und `vision_dir` auf lokale BLIP-VQA-Gewichte samt Processor setzen. Für Sprache `pip install '.[audio]'` ausführen und `whisper_dir` auf ein lokales CTranslate2-Whisper-Modell setzen. Beide Werkzeuge laden ihre Gewichte aus dem konfigurierten Verzeichnis. Die Startprüfung erfasst verfügbare Module, Programme, OCR-Sprachen und Modellkonfiguration. Remote-Zugang und tatsächliches Laden der optionalen Gewichte werden beim ersten Aufruf geprüft.
 

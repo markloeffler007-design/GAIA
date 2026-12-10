@@ -76,6 +76,10 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
     model.available_tools = tuple(box.methods)
     initial = {"question": task.question, "attachment_type": task.suffix or None,
                "tools": box.catalog(), "source_domains": config.source_domains}
+    if "search" in box.methods:
+        initial["search_provider"] = config.search_provider
+        if config.search_provider == "wikipedia":
+            initial["search_scope"] = f"Only {config.wikipedia_host}; use article names and topic keywords."
     messages = [{"role": "system", "content": prompt("agent")},
                 {"role": "user", "content": json.dumps(initial, ensure_ascii=False)}]
     observations = {}

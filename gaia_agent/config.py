@@ -1,5 +1,6 @@
 import math
 import os
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,9 @@ class Config:
     max_usd: float = 0.10
     input_usd_per_million: float = 1.0
     output_usd_per_million: float = 4.0
+    search_provider: str = "wikipedia"
+    wikipedia_language: str = "en"
+    searxng_url: str = "http://127.0.0.1:8080"
     search_key_env: str = "BRAVE_API_KEY"
     source_domains: tuple = ("wikipedia.org", "wikimedia.org", "nasa.gov", "loc.gov", "noaa.gov",
                              "britannica.com", "olympics.com", "eurostat.ec.europa.eu", "who.int")
@@ -50,6 +54,32 @@ class Config:
         if not isinstance(self.source_domains, (tuple, list)) or not all(
                 isinstance(s, str) and "." in s for s in self.source_domains):
             raise ValueError("source_domains muss eine Liste von Domains sein")
+
+        if self.search_provider not in {"wikipedia", "searxng", "brave", "none"}:
+            raise ValueError("search_provider muss wikipedia, searxng, brave oder none sein")
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", self.wikipedia_language):
+            raise ValueError("Ungültige Wikipedia-Sprache")
+        if self.search_provider == "searxng":
+            url = urlsplit(self.searxng_url)
+            local = url.hostname in {"127.0.0.1", "localhost", "::1"}
+            if not (url.scheme == "https" or (url.scheme == "http" and local)) or (
+                    not url.hostname or url.username or url.password or url.query or url.fragment):
+                raise ValueError("searxng_url braucht HTTPS oder lokales HTTP ohne Zugangsdaten")
+            _ = url.port
+
+    @property
+    def wikipedia_host(self):
+        return self.wikipedia_language + ".wikipedia.org"
+
+    def search_configured(self):
+        if not self.source_domains or self.search_provider == "none":
+            return False
+        if self.search_provider == "wikipedia":
+            return any(self.wikipedia_host == d or self.wikipedia_host.endswith("." + d)
+                       for d in self.source_domains)
+        if self.search_provider == "brave":
+            return bool(os.getenv(self.search_key_env))
+        return True
 
     def model_ready(self):
         return not self.key_env or bool(os.getenv(self.key_env))

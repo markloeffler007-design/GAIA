@@ -4,6 +4,11 @@ endpoint = "https://api.openai.com/v1"
 model = "gpt-4o-mini-2024-07-18"
 token_parameter = "max_completion_tokens" # alternativ max_tokens
 key_env = "OPENAI_API_KEY"
+# wikipedia: ohne Schlüssel; searxng: eigene Instanz; none: keine Websuche.
+search_provider = "wikipedia"
+wikipedia_language = "en"
+searxng_url = "http://127.0.0.1:8080"
+# Nur für search_provider = "brave".
 search_key_env = "BRAVE_API_KEY"
 max_steps = 12
 seconds = 120

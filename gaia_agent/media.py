@@ -1,5 +1,4 @@
 import io
-import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -30,7 +29,7 @@ def inspect_capabilities(config):
                   and ready_modules("transformers", "torch", "PIL.Image"))
     audio = bool(config.whisper_dir and Path(config.whisper_dir, "model.bin").is_file()
                  and ready_modules("faster_whisper"))
-    web_configured = bool(os.getenv(config.search_key_env) and config.source_domains)
+    web_configured = config.search_configured()
     return {"text": True, "table_csv": True, "table_xlsx": ready_modules("openpyxl"),
             "python": True, "pdf": pdf, "image": image,
             "ocr": image and all(lang in langs for lang in config.ocr_language.split("+")),
