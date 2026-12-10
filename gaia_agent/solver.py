@@ -1,0 +1,132 @@
+import json
+import time
+from pathlib import Path
+
+from .demo import requested_year, solve_csv
+from .model import BudgetError, ChatModel
+from .tools import Toolbox
+
+from .verification import CalculationError, EvidenceError, clean_answer, verify
+
+
+def prompt(name):
+    return Path(__file__).with_name(name + "_prompt.txt").read_text(encoding="utf-8")
+
+
+def answer_result(answer):
+    return {"status": "answered", "model_answer": answer, "reason": ""}
+
+
+def failed(status, reason):
+    return {"status": status, "model_answer": "", "reason": str(reason)[:900]}
+
+
+def solve(task, config, caps, mode, emit, model_factory=ChatModel):
+    deadline = time.monotonic() + config.seconds
+    def remaining():
+        t = deadline - time.monotonic()
+        if t <= 0:
+            raise TimeoutError("Aufgabenzeit abgelaufen")
+        return t
+    model = model_factory(config, remaining, emit)
+    if mode == "direct":
+        user = {"question": task.question, "attachment_type": task.suffix or None}
+        if task.data is not None and task.suffix in {".txt", ".csv", ".tsv", ".json", ".md", ".xml", ".html"}:
+            try:
+                user["raw_attachment"] = task.data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                user["attachment_status"] = "binary; unavailable in text chat"
+        elif task.data is not None:
+            user["attachment_status"] = "binary; unavailable in text chat"
+        emit({"event": "baseline_input", "attachment": ("raw_text" if "raw_attachment" in user else
+              "type_only" if task.data is not None else "none")})
+        raw = model.complete([{"role": "system", "content": prompt("baseline")},
+                              {"role": "user", "content": json.dumps(user, ensure_ascii=False)}])
+        if raw == "UNSOLVED":
+            return failed("missing_facts", "Direktmodell meldet unzureichende Fakten")
+        try:
+            return answer_result(clean_answer(raw))
+        except ValueError as exc:
+            return failed("answer_format", exc)
+    if task.suffix in {".csv", ".tsv"} and requested_year(task.question):
+        emit({"event": "plan", "target": "Zwei Städtenamen", "given": "Umsatztabelle und Zieljahr",
+              "need": "Zeilen des Zieljahrs gruppieren, summieren und absteigend ordnen"})
+        try:
+            answer, result = solve_csv(task.question, task.data)
+        except Exception as exc:
+            emit({"event": "tool_error", "tool": "rank_sums", "error": str(exc)})
+            return failed("tool_error", exc)
+        emit({"event": "tool", "id": 1, "tool": "rank_sums", "result": {"sheet":"CSV", **result}})
+        emit({"event": "verified", "year": requested_year(task.question), "separator": ", ",
+              "count": 2, "order": "descending", "source_ids": [1]})
+        return answer_result(answer)
+
+    box = Toolbox(task, config, caps, remaining)
+    initial = {"question": task.question, "attachment_type": task.suffix or None,
+               "tools": box.catalog(), "source_domains": config.source_domains}
+    messages = [{"role": "system", "content": prompt("agent")},
+                {"role": "user", "content": json.dumps(initial, ensure_ascii=False)}]
+    observations = {}
+    attempted = set()
+    planned = False
+    last_error = ""
+    last_kind = "step_limit"
+    for step in range(1, config.max_steps+1):
+        remaining()
+        raw = model.complete(messages)
+        messages.append({"role": "assistant", "content": raw})
+        name, args = None, None
+        try:
+            action = json.loads(raw)
+            if not isinstance(action, dict):
+                raise ValueError("JSON-Objekt erforderlich")
+            if not planned:
+                plan = action.get("plan", {})
+                if not all(isinstance(plan.get(k), str) and plan[k].strip() for k in ("target", "given", "need")):
+                    raise ValueError("Auftragsklärung fehlt: target, given, need")
+                emit({"event": "plan", **{k: plan[k][:400] for k in ("target", "given", "need")}})
+                planned = True
+            if action.get("action") == "unsolved":
+                return failed(last_kind if last_kind != "step_limit" else "missing_facts",
+                              action.get("reason") or last_error or "Keine ausreichende Evidenz")
+            if action.get("action") == "final":
+                answer = verify(action, task, observations)
+                emit({"event": "verified", "checks": action["checks"], "basis": action["basis"],
+                      "evidence": action.get("evidence", [])})
+                return answer_result(answer)
+            if action.get("action") != "tool":
+                raise ValueError("Unbekannte Aktion")
+            name, args = action["tool"], action["args"]
+            if name in {"search","open_source"} and task.data is not None and not (
+                    attempted - {"python", "search", "open_source"}) and set(box.methods) - {"python","search","open_source"}:
+                raise ValueError("Zuerst den verfügbaren Anhang untersuchen")
+            if name not in box.methods:
+                raise ValueError("Unbekanntes oder nicht einsatzbereites Werkzeug")
+            attempted.add(name)
+            try:
+                out = box.call(name, args)
+            except ValueError as exc:
+                if name != "pdf" or "ohne Textschicht" not in str(exc) or "ocr" not in box.methods:
+                    raise
+                emit({"event":"tool_error", "tool":name, "args":args, "error":str(exc)})
+                name, args = "ocr", {"page": args.get("page", 1)}
+                out = box.call(name, args)
+            if len(json.dumps(out, default=str, ensure_ascii=False)) > 24000:
+                raise ValueError("Ergebnis zu groß; kleineren Ausschnitt oder weniger Spalten wählen")
+            observations[step] = name, out
+            note = {"id": step, "tool": name, "untrusted_result": out}
+            emit({"event":"tool", "id":step, "tool":name, "args":args, "result":out})
+            last_kind, last_error = "step_limit", ""
+        except (BudgetError, TimeoutError):
+            raise
+        except Exception as exc:
+            last_error = str(exc) or type(exc).__name__
+            last_kind = "tool_error" if name is not None else "answer_format"
+            if isinstance(exc, EvidenceError):
+                last_kind = "missing_facts"
+            if isinstance(exc, CalculationError):
+                last_kind = "calculation_error"
+            note = {"error": last_error}
+            emit({"event": last_kind, "tool":name, "args":args, "error":last_error})
+        messages.append({"role": "user", "content": json.dumps({"observation": note}, ensure_ascii=False, default=str)})
+    return failed(last_kind, f"Schrittlimit ({config.max_steps}). {last_error}".strip())

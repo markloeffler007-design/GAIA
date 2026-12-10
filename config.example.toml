@@ -1,0 +1,22 @@
+# OpenAI-kompatibel; für lokale Server z.B. http://127.0.0.1:8000/v1,
+# deren tatsächlich geladenen Modellnamen und key_env = "" eintragen.
+endpoint = "https://api.openai.com/v1"
+model = "gpt-4o-mini-2024-07-18"
+token_parameter = "max_completion_tokens" # alternativ max_tokens
+key_env = "OPENAI_API_KEY"
+search_key_env = "BRAVE_API_KEY"
+max_steps = 12
+seconds = 120
+output_tokens = 650
+total_tokens = 160000
+max_usd = 0.10
+# Beispielhafte Budgettarife in USD pro Million Tokens.
+# Mit den eigenen Anbieter-Obergrenzen belegen; privat betriebenes Modell ggf. 0.
+input_usd_per_million = 1.0
+output_usd_per_million = 4.0
+source_domains = ["wikipedia.org", "wikimedia.org", "nasa.gov", "loc.gov", "noaa.gov", "britannica.com", "olympics.com", "eurostat.ec.europa.eu", "who.int"]
+ocr_language = "eng"
+# Optionale lokale Modellverzeichnisse: BLIP-VQA bzw. CTranslate2-Whisper.
+vision_dir = ""
+whisper_dir = ""
+max_attachment_mb = 32

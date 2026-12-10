@@ -1,0 +1,91 @@
+"""Check answer shape and evidence without access to evaluator data."""
+import re
+from decimal import Decimal
+
+CALC_WORDS = re.compile(r"\b(calculate|compute|how many more|how much more|sum of|average of|"
+                        r"percentage change|difference between|berechne|gesamtumsatz|mittelwert)\b", re.I)
+
+
+class EvidenceError(ValueError):
+    pass
+
+
+class CalculationError(ValueError):
+    pass
+
+
+def clean_answer(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Leere Endantwort")
+    if value.strip() == "UNSOLVED" or re.search(r"^(?:(?:final |model_|end)?answer|(?:end)?antwort|sources?|quellen?|evidence|belege)\s*:", value.strip(), re.I | re.M):
+        raise ValueError("Antwort enthält ein zusätzliches Feldlabel")
+    return value.strip()
+
+
+def check_shape(question, answer, checks):
+    for k in ("year", "entity", "unit", "rounding", "order", "separator", "language"):
+        if not isinstance(checks.get(k), str):
+            raise ValueError("Formatprüfung fehlt: " + k)
+    count, separator = checks["count"], checks["separator"]
+    if type(count) is not int or count < 0:
+        raise ValueError("Ungültige Anzahl")
+    if re.search(r"comma[- ]separated|kommagetrennt", question, re.I):
+        if separator.strip() != "," or count < 1:
+            raise ValueError("Kommaliste mit expliziter Anzahl erforderlich")
+    if count > 1 and not separator:
+        raise ValueError("Trennzeichen fehlt")
+    if count:
+        parts = answer.split(separator) if separator else [answer]
+        if len(parts) != count or not all(p.strip() for p in parts):
+            raise ValueError("Ausgabe hat falsches Trennzeichen oder falsche Anzahl")
+
+
+def verify(action, task, observations):
+    answer = clean_answer(action.get("answer"))
+    checks = action["checks"]
+    check_shape(task.question, answer, checks)
+    cited = set()
+    numbers = []
+    rankings = []
+    for ref in action.get("evidence", []):
+        key = ref["id"]
+        if type(key) is not int or key not in observations:
+            raise EvidenceError("Ungültiger Belegverweis")
+        name, result = observations[key]
+        if name == "search":
+            raise EvidenceError("Suchtreffer sind keine geprüften Passagen")
+        if name == "open_source":
+            quote = ref.get("quote", "")
+            if not isinstance(quote, str) or not quote.strip() or quote not in result["text"]:
+                raise EvidenceError("Zitierte Passage fehlt im Seitenabruf")
+        if name == "python":
+            numbers.append(Decimal(str(result["value"])))
+        if name == "rank_sums":
+            rankings.append(result["ranking"])
+        cited.add(name)
+    basis = action.get("basis")
+    if basis == "given":
+        if answer.casefold() not in task.question.casefold():
+            raise EvidenceError("Direkte Angabe fehlt im Fragetext")
+    elif basis == "attachment":
+        if not cited - {"search", "open_source", "python"}:
+            raise EvidenceError("Anhangbeleg fehlt")
+    elif basis == "research":
+        if "open_source" not in cited:
+            raise EvidenceError("Geöffnete Webpassage fehlt")
+    elif basis != "calculation":
+        raise EvidenceError("Unbekannte Belegart")
+    if (basis == "calculation" or CALC_WORDS.search(task.question)) and not cited & {"python", "rank_sums"}:
+        raise CalculationError("Rechenbeleg fehlt")
+    if any(n == "search" for n, _ in observations.values()) and "open_source" not in cited:
+        raise EvidenceError("Nach Webrecherche muss eine geöffnete Passage belegt sein")
+    # Use the final numeric tool value after requested rounding and unit conversion.
+    numeric = answer.removesuffix("%").strip().lstrip("$€£")
+    if numbers and checks["count"] <= 1 and re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", numeric):
+        if Decimal(numeric) not in numbers:
+            raise CalculationError("Endzahl weicht vom belegten Werkzeugwert ab; Umrechnung und Rundung berechnen")
+    if rankings and checks["count"] > 1 and re.search(r"\b(Städte|Städtenamen|cities|city names)\b", task.question, re.I):
+        parts = [v.strip() for v in answer.split(checks["separator"])]
+        if not any([key for key, _ in values] == parts for values in rankings):
+            raise CalculationError("Städtenamen oder Reihenfolge weichen von der Rangliste ab")
+    return answer
