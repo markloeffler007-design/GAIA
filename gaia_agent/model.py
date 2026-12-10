@@ -13,7 +13,7 @@ class BudgetError(Exception):
     pass
 
 
-def action_schema(first_turn, arithmetic_expression=None):
+def action_schema(first_turn, arithmetic_expression=None, available_tools=None):
     """Constrain local agent replies to the fields the solver understands."""
     text = {"type": "string"}
     def record(fields, required):
@@ -30,8 +30,18 @@ def action_schema(first_turn, arithmetic_expression=None):
     checks["count"] = {"type": "integer"}
     citation = record({"id": {"type": "integer"}, "quote": text}, ["id"])
     variants = []
-    for action, fields in [
-        ("tool", {"tool": text, "args": {"type": "object", "additionalProperties": True}}),
+    generic_args = {"type": "object", "additionalProperties": True}
+    tool_actions = []
+    if available_tools is None:
+        tool_actions.append(("tool", {"tool": text, "args": generic_args}))
+    else:
+        if "python" in available_tools:
+            expression_args = record({"expression": text}, ["expression"])
+            tool_actions.append(("tool", {"tool": {"enum": ["python"]}, "args": expression_args}))
+        others = [name for name in available_tools if name != "python"]
+        if others:
+            tool_actions.append(("tool", {"tool": {"enum": others}, "args": generic_args}))
+    for action, fields in tool_actions + [
         ("final", {"answer": text, "basis": {"enum": ["given", "attachment", "research", "calculation"]},
                    "evidence": {"type": "array", "items": citation}, "checks": record(checks, list(checks))}),
         ("unsolved", {"reason": text}),
@@ -47,6 +57,7 @@ def action_schema(first_turn, arithmetic_expression=None):
 class ChatModel:
     """OpenAI-compatible chat completions. No tools or automatic retries at provider."""
     def __init__(self, config, remaining, emit):
+        self.available_tools = None
         self.arithmetic_expression = None
         self.structured_actions = False
         self.c = config
@@ -79,7 +90,7 @@ class ChatModel:
                     "stream": False, "options": {"num_predict": c.output_tokens}}
             if self.structured_actions:
                 body["format"] = action_schema(not any(msg["role"] == "assistant" for msg in messages),
-                                               self.arithmetic_expression)
+                                               self.arithmetic_expression, self.available_tools)
                 body["options"]["temperature"] = 0
         req = Request(url, data=json.dumps(body).encode(), headers=headers)
         try:

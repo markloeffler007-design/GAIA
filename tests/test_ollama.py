@@ -72,3 +72,15 @@ class NativeOllamaTest(unittest.TestCase):
             self.assertTrue(any(e["event"] == "calculation_error" for e in events))
             self.assertEqual(next(e for e in events if e["event"] == "tool")["result"]["value"], int(expected))
             self.assertEqual(events[-1]["basis"], "calculation")
+
+    def test_calculator_arguments_and_actionable_error(self):
+        from gaia_agent.calc import calculate
+        from gaia_agent.model import action_schema
+        schema = action_schema(True, available_tools=["python"])
+        tool = schema["oneOf"][0]["properties"]
+        self.assertEqual(tool["tool"]["enum"], ["python"])
+        self.assertEqual(tool["args"]["required"], ["expression"])
+        self.assertFalse(tool["args"]["additionalProperties"])
+        with self.assertRaisesRegex(ValueError, "one numeric expression"):
+            calculate("distance = 12\nprint(distance / 3)")
+        self.assertEqual(calculate("12 / 3")["value"], 4)

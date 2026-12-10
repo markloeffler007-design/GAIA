@@ -73,6 +73,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
     expression = arithmetic[1].strip() if arithmetic and task.data is None else None
     model.arithmetic_expression = expression
     box = Toolbox(task, config, caps, remaining)
+    model.available_tools = tuple(box.methods)
     initial = {"question": task.question, "attachment_type": task.suffix or None,
                "tools": box.catalog(), "source_domains": config.source_domains}
     messages = [{"role": "system", "content": prompt("agent")},

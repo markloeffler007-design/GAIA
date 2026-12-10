@@ -13,7 +13,11 @@ FUNCS = {"sum": sum, "min": min, "max": max, "round": round, "abs": abs,
 def calculate(expression):
     if not isinstance(expression, str) or len(expression) > 4000:
         raise ValueError("Ausdruck zu lang oder kein Text")
-    tree = ast.parse(expression, mode="eval")
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError("python expects one numeric expression, e.g. round((18 + 7) / 4). "
+                         "Inline the known values. Omit assignments and print().") from exc
     if sum(1 for _ in ast.walk(tree)) > 500:
         raise ValueError("Zu viele Operationen")
 
