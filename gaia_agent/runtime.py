@@ -36,9 +36,10 @@ def run_task(task, config, caps, mode):
     outcome = failed("timeout", "Harte Laufzeitgrenze erreicht")
     try:
         while True:
-            left = config.seconds - (time.monotonic() - started)
-            if left <= 0 or not reader.poll(left):
-                break
+            if config.seconds > 0:
+                left = config.seconds - (time.monotonic() - started)
+                if left <= 0 or not reader.poll(left):
+                    break
             try:
                 event = reader.recv()
             except EOFError:

@@ -44,12 +44,16 @@ class Toolbox:
             raise ValueError("Werkzeug nicht verfügbar oder ungültige Argumente")
         return self.methods[name](**args)
 
+    def _web_timeout(self):
+        remaining = self.remaining()
+        return 15 if remaining is None else min(15, remaining)
+
     def search(self, query):
         tokens = lambda s: re.findall(r"\w+", s.casefold())
         words, question = tokens(query), tokens(self.task.question)
         if len(question) >= 8 and " ".join(question) in " ".join(words):
             raise ValueError("Nur sachbezogene Suchbegriffe verwenden, nicht die vollständige Aufgabenstellung")
-        out = web.search(query, self.config, min(15, self.remaining()))
+        out = web.search(query, self.config, self._web_timeout())
         self.urls.update(item["url"] for item in out["results"])
         return out
 
@@ -57,7 +61,7 @@ class Toolbox:
         if url not in self.urls:
             raise ValueError("URL muss aus einer zugelassenen Suche stammen")
         if url not in self.pages:
-            self.pages[url] = web.retrieve(url, self.config.source_domains, min(15, self.remaining()))
+            self.pages[url] = web.retrieve(url, self.config.source_domains, self._web_timeout())
         dest, kind, encoding, data = self.pages[url]
         def scan_reader(payload, page_number):
             return media.ocr(payload, ".pdf", page_number, self.config, self.remaining())

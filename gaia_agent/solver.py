@@ -23,8 +23,10 @@ def failed(status, reason):
 
 
 def solve(task, config, caps, mode, emit, model_factory=ChatModel):
-    deadline = time.monotonic() + config.seconds
+    deadline = time.monotonic() + config.seconds if config.seconds else None
     def remaining():
+        if deadline is None:
+            return None
         t = deadline - time.monotonic()
         if t <= 0:
             raise TimeoutError("Aufgabenzeit abgelaufen")

@@ -188,6 +188,14 @@ class PairedRun(unittest.TestCase):
             self.assertEqual(json.loads(out.getvalue()),{"model_answer":""})
             self.assertEqual(json.loads((root/"log").read_text())["status"],"attachment_error")
 
+    def test_unlimited_task_time(self):
+        with local_endpoint() as (server, endpoint):
+            server.delay = 0.1
+            cfg = Config(endpoint=endpoint, key_env="", seconds=0)
+            for mode in ("agent", "direct"):
+                result = run_task(Task("Calculate 12 * 8."), cfg, {"web_search": False}, mode)
+                self.assertEqual(result["model_answer"], "96", result["reason"])
+
     def test_hard_timeout(self):
         with local_endpoint() as (server, endpoint):
             server.delay = 2

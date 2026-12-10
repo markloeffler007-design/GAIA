@@ -35,7 +35,7 @@ class Config:
                 raise ValueError(f"{k} muss eine positive ganze Zahl sein")
         for k in ("seconds", "max_usd", "input_usd_per_million", "output_usd_per_million"):
             x = getattr(self, k)
-            if not math.isfinite(x) or x < 0 or (k == "seconds" and x == 0):
+            if not math.isfinite(x) or x < 0:
                 raise ValueError(f"{k}: ungültiger Grenzwert")
         u = urlsplit(self.endpoint)
         if not (u.scheme == "https" or (u.scheme == "http" and u.hostname in

@@ -107,6 +107,8 @@ Der Direktlauf verwendet denselben konfigurierten Endpunkt und Modellnamen. Er m
 
 Die Bewertung folgt dem offiziellen GAIA-Scorer. Tests prüfen Zahlen, Reihenfolge und Länge von Listen, unterschiedliche Satzzeichenregeln für Listen und Einzeltexte sowie Großschreibung und Leerraum. Nur beantwortete Aufgaben können einen Punkt erhalten. Timeouts, Budgetabbrüche und Werkzeugfehler bleiben im Nenner. Bei falschen Antworten sind `facts_suspected` und `calculation_suspected` Diagnosehypothesen. Die Spur erlaubt die manuelle Prüfung. [Referenzimplementierung](https://huggingface.co/spaces/gaia-benchmark/leaderboard/blob/b28021f2f91627cdfcac37ff0b2f0d46f7cf4ad7/scorer.py)
 
+Mit `seconds = 0` in der TOML-Konfiguration laufen Agent und Direktmodell ohne Aufgabenzeitlimit. Modellanfragen haben dann ebenfalls keine clientseitige Zeitgrenze. Webabrufe behalten ihre eigene Netzwerkfrist. Positive Sekundenwerte begrenzen wie bisher die Laufzeit.
+
 Schritt-, Zeit-, Token- und Dollargrenzen gelten je Aufgabe und Vergleichsarm. Der Elternprozess kann einen hängenden Worker beenden. Vor einem Modellaufruf reserviert der Client Eingabebudget anhand der UTF-8-Länge samt Nachrichtenaufschlag sowie das volle Ausgabelimit. Gemeldete Token ersetzen die Reservierung. Dollarschätzungen verwenden die eingetragenen Tarife, die für den gewählten Anbieter passend festzulegen sind. Fehlende Nutzungsdaten erscheinen als `calls_without_usage` und führen zu `estimated_usd: null`. Suchdienst- und lokale Rechenkosten sind separat.
 
 ## Den Score ablesen
