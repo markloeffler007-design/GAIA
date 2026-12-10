@@ -13,7 +13,7 @@ class BudgetError(Exception):
     pass
 
 
-def action_schema(first_turn):
+def action_schema(first_turn, arithmetic_expression=None):
     """Constrain local agent replies to the fields the solver understands."""
     text = {"type": "string"}
     def record(fields, required):
@@ -21,6 +21,11 @@ def action_schema(first_turn):
                 "additionalProperties": False}
 
     plan = record(dict.fromkeys(("target", "given", "need"), text), ["target", "given", "need"])
+    if arithmetic_expression is not None:
+        args = record({"expression": {"enum": [arithmetic_expression]}}, ["expression"])
+        fields = {"action": {"enum": ["tool"]}, "tool": {"enum": ["python"]}, "args": args,
+                  "plan": plan}
+        return record(fields, list(fields))
     checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), text)
     checks["count"] = {"type": "integer"}
     citation = record({"id": {"type": "integer"}, "quote": text}, ["id"])
@@ -42,6 +47,7 @@ def action_schema(first_turn):
 class ChatModel:
     """OpenAI-compatible chat completions. No tools or automatic retries at provider."""
     def __init__(self, config, remaining, emit):
+        self.arithmetic_expression = None
         self.structured_actions = False
         self.c = config
         self.remaining = remaining
@@ -72,7 +78,8 @@ class ChatModel:
             body = {"model": c.model, "messages": messages, "think": c.ollama_think,
                     "stream": False, "options": {"num_predict": c.output_tokens}}
             if self.structured_actions:
-                body["format"] = action_schema(not any(msg["role"] == "assistant" for msg in messages))
+                body["format"] = action_schema(not any(msg["role"] == "assistant" for msg in messages),
+                                               self.arithmetic_expression)
                 body["options"]["temperature"] = 0
         req = Request(url, data=json.dumps(body).encode(), headers=headers)
         try:

@@ -48,3 +48,26 @@ class NativeOllamaTest(unittest.TestCase):
                 self.assertEqual(body["options"]["temperature"], 0)
                 self.assertFalse(body["think"])
                 messages.append({"role":"assistant","content":"{}"})
+
+    def test_numeric_question_rejects_given_then_uses_measured_value(self):
+        from gaia_agent.data import Task
+        from gaia_agent.solver import solve
+        from gaia_agent.model import action_schema
+        expr = "(35 + 17) * 4"
+        plan = {"target": "Zahl", "given": "Ausdruck", "need": "Berechnen"}
+        class Script:
+            def complete(self, messages):
+                if len(messages) == 2:
+                    return json.dumps({"plan": plan, "action": "final", "basis": "given", "answer": "208"})
+                schema = action_schema(False, self.arithmetic_expression)
+                props = schema["properties"]
+                return json.dumps({"action": "tool", "plan": plan, "tool": props["tool"]["enum"][0],
+                                   "args": {"expression": props["args"]["properties"]["expression"]["enum"][0]}})
+        for expression, expected in [(expr, "208"), ("(35 - 17) * 3", "54")]:
+            events = []
+            task = Task(f"Berechne {expression}. Antworte nur mit der Zahl.")
+            result = solve(task, Config(), {"web_search": False}, "agent", events.append, lambda *args: Script())
+            self.assertEqual(result["model_answer"], expected)
+            self.assertTrue(any(e["event"] == "calculation_error" for e in events))
+            self.assertEqual(next(e for e in events if e["event"] == "tool")["result"]["value"], int(expected))
+            self.assertEqual(events[-1]["basis"], "calculation")

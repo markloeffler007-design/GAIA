@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from pathlib import Path
 
@@ -62,6 +63,13 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
         return answer_result(answer)
 
     model.structured_actions = True
+    # Only a self-contained integer expression with a bare-number output contract.
+    arithmetic = re.fullmatch(
+        r"(?:berechne|calculate|compute)\s+([0-9()+*\- \t]+?)\s*[.?]\s*"
+        r"(?:antworte nur mit der zahl|(?:answer|respond) (?:only with|with only) the number)[.!]?",
+        task.question.strip(), re.I)
+    expression = arithmetic[1].strip() if arithmetic and task.data is None else None
+    model.arithmetic_expression = expression
     box = Toolbox(task, config, caps, remaining)
     initial = {"question": task.question, "attachment_type": task.suffix or None,
                "tools": box.catalog(), "source_domains": config.source_domains}
@@ -87,6 +95,9 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                     raise ValueError("Auftragsklärung fehlt: target, given, need")
                 emit({"event": "plan", **{k: plan[k][:400] for k in ("target", "given", "need")}})
                 planned = True
+            if expression and (action.get("action") != "tool" or action.get("tool") != "python"
+                               or action.get("args") != {"expression": expression}):
+                raise CalculationError(f"Call python with expression {expression!r} to obtain the answer.")
             if action.get("action") == "unsolved":
                 return failed(last_kind if last_kind != "step_limit" else "missing_facts",
                               action.get("reason") or last_error or "Keine ausreichende Evidenz")
@@ -117,6 +128,16 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             observations[step] = name, out
             note = {"id": step, "tool": name, "untrusted_result": out}
             emit({"event":"tool", "id":step, "tool":name, "args":args, "result":out})
+            if expression and type(out.get("value")) is int:
+                checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), "")
+                checks["count"] = 1
+                result = {"answer": str(out["value"]), "basis": "calculation",
+                          "evidence": [{"id": step}], "checks": checks}
+                answer = verify(result, task, observations)
+                emit({"event": "verified", **result})
+                return answer_result(answer)
+            if expression:
+                expression = model.arithmetic_expression = None
             last_kind, last_error = "step_limit", ""
         except (BudgetError, TimeoutError):
             raise
