@@ -83,7 +83,7 @@ class ChatModel:
                 body["options"]["temperature"] = 0
         req = Request(url, data=json.dumps(body).encode(), headers=headers)
         try:
-            with build_opener(NoRedirect()).open(req, timeout=min(60, self.remaining())) as resp:
+            with build_opener(NoRedirect()).open(req, timeout=self.remaining()) as resp:
                 response = json.loads(resp.read(2_000_000))
         except HTTPError as exc:
             raise ValueError(f"Modellendpunkt HTTP {exc.code}: {exc.reason}") from exc

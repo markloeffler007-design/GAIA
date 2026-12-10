@@ -12,7 +12,7 @@ class NativeOllamaTest(unittest.TestCase):
         config = Config(endpoint="http://localhost:11434/v1", model="qwen3:4b",
                         key_env="", ollama_think=False)
         events = []
-        client = ChatModel(config, lambda: 5, events.append)
+        client = ChatModel(config, lambda: 95, events.append)
         messages = [{"role": "user", "content": "Calculate"}]
         reply = {"message": {"content": "208"}, "done_reason": "stop",
                  "prompt_eval_count": 60, "eval_count": 3}
@@ -20,6 +20,7 @@ class NativeOllamaTest(unittest.TestCase):
             send = opener.return_value.open
             send.return_value = io.BytesIO(json.dumps(reply).encode())
             self.assertEqual(client.complete(messages), "208")
+            self.assertEqual(send.call_args.kwargs['timeout'], 95)
             req = send.call_args.args[0]
             self.assertEqual(req.full_url, "http://localhost:11434/api/chat")
             self.assertEqual(json.loads(req.data), {"model": config.model, "think": False,
