@@ -24,7 +24,7 @@ def inspect_capabilities(config):
             langs = result.stdout.splitlines()[1:] if result.returncode == 0 else []
         except (OSError, subprocess.TimeoutExpired):
             pass
-    pdf = ready_modules("fitz")
+    pdf = ready_modules("pymupdf")
     image = ready_modules("PIL.Image")
     vision = bool(config.vision_dir and Path(config.vision_dir, "config.json").is_file()
                   and ready_modules("transformers", "torch", "PIL.Image"))
@@ -39,8 +39,8 @@ def inspect_capabilities(config):
 
 
 def pdf_text(data, page):
-    import fitz
-    with fitz.open(stream=data, filetype="pdf") as doc:
+    import pymupdf
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
         if type(page) is not int or not 1 <= page <= len(doc):
             raise ValueError(f"PDF-Seite außerhalb 1..{len(doc)}")
         text = doc[page-1].get_text().strip()
@@ -52,13 +52,13 @@ def pdf_text(data, page):
 def load_image(data, suffix, page=1):
     from PIL import Image
     if suffix == ".pdf":
-        import fitz
-        with fitz.open(stream=data, filetype="pdf") as doc:
+        import pymupdf
+        with pymupdf.open(stream=data, filetype="pdf") as doc:
             if type(page) is not int or not 1 <= page <= len(doc):
                 raise ValueError(f"Ungültige Seite (1..{len(doc)})")
             p = doc[page-1]
             scale = min(2.5, 3600 / max(p.rect.width, p.rect.height))
-            pix = p.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB, alpha=False)
+            pix = p.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False)
             return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
     img = Image.open(io.BytesIO(data))
     if img.width * img.height > 25_000_000:
