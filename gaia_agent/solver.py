@@ -61,6 +61,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
               "count": 2, "order": "descending", "source_ids": [1]})
         return answer_result(answer)
 
+    model.structured_actions = True
     box = Toolbox(task, config, caps, remaining)
     initial = {"question": task.question, "attachment_type": task.suffix or None,
                "tools": box.catalog(), "source_domains": config.source_domains}

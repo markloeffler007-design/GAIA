@@ -30,3 +30,21 @@ class NativeOllamaTest(unittest.TestCase):
             send.return_value = io.BytesIO(json.dumps(reply).encode())
             with self.assertRaisesRegex(ValueError, "length.*650.*3"):
                 client.complete(messages)
+
+    def test_native_agent_requests_typed_actions(self):
+        client = ChatModel(Config(key_env="", ollama_think=False), lambda: 10, lambda e: None)
+        client.structured_actions = True
+        messages = [{"role": "user", "content": "Calculate"}]
+        with patch("gaia_agent.model.build_opener") as opener:
+            send = opener.return_value.open
+            for first in (True, False):
+                send.return_value = io.BytesIO(b'{"message":{"content":"{}"},"done_reason":"stop"}')
+                client.complete(messages)
+                body = json.loads(send.call_args.args[0].data)
+                variants = body["format"]["oneOf"]
+                self.assertEqual([v["properties"]["action"]["enum"][0] for v in variants],
+                                 ["tool", "final", "unsolved"])
+                self.assertTrue(all(("plan" in v["required"]) == first for v in variants))
+                self.assertEqual(body["options"]["temperature"], 0)
+                self.assertFalse(body["think"])
+                messages.append({"role":"assistant","content":"{}"})

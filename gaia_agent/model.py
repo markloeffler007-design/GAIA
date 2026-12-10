@@ -13,9 +13,36 @@ class BudgetError(Exception):
     pass
 
 
+def action_schema(first_turn):
+    """Constrain local agent replies to the fields the solver understands."""
+    text = {"type": "string"}
+    def record(fields, required):
+        return {"type": "object", "properties": fields, "required": required,
+                "additionalProperties": False}
+
+    plan = record(dict.fromkeys(("target", "given", "need"), text), ["target", "given", "need"])
+    checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), text)
+    checks["count"] = {"type": "integer"}
+    citation = record({"id": {"type": "integer"}, "quote": text}, ["id"])
+    variants = []
+    for action, fields in [
+        ("tool", {"tool": text, "args": {"type": "object", "additionalProperties": True}}),
+        ("final", {"answer": text, "basis": {"enum": ["given", "attachment", "research", "calculation"]},
+                   "evidence": {"type": "array", "items": citation}, "checks": record(checks, list(checks))}),
+        ("unsolved", {"reason": text}),
+    ]:
+        properties = {"action": {"enum": [action]}}
+        properties["plan"] = plan
+        properties.update(fields)
+        required = [key for key in properties if first_turn or key != "plan"]
+        variants.append(record(properties, required))
+    return {"oneOf": variants}
+
+
 class ChatModel:
     """OpenAI-compatible chat completions. No tools or automatic retries at provider."""
     def __init__(self, config, remaining, emit):
+        self.structured_actions = False
         self.c = config
         self.remaining = remaining
         self.emit = emit
@@ -44,6 +71,9 @@ class ChatModel:
             url = c.endpoint.rstrip("/").removesuffix("/v1") + "/api/chat"
             body = {"model": c.model, "messages": messages, "think": c.ollama_think,
                     "stream": False, "options": {"num_predict": c.output_tokens}}
+            if self.structured_actions:
+                body["format"] = action_schema(not any(msg["role"] == "assistant" for msg in messages))
+                body["options"]["temperature"] = 0
         req = Request(url, data=json.dumps(body).encode(), headers=headers)
         try:
             with build_opener(NoRedirect()).open(req, timeout=min(60, self.remaining())) as resp:
@@ -68,8 +98,12 @@ class ChatModel:
         else:
             choice = response["choices"][0]
         if choice.get("finish_reason") == "length":
+            message = choice["message"]
+            visible_chars = len((message.get("content") or "").strip())
+            thinking_chars = len((message.get("thinking") or "").strip())
             raise ValueError(f"Modellantwort abgebrochen: length (Ausgabelimit {c.output_tokens}, "
-                             f"gemeldete Ausgabetokens {m}, ollama_think={c.ollama_think})")
+                             f"gemeldete Ausgabetokens {m}, ollama_think={c.ollama_think}, "
+                             f"Antwortzeichen={visible_chars}, Thinking-Zeichen={thinking_chars})")
         if choice.get("finish_reason") == "content_filter":
             raise ValueError(f"Modellantwort abgebrochen: {choice['finish_reason']}")
         content = choice["message"]["content"]
