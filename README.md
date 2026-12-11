@@ -51,7 +51,25 @@ python -m pip install '.[dataset,documents]'
 cp config.example.toml config.toml
 ```
 
-Modellname, Modellversion, Endpunkt, Schlüsselvariable und Tokenlimits stehen in `config.toml`. Der Adapter verwendet OpenAI-kompatible Chat Completions. Ein lokaler Server kann z. B. unter `http://127.0.0.1:8000/v1` laufen. Dafür den tatsächlich geladenen Modellnamen sowie bei schlüssellosem Betrieb `key_env = ""` eintragen. Das Feld `token_parameter` unterstützt `max_completion_tokens` und `max_tokens`. Das Beispiel für einen gehosteten Endpunkt liest `OPENAI_API_KEY` aus der Umgebung.
+### Modellzugang
+
+Setze `model` auf den tatsächlich verfügbaren Modellnamen. `key_env` nennt die Umgebungsvariable für die Bearer-Authentifizierung. Das Beispiel liest `OPENAI_API_KEY`. Für einen schlüssellosen lokalen Server setze `key_env = ""`.
+
+| `model_api` | `endpoint` als Beispiel | Route und Ausgabelimit | Modellantwort |
+| --- | --- | --- | --- |
+| `"openai"` | `http://127.0.0.1:8000/v1` | `/v1/chat/completions`, `output_tokens` über `token_parameter` als `max_completion_tokens` oder `max_tokens` | `choices[0].message.content` enthält für den Agenten das im Prompt verlangte Aktions-JSON. Das Direktmodell liefert Klartext. |
+| `"ollama"` | `http://127.0.0.1:11434` | `/api/chat`, `output_tokens` als `options.num_predict` | `message.content` enthält JSON nach dem Schema des Agenten oder ein Objekt mit `answer` für das Direktmodell. |
+
+Für natives Ollama steuert `ollama_think = true` bzw. `false` den Thinking-Modus, sofern das Modell ihn unterstützt. Ohne diese Einstellung gilt der Modellstandard. Bestehende TOML-Dateien ohne `model_api` wählen wie bisher natives Ollama, wenn `ollama_think` gesetzt ist. In allen anderen bestehenden Dateien gilt OpenAI. Eine explizite API-Auswahl hat Vorrang. Mit `model_api = "openai"` wird `ollama_think` ignoriert.
+
+Mit konfiguriertem Modell gehen beide Fragen über den allgemeinen Agentenpfad:
+
+```bash
+python -m gaia_agent --config config.toml ask 'Berechne (35 + 17) * 4. Gib ausschließlich die Zahl aus.'
+python -m gaia_agent --config config.toml ask \
+  'Welche zwei Städte führen 2023 nach aufsummiertem Umsatz? Gib beide Namen kommagetrennt aus.' \
+  --attachment examples/umsatz.csv
+```
 
 ### Websuche
 
@@ -63,7 +81,7 @@ Optional bleibt Brave mit `search_provider = "brave"` und `BRAVE_API_KEY` verfü
 
 Text, CSV und Python-Arithmetik sind eingebaut. PDF, Bilder und XLSX verwenden das Extra `documents`. OCR benötigt zusätzlich die ausführbare Datei `tesseract` mit dem konfigurierten Sprachpaket. Für deutsche OCR z. B. `ocr_language = "deu+eng"` und beide Sprachpakete installieren.
 
-Für semantische Bildfragen `pip install '.[vision]'` ausführen und `vision_dir` auf lokale BLIP-VQA-Gewichte samt Processor setzen. Für Sprache `pip install '.[audio]'` ausführen und `whisper_dir` auf ein lokales CTranslate2-Whisper-Modell setzen. Beide Werkzeuge laden ihre Gewichte aus dem konfigurierten Verzeichnis. Die Startprüfung erfasst verfügbare Module, Programme, OCR-Sprachen und Modellkonfiguration. Remote-Zugang und tatsächliches Laden der optionalen Gewichte werden beim ersten Aufruf geprüft.
+Für semantische Bildfragen `pip install '.[vision]'` ausführen und `vision_dir` auf lokale BLIP-VQA-Gewichte samt Processor setzen. Für Sprache `pip install '.[audio]'` ausführen und `whisper_dir` auf ein lokales CTranslate2-Whisper-Modell setzen. Beide Werkzeuge laden ihre Gewichte aus dem konfigurierten Verzeichnis. Im `ask`-Protokoll und im Validierungsmanifest stehen unter `capabilities.unavailable` die bei der Startprüfung festgestellten fehlenden Module, Programme, Sprachpakete und Einstellungen. Remote-Zugang und tatsächliches Laden der optionalen Gewichte werden beim ersten Aufruf geprüft.
 
 ## Die drei CLI-Befehle
 
@@ -117,7 +135,7 @@ Im Agentenprotokoll stehen Schritt, vorgeschlagene Aktion, Werkzeuge, Quellenpas
 
 Für strukturierte Agenten- und Direktantworten über natives Ollama verwendet der Client standardmäßig `ollama_repeat_penalty = 1.1`. Das senkt die Neigung zu wiederholten Tokens. Der Parameter steht im Manifest und lässt sich in der TOML setzen.
 
-Für von Ollama separat gelieferten Denktext kannst du bei einem lokalen Endpunkt `ollama_think = true` und `trace_ollama_thinking = true` setzen. Der Text erscheint dann als `ollama_thinking` in der lokalen Spur, sofern der Server ihn zurückgibt. Standardmäßig ist diese Aufzeichnung deaktiviert. Fragen, Modelltexte und Quellenauszüge gehören nur in lokale Auswertungsdateien.
+Für von Ollama separat gelieferten Denktext kannst du bei einem lokalen nativen Endpunkt `trace_ollama_thinking = true` setzen. Der Text erscheint dann als `ollama_thinking` in der lokalen Spur, sofern der Server ihn zurückgibt. Standardmäßig ist diese Aufzeichnung deaktiviert. Fragen, Modelltexte und Quellenauszüge gehören nur in lokale Auswertungsdateien.
 
 Die Bewertung folgt dem offiziellen GAIA-Scorer. Tests prüfen Zahlen, Reihenfolge und Länge von Listen, unterschiedliche Satzzeichenregeln für Listen und Einzeltexte sowie Großschreibung und Leerraum. Nur beantwortete Aufgaben können einen Punkt erhalten. Timeouts, Budgetabbrüche und Werkzeugfehler bleiben im Nenner. Bei falschen Antworten sind `facts_suspected` und `calculation_suspected` Diagnosehypothesen. Die Spur erlaubt die manuelle Prüfung. [Referenzimplementierung](https://huggingface.co/spaces/gaia-benchmark/leaderboard/blob/b28021f2f91627cdfcac37ff0b2f0d46f7cf4ad7/scorer.py)
 

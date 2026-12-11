@@ -15,6 +15,7 @@ def ready_modules(*names):
 
 
 def inspect_capabilities(config):
+    unavailable = {}
     tess = shutil.which("tesseract")
     langs = []
     if tess:
@@ -23,18 +24,39 @@ def inspect_capabilities(config):
             langs = result.stdout.splitlines()[1:] if result.returncode == 0 else []
         except (OSError, subprocess.TimeoutExpired):
             pass
-    pdf = ready_modules("pymupdf")
-    image = ready_modules("PIL.Image")
-    vision = bool(config.vision_dir and Path(config.vision_dir, "config.json").is_file()
-                  and ready_modules("transformers", "torch", "PIL.Image"))
-    audio = bool(config.whisper_dir and Path(config.whisper_dir, "model.bin").is_file()
-                 and ready_modules("faster_whisper"))
-    web_configured = config.search_configured()
-    return {"text": True, "table_csv": True, "table_xlsx": ready_modules("openpyxl"),
-            "python": True, "pdf": pdf, "image": image,
-            "ocr": image and all(lang in langs for lang in config.ocr_language.split("+")),
-            "vision": vision, "audio": audio, "web_search": web_configured,
-            "web_open": web_configured, "model_configured": config.model_ready()}
+    for capability, module, package in (("table_xlsx", "openpyxl", "openpyxl"),
+                                         ("pdf", "pymupdf", "PyMuPDF"), ("image", "PIL.Image", "Pillow")):
+        if not ready_modules(module):
+            unavailable[capability] = f"{package} fehlt oder ist nicht importierbar (pip install '.[documents]')"
+    missing_langs = [lang for lang in config.ocr_language.split("+") if lang not in langs]
+    ocr_missing = []
+    if "image" in unavailable:
+        ocr_missing.append("Pillow fehlt oder ist nicht importierbar")
+    if not tess:
+        ocr_missing.append("Programm tesseract fehlt")
+    elif missing_langs:
+        ocr_missing.append("Tesseract-Sprachpakete nicht verfügbar: " + ", ".join(missing_langs))
+    if ocr_missing:
+        unavailable["ocr"] = ", ".join(ocr_missing)
+    for capability, setting, filename, modules in (
+            ("vision", "vision_dir", "config.json", ("transformers", "torch", "PIL.Image")),
+            ("audio", "whisper_dir", "model.bin", ("faster_whisper",))):
+        directory = getattr(config, setting)
+        missing = []
+        if not directory or not Path(directory, filename).is_file():
+            missing.append(f"{setting} auf lokale Modellgewichte mit {filename} setzen")
+        # Import large ML packages only when weights are configured.
+        if not missing and not ready_modules(*modules):
+            missing.append(f"{', '.join(modules)} prüfen (pip install '.[{capability}]')")
+        if missing:
+            unavailable[capability] = ", ".join(missing)
+    web_reason = config.search_unavailable_reason()
+    if web_reason:
+        unavailable.update(web_search=web_reason, web_open=web_reason)
+    names = ("text", "table_csv", "table_xlsx", "python", "pdf", "image", "ocr", "vision",
+             "audio", "web_search", "web_open")
+    return {**{name: name not in unavailable for name in names},
+            "model_configured": config.model_ready(), "unavailable": unavailable}
 
 
 def pdf_text(data, page):

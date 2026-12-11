@@ -61,7 +61,7 @@ def main(argv=None):
             json.dump({"question": a.question, "model": config.model, "capabilities": caps,
                        **result, "usage": usage(result["events"])},
                       f, ensure_ascii=False, default=str, indent=2)
-        print(json.dumps({"model_answer":result["model_answer"]}, ensure_ascii=False))
+        print(json.dumps({"model_answer":result["model_answer"]}, ensure_ascii=False, separators=(",", ":")))
         print(f'{result["status"]} {result["reason"]} | {log}', file=sys.stderr)
         return 0 if result["status"] == "answered" else 1
     except Exception as exc:

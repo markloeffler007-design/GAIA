@@ -3,7 +3,10 @@ import re
 from decimal import Decimal
 
 CALC_WORDS = re.compile(r"\b(calculat(?:e|ion|ing)|compute|how many more|how much more|sum of|average of|"
-                        r"percentage change|difference between|berechne|gesamtumsatz|mittelwert)\b", re.I)
+                        r"percentage change|difference between|berechne|gesamtumsatz|aufsummiert\w*|mittelwert)\b", re.I)
+NUMBER_ONLY = re.compile(r"\b(?:gib (?:ausschließlich|nur) die zahl aus|antworte nur mit der zahl|"
+                         r"(?:answer|respond) (?:only with|with only) the number)\b", re.I)
+NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
 CALC_TOOLS = {"python", "rank_sums"}
@@ -94,7 +97,9 @@ def verify(action, task, observations, *, required_passages=None):
         raise EvidenceError("Nach Webrecherche muss eine geöffnete Passage belegt sein")
     # Use the final numeric tool value after requested rounding and unit conversion.
     numeric = answer.removesuffix("%").strip().lstrip("$€£")
-    if numbers and checks["count"] <= 1 and re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", numeric):
+    if numbers and NUMBER_ONLY.search(task.question) and not NUMBER.fullmatch(answer):
+        raise ValueError("Ausgabe muss ausschließlich die Zahl enthalten")
+    if numbers and checks["count"] <= 1 and NUMBER.fullmatch(numeric):
         if Decimal(numeric) not in numbers:
             raise CalculationError("Endzahl weicht vom belegten Werkzeugwert ab; Umrechnung und Rundung berechnen")
     if rankings and checks["count"] > 1 and re.search(r"\b(Städte|Städtenamen|cities|city names)\b", task.question, re.I):

@@ -4,6 +4,8 @@ import contextlib
 import io
 import json
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -11,18 +13,24 @@ import unittest
 from dataclasses import fields
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from gaia_agent.__main__ import main
-from gaia_agent.config import Config
+from gaia_agent.config import Config, load_config
 from gaia_agent.data import Task, read_entries, task_for
+from gaia_agent.media import inspect_capabilities
+from gaia_agent.model import ChatModel
 from gaia_agent.runner import choose, export, validate
 from gaia_agent.runtime import run_task
+from gaia_agent.solver import solve
 from tests.test_demo import ROOT, QUESTION
 
 PLAN = {"target":"requested value","given":"user input","need":"evaluate data"}
 CHECKS = {"year":"","entity":"","unit":"","rounding":"","order":"","separator":"","count":0,"language":""}
 SECRET = "EVALUATOR_ONLY_6be039"
 NOTE = "ANNOTATION_ONLY_21dcb3"
+MATH_QUESTION = "Berechne (35 + 17) * 4. Gib ausschließlich die Zahl aus."
+CSV_QUESTION = "Welche zwei Städte führen 2023 nach aufsummiertem Umsatz? Gib beide Namen kommagetrennt aus."
 
 
 def output(action, **kw):
@@ -40,28 +48,25 @@ class Stub(BaseHTTPRequestHandler):
     def do_POST(self):
         blob = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(blob)
-        messages = blob["messages"]
-        user = json.loads(messages[1]["content"])
+        self.server.request_meta.append((self.path, self.headers.get("Authorization")))
         if self.server.delay:
             time.sleep(self.server.delay)
-        if "tools" not in user:
-            response = "UNSOLVED"
-            if "12 * 8" in user["question"]:
-                response = "96"
-        elif len(messages) == 2:
-            if "12 * 8" in user["question"]:
-                response = output("tool", tool="python", args={"expression":"12 * 8"})
-            else:
-                response = output("tool", tool="text", args={})
+        if self.path != self.server.chat_path:
+            self.send_json(404, {"error":"Fixture chat route not found"})
+            return
+        response = self.server.reply(blob)
+        if isinstance(response, tuple):
+            self.send_json(*response)
+        elif self.path == "/api/chat":
+            self.send_json(200, {"model":"fixture-chat-1", "message":{"content":response},
+                                 "done_reason":"stop", "prompt_eval_count":20, "eval_count":10})
         else:
-            observation = json.loads(messages[-1]["content"])["observation"]
-            data = observation["untrusted_result"]
-            if "value" in data:
-                response = final(str(data["value"]), "calculation", [{"id":observation["id"]}])
-            else:
-                response = final(data["text"].splitlines()[0], "attachment", [{"id":observation["id"]}])
-        data = json.dumps({"model":"fixture-chat-1", "choices":[{"message":{"content":response}}]}).encode()
-        self.send_response(200)
+            self.send_json(200, {"model":"fixture-chat-1", "choices":[{"message":{"content":response},
+                                 "finish_reason":"stop"}]})
+
+    def send_json(self, status, payload):
+        data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        self.send_response(status)
         self.send_header("Content-Type","application/json")
         self.send_header("Content-Length",str(len(data)))
         self.end_headers()
@@ -71,15 +76,52 @@ class Stub(BaseHTTPRequestHandler):
             pass
 
 
+def scripted_reply(body):
+    messages = body["messages"]
+    user = json.loads(messages[1]["content"])
+    question = user["question"]
+    if "tools" not in user:
+        answer = "96" if "12 * 8" in question else "UNSOLVED"
+        return json.dumps({"answer":answer}) if "format" in body else answer
+    observation = {} if len(messages) == 2 else json.loads(messages[-1]["content"])["observation"]
+    tool = observation.get("tool")
+    data = observation.get("untrusted_result", {})
+    if observation.get("error"):
+        return output("unsolved", reason=observation["error"])
+    if question == CSV_QUESTION:
+        if tool is None:
+            return output("tool", tool="table", args={"limit":2})
+        if tool == "table":
+            city, year, amount = data["columns"]
+            return output("tool", tool="rank_sums",
+                          args={"sheet":data["sheet"],"group":city,"value":amount,"where":{year:2023},"count":2})
+        answer = ", ".join(row[0] for row in data["ranking"])
+        return output("final", answer=answer, basis="calculation", evidence=[{"id":observation["id"]}],
+                      checks={**CHECKS,"count":2,"separator":", ","year":"2023","order":"descending"})
+    if tool is None:
+        if "12 * 8" in question:
+            return output("tool", tool="python", args={"expression":"12 * 8"})
+        if question == MATH_QUESTION:
+            return output("tool", tool="python", args={"expression":"(35 + 17) * 4"})
+        return output("tool", tool="text", args={})
+    if tool == "python":
+        return final(str(data["value"]), "calculation", [{"id":observation["id"]}])
+    return final(data["text"].splitlines()[0], "attachment", [{"id":observation["id"]}])
+
+
 @contextlib.contextmanager
-def local_endpoint():
+def local_endpoint(api="openai", reply=scripted_reply):
     with ThreadingHTTPServer(("127.0.0.1",0),Stub) as server:
         server.requests = []
+        server.request_meta = []
+        server.reply = reply
+        server.chat_path = "/api/chat" if api == "ollama" else "/v1/chat/completions"
         server.delay = 0
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield server, f"http://127.0.0.1:{server.server_port}/v1"
+            base = f"http://127.0.0.1:{server.server_port}"
+            yield server, base if api == "ollama" else base + "/v1"
         finally:
             server.shutdown()
             thread.join()
@@ -107,6 +149,162 @@ def exercise(root, out, endpoint):
     fixture(root)
     cfg = Config(endpoint=endpoint, model="fixture-chat-1", key_env="", max_steps=4)
     return validate(root, "fixture-v1", cfg, out, synthetic=True)
+
+
+class FreeQuestions(unittest.TestCase):
+    def test_cli_math_and_csv_on_both_apis(self):
+        for api in ("openai", "ollama"):
+            with self.subTest(api=api), tempfile.TemporaryDirectory() as tmp, local_endpoint(api) as (server, endpoint):
+                root = Path(tmp)
+                config = root/"config.toml"
+                key_env = "GAIA_FIXTURE_TOKEN" if api == "openai" else ""
+                config.write_text(f'model_api = "{api}"\nendpoint = "{endpoint}"\n'
+                                  f'key_env = "{key_env}"\nmodel = "fixture-chat-1"\n'
+                                  'search_provider = "none"\noutput_tokens = 333\n'
+                                  'token_parameter = "max_tokens"\n'
+                                  + ('ollama_think = false\n' if api == "openai" else ""), encoding="utf-8")
+                cases = [
+                    ("math", MATH_QUESTION, [], "208", ["python"], {"python"}),
+                    ("csv", CSV_QUESTION, ["--attachment", "examples/umsatz.csv"], "Leipzig, Bremen",
+                     ["table", "rank_sums"], {"python", "table", "rank_sums", "text"}),
+                ]
+                for name, question, flags, answer, tools, visible in cases:
+                    log = root/(name+".json")
+                    start = len(server.requests)
+                    with patch.dict("os.environ", {"GAIA_FIXTURE_TOKEN":"fixture-token-123"}):
+                        result = subprocess.run(
+                            [sys.executable, "-m", "gaia_agent", "--config", str(config), "ask",
+                             question, *flags, "--log", str(log)], cwd=ROOT, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), json.dumps({"model_answer":answer}, separators=(",", ":")))
+                    trace = json.loads(log.read_text(encoding="utf-8"))
+                    self.assertNotIn("fixture-token-123", log.read_text(encoding="utf-8"))
+                    events = trace["events"]
+                    self.assertEqual(events[0]["event"], "request")
+                    self.assertEqual([e["tool"] for e in events if e["event"] == "tool"], tools)
+                    self.assertEqual(events[-1]["event"], "verified")
+                    requests = server.requests[start:]
+                    self.assertEqual(len(requests), len(tools)+1)
+                    self.assertEqual(set(json.loads(requests[0]["messages"][-1]["content"])["tools"]), visible)
+                    for turn, tool in zip(requests[1:], tools):
+                        previous = json.loads(turn["messages"][-1]["content"])["observation"]
+                        self.assertEqual(previous["tool"], tool)
+                        self.assertIn("untrusted_result", previous)
+                    if api == "ollama":
+                        self.assertTrue(all(b["options"]["num_predict"] == 333 and "think" not in b and "format" in b
+                                            for b in requests))
+                        self.assertEqual(trace["usage"]["output_tokens_known"], 10*len(requests))
+                    else:
+                        self.assertTrue(all(b["max_tokens"] == 333 and "think" not in b and "format" not in b
+                                            for b in requests))
+                self.assertTrue(all(b["model"] == "fixture-chat-1" and b["stream"] is False for b in server.requests))
+                auth = "Bearer fixture-token-123" if key_env else None
+                self.assertEqual(server.request_meta, [(server.chat_path, auth)]*len(server.requests))
+
+    def test_native_retry_still_requires_a_valid_plan(self):
+        responses = iter([
+            '{"action":',
+            '{"action":"tool","tool":"python","args":{"expression":"3"},"plan":[]}',
+            output("tool", tool="python", args={"expression":"(35 + 17) * 4"}),
+            json.dumps({"action":"final","answer":"208","basis":"calculation","checks":CHECKS,"evidence":[{"id":3}]}),
+        ])
+        with local_endpoint("ollama", lambda _: next(responses)) as (server, endpoint):
+            cfg = Config(endpoint=endpoint, model_api="ollama", key_env="", ollama_think=False, search_provider="none")
+            result = run_task(Task(MATH_QUESTION), cfg, inspect_capabilities(cfg), "agent")
+        self.assertEqual(result["model_answer"], "208", result["reason"])
+        self.assertEqual([e["step"] for e in result["events"] if e["event"] == "tool"], [3])
+        notes = [json.loads(b["messages"][-1]["content"]) for b in server.requests]
+        self.assertIn("abgeschnittenes Aktions-JSON", notes[1]["observation"]["error"])
+        self.assertIn("Auftragsklärung fehlt", notes[2]["observation"]["error"])
+        self.assertEqual([note["plan_required"] for note in notes], [True, True, True, False])
+        for req, required in zip(server.requests, (True, True, True, False)):
+            self.assertTrue(all(("plan" in v["required"]) == required for v in req["format"]["oneOf"]))
+        self.assertTrue(all(b["think"] is False for b in server.requests))
+
+    def test_controlled_web_result_and_literal_quote(self):
+        url = "https://www.nasa.gov/example"
+        phrase = "The target is Moon."
+        responses = iter([
+            output("tool", tool="search", args={"query":"lunar target"}),
+            output("tool", tool="open_source", args={"url":url,"needle":"target"}),
+            final("Moon", "research", [{"id":2,"quote":"Invented quotation"}]),
+            final("Moon", "research", [{"id":2,"quote":phrase}]),
+        ])
+        with local_endpoint(reply=lambda _: next(responses)) as (server, endpoint):
+            cfg = Config(endpoint=endpoint, key_env="", search_provider="searxng")
+            hits = {"results":[{"url":"https://github.com/example","title":"Blocked"}, {"url":url,"title":"Moon"}]}
+            page = (url,"text/html","utf-8",f"<main><p>{phrase}</p></main>".encode())
+            events = []
+            with patch("gaia_agent.web.search_json", return_value=hits), (
+                    patch("gaia_agent.web.retrieve", return_value=page)) as retrieve:
+                result = solve(Task("Name the target."), cfg, inspect_capabilities(cfg), "agent", events.append)
+            retrieve.assert_called_once()
+            self.assertEqual(retrieve.call_args.args[0], url)
+        self.assertEqual(result["model_answer"], "Moon", result)
+        notes = [json.loads(b["messages"][-1]["content"]) for b in server.requests]
+        self.assertNotIn("open_source", notes[0]["tools"])
+        self.assertIn("open_source", notes[1]["tools"])
+        self.assertEqual(notes[1]["observation"]["untrusted_result"]["results"], [{"url":url,"title":"Moon"}])
+        self.assertEqual(notes[2]["observation"]["untrusted_result"]["text"], phrase)
+        self.assertFalse(notes[1]["observation"]["can_cite"])
+        self.assertTrue(notes[2]["observation"]["can_cite"])
+        self.assertIn("Zitierte Passage fehlt", notes[3]["observation"]["error"])
+        self.assertEqual(events[-1]["evidence"], [{"id":2,"quote":phrase}])
+
+    def test_endpoint_errors_are_actionable_and_redacted(self):
+        key = "test-endpoint-token"
+        msg = [{"role":"user","content":"Test"}]
+        for api in ("openai", "ollama"):
+            model_error = {"error":"model missing-model not found"} if api == "ollama" else {
+                "error":{"message":"Model does not exist","code":"model_not_found"}}
+            blank = {"message":{"content":" "}} if api == "ollama" else {"choices":[]}
+            truncated = {"message":{"content":"{"},"done_reason":"length"} if api == "ollama" else {
+                "choices":[{"message":{"content":"{"},"finish_reason":"length"}]}
+            cases = iter([
+                (401, {"error":key}),
+                (404, model_error),
+                (500, {"error":f"service failed ({key})"}),
+                (200, blank),
+                (200, b'{"missing":'),
+                (200, truncated),
+                "late response",
+            ])
+            with self.subTest(api=api), local_endpoint(api, lambda _: next(cases)) as (server, endpoint):
+                cfg = Config(endpoint=endpoint, model_api=api, key_env="GAIA_FIXTURE_TOKEN", model="missing-model")
+                client = ChatModel(cfg, lambda: 5, lambda _: None)
+                with patch.dict("os.environ", {"GAIA_FIXTURE_TOKEN":""}):
+                    with self.assertRaisesRegex(ValueError, "Modellschlüssel fehlt.*GAIA_FIXTURE_TOKEN"):
+                        client.complete(msg)
+                with patch.dict("os.environ", {"GAIA_FIXTURE_TOKEN":key+"\n"}):
+                    with self.assertRaisesRegex(ValueError, "enthält ungültige Zeichen") as raised:
+                        client.complete(msg)
+                    self.assertNotIn(key, str(raised.exception))
+                self.assertEqual(server.requests, [])
+                with patch.dict("os.environ", {"GAIA_FIXTURE_TOKEN":key}):
+                    for pattern in ("401.*Zugang abgelehnt", "404.*Modell 'missing-model' unbekannt",
+                                    r"500.*service failed \(\[redacted\]\)", "Leere", "abgeschnittenes HTTP-JSON",
+                                    "abgeschnitten.*Ausgabelimit"):
+                        with self.assertRaisesRegex(ValueError, pattern) as raised:
+                            client.complete(msg)
+                        self.assertNotIn(key, str(raised.exception))
+                    server.delay = 0.1
+                    with self.assertRaisesRegex(TimeoutError, "Zeitlimit beim Modellendpunkt"):
+                        ChatModel(cfg, lambda: .03, lambda _: None).complete(msg)
+
+    def test_legacy_and_explicit_routes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"config.toml"
+            for settings, api, suffix in [
+                ('endpoint = "http://localhost:11434/v1"\nollama_think = false', "ollama", "/api/chat"),
+                ('endpoint = "http://localhost:11434/v1"\nollama_think = true', "ollama", "/api/chat"),
+                ('endpoint = "http://localhost:11434/v1"', "openai", "/v1/chat/completions"),
+                ('endpoint = "http://localhost:11434/api/chat"\nmodel_api = "ollama"', "ollama", "/api/chat"),
+                ('endpoint = "http://localhost:11434/v1/chat/completions"\nmodel_api = "openai"\nollama_think = false',
+                 "openai", "/v1/chat/completions"),
+            ]:
+                path.write_text(settings, encoding="utf-8")
+                cfg = load_config(path)
+                self.assertEqual((cfg.api, cfg.chat_url), (api, "http://localhost:11434" + suffix))
 
 
 class PairedRun(unittest.TestCase):

@@ -44,6 +44,7 @@ class NativeOllamaTest(unittest.TestCase):
         with patch("gaia_agent.model.build_opener") as opener:
             send = opener.return_value.open
             for first in (True, False):
+                client.plan_required = first
                 send.return_value = io.BytesIO(b'{"message":{"content":"{}"},"done_reason":"stop"}')
                 client.complete(messages)
                 body = json.loads(send.call_args.args[0].data)

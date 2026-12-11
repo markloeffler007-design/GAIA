@@ -1,6 +1,7 @@
+import io
 import inspect
 import re
-import io
+from typing import get_args
 from urllib.parse import urlsplit
 
 from . import media, web
@@ -12,6 +13,14 @@ WIKIPEDIA_PAGE = re.compile(
     r"\bwikipedia\s+(?:page|article)\s+(?:for|on|about|titled|called)\s+(?:the\s+)?[\"“]?",
     re.I,
 )
+TOOL_HELP = {
+    "pdf": "PDF text. Page numbers start at 1. Use OCR on the same page for scans.",
+    "table": "Inspect columns and sheets. Data offsets start at 0.",
+    "rank_sums": "Filter by equality, sum by group, then sort descending. Accepts decimal commas.",
+    "image": "Image dimensions, common colors or RGB at a pixel.",
+    "vision": "Ask a visual question in English.",
+    "audio": "Transcribe audio with timestamps. The start position is in seconds.",
+}
 
 
 def requested_wikipedia_url(question, results):
@@ -41,40 +50,54 @@ class Toolbox:
         self.search_results = {}
         self.pages = {}
         self.methods = {"python": calculate}
-        if caps["web_search"] and config.source_domains:
+        if caps.get("web_search") and config.source_domains:
             self.methods.update(search=self.search, open_source=self.open_source)
         suffix = task.suffix
         if task.data is None:
             return
-        if suffix in (".csv", ".tsv") or (suffix == ".xlsx" and caps["table_xlsx"]):
+        if suffix in (".csv", ".tsv") or (suffix == ".xlsx" and caps.get("table_xlsx")):
             self.methods.update(table=self.table, rank_sums=self.rank_sums)
         if suffix in (".txt", ".md", ".json", ".jsonl", ".xml", ".csv", ".tsv", ".html"):
             self.methods["text"] = self.text
-        if suffix == ".pdf" and caps["pdf"]:
+        if suffix == ".pdf" and caps.get("pdf"):
             self.methods["pdf"] = self.pdf
         if suffix in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff") or (
-                suffix == ".pdf" and caps["pdf"]):
+                suffix == ".pdf" and caps.get("pdf")):
             for name in ("image", "ocr", "vision"):
-                if caps[name]:
+                if caps.get(name):
                     self.methods[name] = getattr(self, name)
-        if suffix in (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".mp4") and caps["audio"]:
+        if suffix in (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".mp4") and caps.get("audio"):
             self.methods["audio"] = self.audio
 
+    @property
+    def attachment_tools(self):
+        return self.methods.keys() - {"python", "search", "open_source"}
+
     def catalog(self):
-        return {k: str(inspect.signature(f)) for k, f in self.methods.items()}
+        return {name: (str(inspect.signature(method)) + " " + TOOL_HELP.get(name, "")).rstrip()
+                for name, method in self.methods.items()}
 
     def call(self, name, args):
+        self.validate(name, args)
+        return self.methods[name](**args)
+
+    def validate(self, name, args):
         if name not in self.methods or not isinstance(args, dict):
             raise ValueError("Werkzeug nicht verfügbar oder ungültige Argumente")
         if name == "search" and set(args) != {"query"}:
             raise ValueError('Call search with only {"query": "topic keywords"}. The page argument belongs to open_source.')
-        return self.methods[name](**args)
+        signature = inspect.signature(self.methods[name])
+        signature.bind(**args)
+        for key, value in args.items():
+            annotation = signature.parameters[key].annotation
+            if annotation is not inspect.Parameter.empty and type(value) not in (get_args(annotation) or (annotation,)):
+                raise ValueError(f"{name}.{key} erwartet {annotation}")
 
     def _web_timeout(self):
         remaining = self.remaining()
         return 15 if remaining is None else min(15, remaining)
 
-    def search(self, query):
+    def search(self, query: str):
         if not isinstance(query, str):
             raise ValueError("search expects a text query")
         query = query.strip()
@@ -94,18 +117,22 @@ class Toolbox:
         bound.apply_defaults()
         return tuple(bound.arguments.values())
 
-    def open_source(self, url, needle="", offset=0, page=1):
+    def open_source(self, url: str, needle: str = "", offset: int = 0, page: int = 1):
         if url not in self.urls:
             raise ValueError("URL muss aus einer zugelassenen Suche stammen")
+        if page < 1 or offset < 0:
+            raise ValueError("open_source erwartet eine positive Seite und einen nichtnegativen Offset")
         if url not in self.pages:
             self.pages[url] = web.retrieve(url, self.config.source_domains, self._web_timeout())
         dest, kind, encoding, data = self.pages[url]
         def scan_reader(payload, page_number):
             return media.ocr(payload, ".pdf", page_number, self.config, self.remaining())
-        fallback = scan_reader if self.caps["ocr"] and self.caps["pdf"] else None
+        if (kind == "application/pdf" or data.startswith(b"%PDF-")) and not self.caps.get("pdf"):
+            raise ValueError("Für Web-PDFs fehlt PyMuPDF (pip install '.[documents]')")
+        fallback = scan_reader if self.caps.get("ocr") and self.caps.get("pdf") else None
         return web.passage(dest, data, kind, encoding, page, offset, needle, fallback)
 
-    def text(self, start_line=1, lines=40):
+    def text(self, start_line: int = 1, lines: int = 40):
         text = self.task.data.decode("utf-8-sig").splitlines()
         if not 1 <= start_line <= len(text) or not 1 <= lines <= 200:
             raise ValueError(f"Zeilenbereich ungültig (Datei: {len(text)} Zeilen)")
@@ -134,7 +161,9 @@ class Toolbox:
         finally:
             wb.close()
 
-    def table(self, sheet="", start=0, limit=20, columns=None):
+    def table(self, sheet: str = "", start: int = 0, limit: int = 20, columns: list | None = None):
+        if columns is not None and not all(isinstance(column, str) for column in columns):
+            raise ValueError("table.columns muss eine Liste von Spaltennamen sein")
         title, sheets, rows = self._rows(sheet)
         if not rows and start == 0:
             return {"sheet": title, "sheets": sheets, "columns": [], "rows": [], "row_count": 0}
@@ -147,25 +176,29 @@ class Toolbox:
                 "row_count": len(body), "rows": [[str(row[i]) if row[i] is not None else "" for i in idx]
                                                  for row in body[start:start+limit]]}
 
-    def rank_sums(self, group, value, where, count, sheet=""):
+    def rank_sums(self, group: str, value: str, where: dict, count: int, sheet: str = ""):
+        if not all(isinstance(key, str) and type(item) in (str, int, float) for key, item in where.items()):
+            raise ValueError("rank_sums.where muss Spaltennamen auf Text oder Zahlen abbilden")
         title, _, rows = self._rows(sheet)
         return {"sheet": title, **rank(rows, group, value, where, count)}
 
-    def pdf(self, page=1, offset=0):
+    def pdf(self, page: int = 1, offset: int = 0):
         result = media.pdf_text(self.task.data, page)
         text = result["text"]
         if not 0 <= offset < len(text):
             raise ValueError("Textposition außerhalb der Seite")
         return {**result, "offset": offset, "text": text[offset:offset+6000]}
 
-    def ocr(self, page=1):
+    def ocr(self, page: int = 1):
         return media.ocr(self.task.data, self.task.suffix, page, self.config, self.remaining())
 
-    def vision(self, question, page=1):
+    def vision(self, question: str, page: int = 1):
         return media.visual_question(self.task.data, self.task.suffix, page, question, self.config)
 
-    def image(self, page=1, xy=None):
+    def image(self, page: int = 1, xy: list | None = None):
+        if xy is not None and (len(xy) != 2 or any(type(coord) is not int for coord in xy)):
+            raise ValueError("image.xy erwartet zwei ganze Pixelkoordinaten [x, y]")
         return media.image_info(self.task.data, self.task.suffix, page, xy)
 
-    def audio(self, start=0):
+    def audio(self, start: int | float = 0):
         return media.transcribe(self.task.data, self.config, start)

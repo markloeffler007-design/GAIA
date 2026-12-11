@@ -1,10 +1,16 @@
-# OpenAI-kompatibel; für lokale Server z.B. http://127.0.0.1:8000/v1,
-# deren tatsächlich geladenen Modellnamen und key_env = "" eintragen.
+# "openai" für Chat Completions, "ollama" für natives Ollama.
+model_api = "openai"
+# Für lokale Chat Completions z.B. http://127.0.0.1:8000/v1.
 endpoint = "https://api.openai.com/v1"
 model = "gpt-4o-mini-2024-07-18"
-token_parameter = "max_completion_tokens" # alternativ max_tokens
+# Nur für model_api = "openai". Manche kompatiblen Server brauchen max_tokens.
+token_parameter = "max_completion_tokens"
 key_env = "OPENAI_API_KEY"
-# Bei lokalem Ollama optional den vom Server gelieferten Denktext aufzeichnen.
+# Für lokales natives Ollama model_api = "ollama", endpoint = "http://127.0.0.1:11434",
+# den geladenen Modellnamen und bei schlüssellosem Betrieb key_env = "" setzen.
+# Ohne ollama_think gilt der Modellstandard. Bei unterstützten Modellen optional:
+# ollama_think = false
+# Bei lokalem nativem Ollama optional den gelieferten Denktext aufzeichnen.
 trace_ollama_thinking = false
 # Gilt für strukturierte Agenten- und Direktantworten über natives Ollama.
 ollama_repeat_penalty = 1.1

@@ -61,6 +61,41 @@ class Tools(unittest.TestCase):
             ChatModel(c,lambda:5,events.append).complete([{"role":"user","content":"Test"}])
         self.assertEqual(events,[])
 
+    def test_base_tools_and_optional_setup_diagnostics(self):
+        cfg = Config(search_provider="brave", search_key_env="GAIA_MISSING_BRAVE_TOKEN")
+        with patch("gaia_agent.media.ready_modules", return_value=False), patch("gaia_agent.media.shutil.which",
+                return_value=None), patch.dict("os.environ", {"GAIA_MISSING_BRAVE_TOKEN":""}):
+            caps = media.inspect_capabilities(cfg)
+        want = {"table_xlsx":"openpyxl", "pdf":"PyMuPDF", "image":"Pillow", "ocr":"tesseract",
+                "vision":"vision_dir", "audio":"whisper_dir", "web_search":"GAIA_MISSING_BRAVE_TOKEN"}
+        for name, requirement in want.items():
+            self.assertFalse(caps[name])
+            self.assertIn(requirement, caps["unavailable"][name])
+        box = Toolbox(Task("Rank", ".csv", b"City,Amount\nA,2\nB,1\n"), cfg, caps, lambda: 5)
+        self.assertEqual(set(box.catalog()), {"python", "table", "rank_sums", "text"})
+        self.assertEqual(box.call("text", {})["text"], "City,Amount\nA,2\nB,1")
+        self.assertEqual(box.call("rank_sums", {"group":"City","value":"Amount","where":{},"count":1})["ranking"],
+                         [["A","2"]])
+        self.assertEqual(box.call("python", {"expression":"35 + 17"})["value"], 52)
+
+    def test_argument_types_checked_before_tool_execution(self):
+        b = self.box(Task("Read", ".csv", b"City,Amount\nA,2\n"))
+        with patch("gaia_agent.tools.csv_rows") as rows:
+            for name, args in [
+                ("table", {"start":True}),
+                ("table", {"columns":"City"}),
+                ("table", {"columns":[1]}),
+                ("rank_sums", {"group":"City","value":"Amount","count":1,"where":[]}),
+                ("rank_sums", {"group":"City","value":"Amount","count":1,"where":{"City":{}}}),
+            ]:
+                with self.subTest(tool=name, args=args), self.assertRaises(ValueError):
+                    b.call(name, args)
+            rows.assert_not_called()
+        with patch("gaia_agent.web.retrieve") as retrieve:
+            with self.assertRaisesRegex(ValueError, "open_source.page"):
+                b.call("open_source", {"url":"https://en.wikipedia.org/wiki/Moon","page":True})
+            retrieve.assert_not_called()
+
     def test_web_source_policy(self):
         for url in ["file:///etc/hosts","https://wikipedia.org.example.com/a",
                     "https://wikipedia.org@github.com/x","https://en.wikipedia.org/GAIA_benchmark",

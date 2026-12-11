@@ -30,6 +30,7 @@ class Config:
     whisper_dir: str = ""
     ocr_language: str = "eng"
     max_attachment_mb: int = 32
+    model_api: str | None = None
 
     def __post_init__(self):
         for k in ("max_steps", "output_tokens", "total_tokens", "max_attachment_mb"):
@@ -39,22 +40,28 @@ class Config:
         if not math.isfinite(self.seconds) or self.seconds < 0:
             raise ValueError("seconds: ungültiger Grenzwert")
         u = urlsplit(self.endpoint)
-        if not (u.scheme == "https" or (u.scheme == "http" and u.hostname in
-                {"127.0.0.1", "localhost", "::1"})) or u.username or u.password or not u.hostname:
-            raise ValueError("Modellendpunkt braucht HTTPS oder lokales HTTP")
+        local = u.hostname in {"127.0.0.1", "localhost", "::1"}
+        if (not (u.scheme == "https" or (u.scheme == "http" and local))
+                or not u.hostname or u.username or u.password or u.query or u.fragment):
+            raise ValueError("Modellendpunkt braucht HTTPS oder lokales HTTP ohne Zugangsdaten, Query oder Fragment")
+        _ = u.port
+        if self.model_api not in (None, "openai", "ollama"):
+            raise ValueError("model_api muss openai oder ollama sein")
         if self.ollama_think is not None and type(self.ollama_think) is not bool:
             raise ValueError("ollama_think muss true oder false sein")
         if not math.isfinite(self.ollama_repeat_penalty) or self.ollama_repeat_penalty <= 0:
             raise ValueError("ollama_repeat_penalty muss positiv sein")
         if type(self.trace_ollama_thinking) is not bool:
             raise ValueError("trace_ollama_thinking muss true oder false sein")
-        if self.trace_ollama_thinking and (self.ollama_think is None or
-                                          u.hostname not in {"127.0.0.1", "localhost", "::1"}):
+        if self.trace_ollama_thinking and (self.api != "ollama" or not local):
             raise ValueError("trace_ollama_thinking erfordert einen lokalen Ollama-Endpunkt")
         if self.token_parameter not in {"max_tokens", "max_completion_tokens"}:
             raise ValueError("Unbekannter Ausgabetokenparameter")
-        if not self.model.strip():
+        if not isinstance(self.model, str) or not self.model.strip():
             raise ValueError("Modellname fehlt")
+        for field in ("key_env", "search_key_env"):
+            if not isinstance(getattr(self, field), str):
+                raise ValueError(f"{field} muss der Name einer Umgebungsvariable oder leer sein")
         if not isinstance(self.source_domains, (tuple, list)) or not all(
                 isinstance(s, str) and "." in s for s in self.source_domains):
             raise ValueError("source_domains muss eine Liste von Domains sein")
@@ -72,18 +79,40 @@ class Config:
             _ = url.port
 
     @property
+    def api(self):
+        # A previously configured thinking flag selected native Ollama.
+        return self.model_api or ("ollama" if self.ollama_think is not None else "openai")
+
+    @property
+    def chat_url(self):
+        endpoint = urlsplit(self.endpoint)
+        path = endpoint.path.rstrip("/")
+        if self.api == "ollama":
+            path = path.removesuffix("/api/chat").removesuffix("/v1").removesuffix("/api") + "/api/chat"
+        else:
+            path = path.removesuffix("/chat/completions") + "/chat/completions"
+        return endpoint._replace(path=path).geturl()
+
+    @property
     def wikipedia_host(self):
         return self.wikipedia_language + ".wikipedia.org"
 
-    def search_configured(self):
-        if not self.source_domains or self.search_provider == "none":
-            return False
+    def search_unavailable_reason(self):
+        if self.search_provider == "none":
+            return 'Websuche ist deaktiviert (search_provider = "none")'
+        if not self.source_domains:
+            return "source_domains enthält keine freigegebenen Quelldomains"
         if self.search_provider == "wikipedia":
-            return any(self.wikipedia_host == d or self.wikipedia_host.endswith("." + d)
-                       for d in self.source_domains)
-        if self.search_provider == "brave":
-            return bool(os.getenv(self.search_key_env))
-        return True
+            if not any(self.wikipedia_host == d or self.wikipedia_host.endswith("." + d)
+                       for d in self.source_domains):
+                return f"{self.wikipedia_host} fehlt in source_domains"
+        if self.search_provider == "brave" and not os.getenv(self.search_key_env):
+            return (f"Brave-Schlüssel fehlt: Umgebungsvariable {self.search_key_env}"
+                    if self.search_key_env else "Brave-Schlüssel fehlt: search_key_env konfigurieren")
+        return ""
+
+    def search_configured(self):
+        return not self.search_unavailable_reason()
 
     def model_ready(self):
         return not self.key_env or bool(os.getenv(self.key_env))

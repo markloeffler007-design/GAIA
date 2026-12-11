@@ -10,7 +10,7 @@ FUNCS = {"sum": sum, "min": min, "max": max, "round": round, "abs": abs,
          "sqrt": math.sqrt, "ceil": math.ceil, "floor": math.floor, "len": len}
 
 
-def calculate(expression):
+def calculate(expression: str):
     if not isinstance(expression, str) or len(expression) > 4000:
         raise ValueError("Ausdruck zu lang oder kein Text")
     try:

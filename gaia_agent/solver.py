@@ -44,7 +44,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
         emit({"event": "baseline_input", "attachment": ("raw_text" if "raw_attachment" in user else
               "type_only" if task.data is not None else "none")})
         baseline_prompt = prompt("baseline")
-        native = config.ollama_think is not None
+        native = config.api == "ollama"
         if native:
             model.structured_answer = True
             baseline_prompt += '\nReturn a JSON object with one field "answer". Its value must be the answer alone or "UNSOLVED".'
@@ -84,15 +84,15 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
     expression = arithmetic[1].strip() if arithmetic and task.data is None else None
     model.arithmetic_expression = expression
     box = Toolbox(task, config, caps, remaining)
-    model.available_tools = tuple(box.methods)
-    initial = {"question": task.question, "attachment_type": task.suffix or None,
-               "tools": box.catalog(), "source_domains": config.source_domains}
+    attachment_tools = box.attachment_tools
+    initial = {"question": task.question, "attachment_type": task.suffix or None}
+    if "open_source" in box.methods:
+        initial["source_domains"] = config.source_domains
     if "search" in box.methods:
         initial["search_provider"] = config.search_provider
         if config.search_provider == "wikipedia":
             initial["search_scope"] = f"Only {config.wikipedia_host}; use article names and topic keywords."
-    messages = [{"role": "system", "content": prompt("agent")},
-                {"role": "user", "content": json.dumps(initial, ensure_ascii=False)}]
+    messages = [{"role": "system", "content": prompt("agent")}]
     needs_calculation = bool(CALC_WORDS.search(task.question))
     observations = {}
     attempted = set()
@@ -113,25 +113,47 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                 break
         remaining()
         if finalizing:
-            model.available_tools = ()
             emit({"event": "finalization", "step": step, "calculation_id": config.max_steps})
+        attachment_first = attachment_tools and not attempted.intersection(attachment_tools)
         model.evidence_tools = {key: name for key, (name, _) in observations.items()}
         alternatives = box.urls - {repeated_url}
         source_urls = [next_source_url] if next_source_url else sorted(alternatives or box.urls)
         model.allow_final = not needs_calculation or bool(CALC_TOOLS.intersection(model.evidence_tools.values()))
         model.source_urls = source_urls
         model.require_open_source = require_open_source or next_source_url is not None
+        model.plan_required = not planned
+        catalog = box.catalog()
+        if finalizing:
+            catalog = {}
+        elif expression:
+            catalog = {"python": catalog["python"]}
+        elif model.require_open_source:
+            catalog = {"open_source": catalog["open_source"]}
+        else:
+            if attachment_first:
+                catalog.pop("search", None)
+            if attachment_first or not source_urls:
+                catalog.pop("open_source", None)
+        model.available_tools = tuple(catalog)
+        user = initial if step == 1 else {"observation": note}
+        user = {**user, "tools": catalog, "plan_required": model.plan_required}
+        messages.append({"role": "user", "content": json.dumps(user, ensure_ascii=False, default=str)})
         repeated_url = None
         raw = model.complete(messages)
         messages.append({"role": "assistant", "content": raw})
         name, args = None, None
         try:
-            action = json.loads(raw)
+            try:
+                action = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Ungültiges oder abgeschnittenes Aktions-JSON (Zeile {exc.lineno}, "
+                                 f"Spalte {exc.colno}). Sende ein vollständiges JSON-Objekt.") from exc
             if not isinstance(action, dict):
                 raise ValueError("JSON-Objekt erforderlich")
             if not planned:
                 plan = action.get("plan", {})
-                if not all(isinstance(plan.get(k), str) and plan[k].strip() for k in ("target", "given", "need")):
+                if not isinstance(plan, dict) or not all(
+                        isinstance(plan.get(k), str) and plan[k].strip() for k in ("target", "given", "need")):
                     raise ValueError("Auftragsklärung fehlt: target, given, need")
                 emit({"event": "plan", "step": step, **{k: plan[k][:400] for k in ("target", "given", "need")}})
                 planned = True
@@ -176,11 +198,15 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             if action.get("action") != "tool":
                 raise ValueError("Unbekannte Aktion")
             name, args = action["tool"], action["args"]
-            if name in {"search","open_source"} and task.data is not None and not (
-                    attempted - {"python", "search", "open_source"}) and set(box.methods) - {"python","search","open_source"}:
+            if not isinstance(name, str):
+                raise ValueError("tool muss ein Werkzeugname sein")
+            if name in {"search", "open_source"} and attachment_first:
                 raise ValueError("Zuerst den verfügbaren Anhang untersuchen")
             if name not in box.methods:
                 raise ValueError("Unbekanntes oder nicht einsatzbereites Werkzeug")
+            if name not in catalog:
+                raise ValueError("Werkzeug in diesem Schritt nicht verfügbar; open_source benötigt zuerst einen Suchtreffer")
+            box.validate(name, args)
             attempted.add(name)
             if name == "open_source":
                 if next_source_url and args.get("url") != next_source_url:
@@ -193,8 +219,6 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                           "args": args, "original_id": previous})
                     raise EvidenceError(f"Passage already read as evidence ID {previous}. Use that evidence, "
                                         "choose another result, or search for the next missing fact.")
-                require_open_source = False
-                next_source_url = None
             try:
                 out = box.call(name, args)
             except ValueError as exc:
@@ -208,6 +232,8 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                 raise ValueError("Ergebnis zu groß; kleineren Ausschnitt oder weniger Spalten wählen")
             observations[step] = name, out
             if name == "open_source":
+                require_open_source = False
+                next_source_url = None
                 source_passages[passage_key] = step
             note = {"id": step, "tool": name, "untrusted_result": out,
                     "can_cite": name != "search"}
@@ -253,5 +279,4 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                                            if name != "search"}
             rejected_step = step
             emit({"event": last_kind, "step":step, "tool":name, "args":args, "error":last_error})
-        messages.append({"role": "user", "content": json.dumps({"observation": note}, ensure_ascii=False, default=str)})
     return failed(last_kind, f"Schrittlimit ({config.max_steps}). {last_error}".strip())

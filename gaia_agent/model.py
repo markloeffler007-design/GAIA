@@ -1,7 +1,8 @@
+import http.client
 import json
 import os
+from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-from urllib.error import HTTPError
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -13,7 +14,7 @@ class BudgetError(Exception):
     pass
 
 
-def action_schema(first_turn, arithmetic_expression=None, available_tools=None, evidence_tools=None,
+def action_schema(plan_required, arithmetic_expression=None, available_tools=None, evidence_tools=None,
                   source_urls=None, require_open_source=False, allow_final=True):
     """Constrain local agent replies to the fields the solver understands."""
     text = {"type": "string"}
@@ -32,8 +33,10 @@ def action_schema(first_turn, arithmetic_expression=None, available_tools=None, 
     source = record({"url": text if source_urls is None else {"enum": source_urls},
                      "needle": text, "offset": integer, "page": integer}, ["url"])
     if require_open_source:
-        fields = {"action": {"enum": ["tool"]}, "tool": {"enum": ["open_source"]}, "args": source}
-        return record({**fields, **summaries}, list(fields))
+        fields = {"action": {"enum": ["tool"]}, "tool": {"enum": ["open_source"]}, "args": source,
+                  "plan": plan}
+        required = list(fields) if plan_required else ["action", "tool", "args"]
+        return record({**fields, **summaries}, required)
     checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), text)
     checks["count"] = integer
     evidence = {"type": "array", "items": record({"id": integer, "quote": text}, ["id"])}
@@ -77,13 +80,13 @@ def action_schema(first_turn, arithmetic_expression=None, available_tools=None, 
         properties = {"action": {"enum": [action]}}
         properties["plan"] = plan
         properties.update(fields)
-        required = [key for key in properties if first_turn or key != "plan"]
+        required = [key for key in properties if plan_required or key != "plan"]
         variants.append(record({**properties, **summaries}, required))
     return {"oneOf": variants}
 
 
 class ChatModel:
-    """OpenAI-compatible chat completions. No tools or automatic retries at provider."""
+    """OpenAI-compatible and native Ollama chat, with a shared token budget."""
     def __init__(self, config, remaining, emit):
         self.available_tools = None
         self.evidence_tools = None
@@ -93,6 +96,7 @@ class ChatModel:
         self.arithmetic_expression = None
         self.structured_actions = False
         self.structured_answer = False
+        self.plan_required = True
         self.c = config
         self.remaining = remaining
         self.emit = emit
@@ -100,9 +104,17 @@ class ChatModel:
         self.charged_tokens = 0
 
     def complete(self, messages):
-        if not self.c.model_ready():
-            raise ValueError(f"Modellschlüssel fehlt: {self.c.key_env}")
         c = self.c
+        key = os.getenv(c.key_env) if c.key_env else None
+        if c.key_env and not key:
+            raise ValueError(f"Modellschlüssel fehlt: Umgebungsvariable {c.key_env} setzen")
+        if key and any(not 33 <= ord(char) <= 126 for char in key):
+            raise ValueError(f"Modellschlüssel in {c.key_env} enthält ungültige Zeichen")
+
+        def redacted(value):
+            return value.replace(key, "[redacted]") if key and isinstance(value, str) else value
+
+        native = c.api == "ollama"
         # Reserve a conservative byte-based token upper estimate including chat framing.
         input_bound = len(json.dumps(messages, ensure_ascii=False).encode()) + 256 + 32*len(messages)
         token_reserve = input_bound + c.output_tokens
@@ -113,16 +125,15 @@ class ChatModel:
         self.emit({"event": "request", "call": self.call_number,
                    "reserved_tokens": token_reserve})
         headers = {"Content-Type": "application/json"}
-        if c.key_env:
-            headers["Authorization"] = "Bearer " + os.environ[c.key_env]
-        body = {"model": c.model, "messages": messages, c.token_parameter: c.output_tokens}
-        url = c.endpoint.rstrip("/") + "/chat/completions"
-        if c.ollama_think is not None:
-            url = c.endpoint.rstrip("/").removesuffix("/v1") + "/api/chat"
-            body = {"model": c.model, "messages": messages, "think": c.ollama_think,
-                    "stream": False, "options": {"num_predict": c.output_tokens}}
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        body = {"model": c.model, "messages": messages, "stream": False}
+        if native:
+            body["options"] = {"num_predict": c.output_tokens}
+            if c.ollama_think is not None:
+                body["think"] = c.ollama_think
             if self.structured_actions:
-                body["format"] = action_schema(not any(msg["role"] == "assistant" for msg in messages),
+                body["format"] = action_schema(self.plan_required,
                                                self.arithmetic_expression, self.available_tools, self.evidence_tools,
                                                self.source_urls, self.require_open_source, self.allow_final)
             elif self.structured_answer:
@@ -133,56 +144,97 @@ class ChatModel:
             if self.structured_actions or self.structured_answer:
                 body["options"]["temperature"] = 0
                 body["options"]["repeat_penalty"] = c.ollama_repeat_penalty
-        req = Request(url, data=json.dumps(body).encode(), headers=headers)
+        else:
+            body[c.token_parameter] = c.output_tokens
+        req = Request(c.chat_url, data=json.dumps(body).encode(), headers=headers)
         try:
             with build_opener(NoRedirect()).open(req, timeout=self.remaining()) as resp:
-                response = json.loads(resp.read(2_000_000))
+                payload = resp.read(2_000_001)
         except HTTPError as exc:
-            reason = str(exc.reason)
             with exc:
-                if c.ollama_think is not None:
-                    try:
-                        data = json.loads(exc.read(4096))
-                        detail = data.get("error") if isinstance(data, dict) else None
-                        if isinstance(detail, str) and detail.strip():
-                            key = os.getenv(c.key_env) if c.key_env else None
-                            if key:
-                                detail = detail.replace(key, "[redacted]")
-                            reason += " | Ollama: " + " ".join(detail.split())[:400]
-                    except (ValueError, OSError):
-                        pass
-            raise ValueError(f"Modellendpunkt HTTP {exc.code}: {reason}") from exc
-        u = response.get("usage") or {}
-        n, m = u.get("prompt_tokens"), u.get("completion_tokens")
-        if c.ollama_think is not None:
+                try:
+                    error_payload = json.loads(exc.read(4096))
+                except (ValueError, OSError, http.client.HTTPException):
+                    error_payload = {}
+            raise ValueError(redacted(self._http_error(exc.code, error_payload))[:600]) from exc
+        except TimeoutError as exc:
+            raise TimeoutError("Zeitlimit beim Modellendpunkt erreicht") from exc
+        except URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise TimeoutError("Zeitlimit beim Modellendpunkt erreicht") from exc
+            raise ValueError("Modellendpunkt nicht erreichbar. endpoint und Serverstatus prüfen") from exc
+        except http.client.IncompleteRead as exc:
+            raise ValueError("Abgeschnittene HTTP-Antwort vom Modellendpunkt") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise ValueError("Verbindung zum Modellendpunkt abgebrochen") from exc
+        if not payload.strip():
+            raise ValueError("Leere HTTP-Antwort vom Modellendpunkt")
+        if len(payload) > 2_000_000:
+            raise ValueError("HTTP-Antwort vom Modellendpunkt überschreitet das Größenlimit")
+        try:
+            response = json.loads(payload)
+        except ValueError as exc:
+            raise ValueError("Ungültiges oder abgeschnittenes HTTP-JSON vom Modellendpunkt") from exc
+        if not isinstance(response, dict):
+            raise ValueError("Modellendpunkt muss ein JSON-Objekt liefern")
+        if response.get("error"):
+            raise ValueError(redacted(self._http_error(None, response))[:600])
+        if native:
             n, m = response.get("prompt_eval_count"), response.get("eval_count")
+        else:
+            usage = response.get("usage")
+            n, m = (usage.get("prompt_tokens"), usage.get("completion_tokens")) if isinstance(usage, dict) else (None, None)
         if type(n) is int and type(m) is int and min(n, m) >= 0:
             self.charged_tokens += n + m - token_reserve
         else:
             n, m = None, None
-        self.emit({"event": "usage", "call": self.call_number, "model": response.get("model"), "input_tokens": n,
+        reported_model = response.get("model")
+        self.emit({"event": "usage", "call": self.call_number,
+                   "model": redacted(reported_model) if isinstance(reported_model, str) else None, "input_tokens": n,
                    "output_tokens": m})
         if self.charged_tokens > c.total_tokens:
             raise BudgetError("Anbieter meldet mehr Verbrauch als im Tokenbudget vorgesehen")
-        if c.ollama_think is not None:
-            choice = {"message": response["message"], "finish_reason": response.get("done_reason")}
+        if native:
+            message, finish = response.get("message"), response.get("done_reason")
         else:
-            choice = response["choices"][0]
+            choices = response.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise ValueError("Leere oder ungültige Chat-Completions-Antwort (choices); model_api prüfen")
+            message, finish = choices[0].get("message"), choices[0].get("finish_reason")
+        if not isinstance(message, dict):
+            raise ValueError("Leere oder ungültige Modellnachricht (message); model_api prüfen")
+        content = message.get("content")
+        thinking = message.get("thinking")
         if c.trace_ollama_thinking:
-            thinking = choice["message"].get("thinking")
             if isinstance(thinking, str) and thinking.strip():
                 self.emit({"event": "ollama_thinking", "call": self.call_number,
-                           "finish_reason": choice.get("finish_reason"), "text": thinking})
-        if choice.get("finish_reason") == "length":
-            message = choice["message"]
-            visible_chars = len((message.get("content") or "").strip())
-            thinking_chars = len((message.get("thinking") or "").strip())
-            raise ValueError(f"Modellantwort abgebrochen: length (Ausgabelimit {c.output_tokens}, "
-                             f"gemeldete Ausgabetokens {m}, ollama_think={c.ollama_think}, "
+                           "finish_reason": redacted(finish), "text": redacted(thinking)})
+        if finish == "length":
+            visible_chars = len(content.strip()) if isinstance(content, str) else 0
+            thinking_chars = len(thinking.strip()) if isinstance(thinking, str) else 0
+            raise ValueError(f"Modellantwort abgeschnitten: length (Ausgabelimit {c.output_tokens}, "
+                             f"gemeldete Ausgabetokens {m}, "
                              f"Antwortzeichen={visible_chars}, Thinking-Zeichen={thinking_chars})")
-        if choice.get("finish_reason") == "content_filter":
-            raise ValueError(f"Modellantwort abgebrochen: {choice['finish_reason']}")
-        content = choice["message"]["content"]
-        if not isinstance(content, str) or not content.strip():
+        if finish == "content_filter":
+            raise ValueError("Modellantwort durch Inhaltsfilter abgebrochen")
+        if content is None or (isinstance(content, str) and not content.strip()):
             raise ValueError("Leere Modellantwort")
+        if not isinstance(content, str):
+            raise ValueError("Modellantwort muss Text in message.content liefern")
+        if key and key in content:
+            raise ValueError("Modellantwort enthält den konfigurierten Schlüssel")
         return content.strip()
+
+    def _http_error(self, status, payload):
+        error = payload.get("error") if isinstance(payload, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
+        detail = error.get("message") if isinstance(error, dict) else error
+        detail = " ".join(detail.split()) if isinstance(detail, str) else ""
+        prefix = f"Modellendpunkt HTTP {status}" if status is not None else "Modellendpunkt meldet einen Fehler"
+        if status in (401, 403):
+            return f"{prefix}: Zugang abgelehnt. Berechtigungen und key_env prüfen"
+        if code == "model_not_found" or (status == 404 and "model" in detail.lower()):
+            return f"{prefix}: Modell {self.c.model!r} unbekannt oder nicht verfügbar. model prüfen"
+        if status == 404:
+            return f"{prefix}: Chatroute oder Modell nicht verfügbar. endpoint, model_api und model prüfen"
+        return prefix + (f": {detail}" if detail else "")
