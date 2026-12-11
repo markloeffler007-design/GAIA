@@ -7,6 +7,15 @@ CALC_WORDS = re.compile(r"\b(calculat(?:e|ion|ing)|compute|how many more|how muc
 NUMBER_ONLY = re.compile(r"\b(?:gib (?:ausschließlich|nur) die zahl aus|antworte nur mit der zahl|"
                          r"(?:answer|respond) (?:only with|with only) the number)\b", re.I)
 NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+COMMA_LIST = re.compile(r"\b(?:comma[- ]separated|kommagetrennt)\b", re.I)
+CITY_NAMES = r"(?:städte(?:namen)?|cities|city names)"
+CITY_LIST = re.compile(rf"\b{CITY_NAMES}\b", re.I)
+CITY_COUNT = re.compile(
+    rf"\b(?:welche|nenne|gib|which(?: are)?(?: the)?|name(?: the)?|top)\s+(\d{{1,3}}|[^\W\d_]+)\s+{CITY_NAMES}\b",
+    re.I,
+)
+COUNT_WORDS = dict(zip("eine zwei drei vier fünf sechs sieben acht neun zehn".split(), range(1, 11)))
+COUNT_WORDS.update(zip("one two three four five six seven eight nine ten".split(), range(1, 11)))
 
 
 CALC_TOOLS = {"python", "rank_sums"}
@@ -28,6 +37,33 @@ def clean_answer(value):
     return value.strip()
 
 
+def normalize_ranked_city_answer(action, task, observations):
+    """Derive list format and provenance from the question and a cited local ranking."""
+    question = task.question
+    requested = CITY_COUNT.search(question)
+    if not requested or not COMMA_LIST.search(question):
+        return action
+    count_text = requested[1].casefold()
+    count = int(count_text) if count_text.isdecimal() else COUNT_WORDS.get(count_text)
+    if count is None or not 2 <= count <= 100:
+        return action
+    if any(tool in {"search", "open_source"} for tool, _ in observations.values()):
+        return action
+    refs = action.get("evidence", [])
+    if not isinstance(refs, list) or not any(
+        isinstance(ref, dict) and type(ref.get("id")) is int
+        and observations.get(ref["id"], (None,))[0] == "rank_sums" for ref in refs
+    ):
+        return action
+    answer, checks = action.get("answer"), action.get("checks")
+    if not isinstance(answer, str) or not isinstance(checks, dict):
+        return action
+    separator = "," if re.search(r"\b(?:ohne leerzeichen|without spaces)\b", question, re.I) else ", "
+    basis = "calculation" if action.get("basis") == "research" else action.get("basis")
+    return {**action, "answer": separator.join(part.strip() for part in answer.split(",")),
+            "basis": basis, "checks": {**checks, "count": count, "separator": separator}}
+
+
 def check_shape(question, answer, checks):
     for k in ("year", "entity", "unit", "rounding", "order", "separator", "language"):
         if not isinstance(checks.get(k), str):
@@ -35,21 +71,24 @@ def check_shape(question, answer, checks):
     count, separator = checks["count"], checks["separator"]
     if type(count) is not int or count < 0:
         raise ValueError("Ungültige Anzahl")
-    if re.search(r"comma[- ]separated|kommagetrennt", question, re.I):
+    if COMMA_LIST.search(question):
         if separator.strip() != "," or count < 1:
             raise ValueError("Kommaliste mit expliziter Anzahl erforderlich")
+        separator = ","
     if count > 1 and not separator:
         raise ValueError("Trennzeichen fehlt")
     if count:
-        parts = answer.split(separator) if separator else [answer]
-        if len(parts) != count or not all(p.strip() for p in parts):
+        parts = [part.strip() for part in answer.split(separator)] if separator else [answer]
+        if len(parts) != count or not all(parts):
             raise ValueError("Ausgabe hat falsches Trennzeichen oder falsche Anzahl")
+        return parts
+    return [answer]
 
 
 def verify(action, task, observations, *, required_passages=None):
     answer = clean_answer(action.get("answer"))
     checks = action["checks"]
-    check_shape(task.question, answer, checks)
+    parts = check_shape(task.question, answer, checks)
     cited = set()
     cited_ids = set()
     numbers = []
@@ -105,8 +144,7 @@ def verify(action, task, observations, *, required_passages=None):
     if numbers and (number_only or checks["count"] <= 1) and NUMBER.fullmatch(numeric):
         if Decimal(numeric) not in numbers:
             raise CalculationError("Endzahl weicht vom belegten Werkzeugwert ab; Umrechnung und Rundung berechnen")
-    if rankings and checks["count"] > 1 and re.search(r"\b(Städte|Städtenamen|cities|city names)\b", task.question, re.I):
-        parts = [v.strip() for v in answer.split(checks["separator"])]
+    if rankings and checks["count"] > 1 and CITY_LIST.search(task.question):
         if not any([key for key, _ in values] == parts for values in rankings):
             raise CalculationError("Städtenamen oder Reihenfolge weichen von der Rangliste ab")
     return answer

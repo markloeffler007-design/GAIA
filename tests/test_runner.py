@@ -284,6 +284,35 @@ class FreeQuestions(unittest.TestCase):
         self.assertIn("Zitierte Passage fehlt", notes[3]["observation"]["error"])
         self.assertEqual(events[-1]["evidence"], [{"id":2,"quote":phrase}])
 
+    def test_csv_cli_accepts_verified_ranking_with_model_format_mismatch(self):
+        def reply(body):
+            if len(body["messages"]) < 6:
+                return scripted_reply(body)
+            observation = json.loads(body["messages"][-1]["content"])["observation"]
+            ranking = observation["untrusted_result"]["ranking"]
+            return output("final", answer=",".join(row[0] for row in ranking), basis="research",
+                          evidence=[{"id": 1}, {"id": observation["id"]}],
+                          checks={**CHECKS, "count": 2, "separator": ", "})
+
+        with tempfile.TemporaryDirectory() as tmp, local_endpoint("ollama", reply) as (server, endpoint):
+            config = Path(tmp)/"config.toml"
+            log = Path(tmp)/"ask.json"
+            config.write_text(f'model_api = "ollama"\nendpoint = "{endpoint}"\n'
+                              'key_env = ""\nmax_steps = 3\n', encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, "-m", "gaia_agent", "--config", str(config), "ask", CSV_QUESTION,
+                 "--attachment", "examples/umsatz.csv", "--log", str(log)],
+                cwd=ROOT, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"model_answer": "Leipzig, Bremen"})
+            events = json.loads(log.read_text(encoding="utf-8"))["events"]
+        self.assertEqual(len(server.requests), 3)
+        self.assertEqual([e["tool"] for e in events if e["event"] == "tool"], ["table", "rank_sums"])
+        self.assertEqual(events[-2]["candidate_answer"], "Leipzig,Bremen")
+        self.assertEqual(events[-2]["basis"], "research")
+        self.assertEqual(events[-1]["event"], "verified")
+        self.assertEqual(events[-1]["basis"], "calculation")
+
     def test_endpoint_errors_are_actionable_and_redacted(self):
         key = "test-endpoint-token"
         msg = [{"role":"user","content":"Test"}]

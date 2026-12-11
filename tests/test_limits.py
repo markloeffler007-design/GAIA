@@ -11,9 +11,9 @@ from gaia_agent.demo import solve_csv
 from gaia_agent.media import inspect_capabilities
 from gaia_agent.runner import validate
 from gaia_agent.solver import failed, solve
-from gaia_agent.verification import CalculationError, verify
+from gaia_agent.verification import CalculationError, EvidenceError, normalize_ranked_city_answer, verify
 from tests.test_demo import QUESTION, ROOT
-from tests.test_runner import CHECKS, final, fixture, output
+from tests.test_runner import CHECKS, CSV_QUESTION, final, fixture, output
 
 
 class AdditionalChecks(unittest.TestCase):
@@ -27,6 +27,23 @@ class AdditionalChecks(unittest.TestCase):
         action = json.loads(final("11","calculation",[{"id":2}]))
         with self.assertRaises(CalculationError):
             verify(action,Task("Calculate 2 * 5."),{2:("python",{"value":10})})
+
+    def test_ranked_city_format_keeps_count_order_and_source_checks(self):
+        task = Task(CSV_QUESTION)
+        observations = {2: ("rank_sums", {"ranking": [["A", "3"], ["B", "2"]]})}
+        action = {"answer":"A,B", "basis":"research", "evidence":[{"id":2}],
+                  "checks":{**CHECKS, "count":1, "separator":", "}}
+        normalized = normalize_ranked_city_answer(action, task, observations)
+        self.assertEqual(verify(normalized, task, observations), "A, B")
+        for answer, error in (("B,A", CalculationError), ("A", ValueError), ("A; B", ValueError)):
+            with self.subTest(answer=answer), self.assertRaises(error):
+                normalized = normalize_ranked_city_answer({**action, "answer":answer}, task, observations)
+                verify(normalized, task, observations)
+        web_observations = {**observations, 3: ("search", {"results": []})}
+        research = {**action, "checks":{**CHECKS, "count":2, "separator":", "}}
+        self.assertEqual(normalize_ranked_city_answer(research, task, web_observations), research)
+        with self.assertRaisesRegex(EvidenceError, "Geöffnete Webpassage fehlt"):
+            verify(research, task, web_observations)
 
     def test_general_table_loop(self):
         task = Task("Welche Städte haben 2023 den höchsten Umsatz? Gib zwei Namen kommagetrennt aus.",".csv",

@@ -8,7 +8,8 @@ from .demo import requested_year, solve_csv
 from .model import BudgetError, ChatModel
 from .tools import Toolbox, requested_wikipedia_url
 
-from .verification import CALC_TOOLS, CALC_WORDS, NUMBER_ONLY, CalculationError, EvidenceError, clean_answer, verify
+from .verification import (CALC_TOOLS, CALC_WORDS, NUMBER_ONLY, CalculationError, EvidenceError, clean_answer,
+                           normalize_ranked_city_answer, verify)
 
 
 def prompt(name):
@@ -174,7 +175,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                     decision[key] = value.strip()[:500]
             if action.get("action") == "final":
                 decision.update(candidate_answer=action.get("answer"), basis=action.get("basis"),
-                                evidence=action.get("evidence", []))
+                                evidence=action.get("evidence", []), checks=action.get("checks"))
             elif action.get("action") == "tool":
                 decision.update(tool=action.get("tool"), args=action.get("args"))
             elif action.get("action") == "unsolved":
@@ -202,6 +203,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                 required_passages = None
                 if requested_url is not None:
                     required_passages = {obs_id for key, obs_id in source_passages.items() if key[0] == requested_url}
+                action = normalize_ranked_city_answer(action, task, observations)
                 answer = verify(action, task, observations, required_passages=required_passages)
                 emit({"event": "verified", "step": step, "checks": action["checks"], "basis": action["basis"],
                       "evidence": action.get("evidence", [])})
