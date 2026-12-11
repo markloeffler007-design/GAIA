@@ -51,7 +51,7 @@ python -m pip install '.[dataset,documents]'
 cp config.example.toml config.toml
 ```
 
-Modellname, Modellversion, Endpunkt, Schlüsselvariable und Budgettarife stehen in `config.toml`. Der Adapter verwendet OpenAI-kompatible Chat Completions. Ein lokaler Server kann z. B. unter `http://127.0.0.1:8000/v1` laufen. Dafür den tatsächlich geladenen Modellnamen sowie bei schlüssellosem Betrieb `key_env = ""` eintragen. Das Feld `token_parameter` unterstützt `max_completion_tokens` und `max_tokens`. Das Beispiel für einen gehosteten Endpunkt liest `OPENAI_API_KEY` aus der Umgebung.
+Modellname, Modellversion, Endpunkt, Schlüsselvariable und Tokenlimits stehen in `config.toml`. Der Adapter verwendet OpenAI-kompatible Chat Completions. Ein lokaler Server kann z. B. unter `http://127.0.0.1:8000/v1` laufen. Dafür den tatsächlich geladenen Modellnamen sowie bei schlüssellosem Betrieb `key_env = ""` eintragen. Das Feld `token_parameter` unterstützt `max_completion_tokens` und `max_tokens`. Das Beispiel für einen gehosteten Endpunkt liest `OPENAI_API_KEY` aus der Umgebung.
 
 ### Websuche
 
@@ -111,7 +111,7 @@ Der Direktlauf verwendet denselben konfigurierten Endpunkt und Modellnamen. Er m
 | `manifest.json` | Modell und Einstellungen, Startzeit, Revision, Metadaten-Hash, ausgewählte IDs, verfügbare Werkzeuge |
 | `agent.jsonl`, `direct.jsonl` | Frage, Antwort oder leeres Feld, Status, Fehlergrund, Bewertung, Anhang-Hash, Zeit und Verbrauch je Aufgabe |
 | `agent-trace.jsonl`, `direct-trace.jsonl` | Frage, geordnete Ereignisse und endgültiges Bewertungsergebnis je Aufgabe |
-| `report.json` | Korrekt/gesamt, unbeantwortete Aufgaben, Fehlerklassen je Stufe und insgesamt, Laufzeit und Kostenangaben |
+| `report.json` | Korrekt/gesamt, unbeantwortete Aufgaben, Fehlerklassen je Stufe und insgesamt, Laufzeit und Tokenverbrauch |
 
 Im Agentenprotokoll stehen Schritt, vorgeschlagene Aktion, Werkzeuge, Quellenpassagen, vorläufige Antworten und Prüfergebnisse. Soweit das Modell sie liefert, stehen bei `decision` auch `decision_summary` und `revision_summary`. Nach einem abgelehnten Schritt zeigt `after_rejection_of_step` den Bezug zur Fehlermeldung. Das `ask`-Protokoll enthält ebenfalls die Frage. Der Direktlauf protokolliert seinen Antwortkandidaten. Der Einreichungsexport enthält weiterhin nur `task_id` und `model_answer`.
 
@@ -121,7 +121,7 @@ Die Bewertung folgt dem offiziellen GAIA-Scorer. Tests prüfen Zahlen, Reihenfol
 
 Mit `seconds = 0` in der TOML-Konfiguration laufen Agent und Direktmodell ohne Aufgabenzeitlimit. Modellanfragen haben dann ebenfalls keine clientseitige Zeitgrenze. Webabrufe behalten ihre eigene Netzwerkfrist. Positive Sekundenwerte begrenzen wie bisher die Laufzeit.
 
-Schritt-, Zeit-, Token- und Dollargrenzen gelten je Aufgabe und Vergleichsarm. Der Elternprozess kann einen hängenden Worker beenden. Vor einem Modellaufruf reserviert der Client Eingabebudget anhand der UTF-8-Länge samt Nachrichtenaufschlag sowie das volle Ausgabelimit. Gemeldete Token ersetzen die Reservierung. Dollarschätzungen verwenden die eingetragenen Tarife, die für den gewählten Anbieter passend festzulegen sind. Fehlende Nutzungsdaten erscheinen als `calls_without_usage` und führen zu `estimated_usd: null`. Suchdienst- und lokale Rechenkosten sind separat.
+Schritt-, Zeit- und Tokengrenzen gelten je Aufgabe und Vergleichsarm. Der Elternprozess kann einen hängenden Worker beenden. Vor einem Modellaufruf reserviert der Client Eingabebudget anhand der UTF-8-Länge samt Nachrichtenaufschlag sowie das volle Ausgabelimit. Gemeldete Token ersetzen die Reservierung. Fehlende Tokenangaben erscheinen als `calls_without_usage`. In bestehenden Konfigurationen werden die früheren Dollar- und Tarifwerte beim Laden ignoriert.
 
 ## Den Score ablesen
 

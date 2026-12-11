@@ -68,9 +68,8 @@ def run_task(task, config, caps, mode):
 def usage(events):
     calls = [e for e in events if e["event"] == "request"]
     replies = [e for e in events if e["event"] == "usage"]
-    known = [e for e in replies if e["estimated_usd"] is not None]
+    known = [e for e in replies if e["input_tokens"] is not None and e["output_tokens"] is not None]
     return {"calls": len(calls), "models_reported": sorted({e["model"] for e in replies if e["model"]}),
             "input_tokens_known": sum(e["input_tokens"] for e in known),
             "output_tokens_known": sum(e["output_tokens"] for e in known),
-            "estimated_usd_known": sum(e["estimated_usd"] for e in known),
             "calls_without_usage": len(calls)-len(known)}

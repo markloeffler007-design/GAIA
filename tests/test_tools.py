@@ -55,7 +55,7 @@ class Tools(unittest.TestCase):
             b.call("python",{"expression":"__import__('os')"})
 
     def test_budget_reservation(self):
-        c = Config(key_env="",max_usd=0.0)
+        c = Config(key_env="", total_tokens=1)
         events = []
         with self.assertRaises(BudgetError):
             ChatModel(c,lambda:5,events.append).complete([{"role":"user","content":"Test"}])

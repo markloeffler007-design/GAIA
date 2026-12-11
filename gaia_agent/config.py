@@ -19,9 +19,6 @@ class Config:
     seconds: float = 120.0
     output_tokens: int = 650
     total_tokens: int = 160000
-    max_usd: float = 0.10
-    input_usd_per_million: float = 1.0
-    output_usd_per_million: float = 4.0
     search_provider: str = "wikipedia"
     wikipedia_language: str = "en"
     searxng_url: str = "http://127.0.0.1:8080"
@@ -38,10 +35,8 @@ class Config:
             x = getattr(self, k)
             if type(x) is not int or x < 1:
                 raise ValueError(f"{k} muss eine positive ganze Zahl sein")
-        for k in ("seconds", "max_usd", "input_usd_per_million", "output_usd_per_million"):
-            x = getattr(self, k)
-            if not math.isfinite(x) or x < 0:
-                raise ValueError(f"{k}: ungültiger Grenzwert")
+        if not math.isfinite(self.seconds) or self.seconds < 0:
+            raise ValueError("seconds: ungültiger Grenzwert")
         u = urlsplit(self.endpoint)
         if not (u.scheme == "https" or (u.scheme == "http" and u.hostname in
                 {"127.0.0.1", "localhost", "::1"})) or u.username or u.password or not u.hostname:
@@ -95,4 +90,8 @@ def load_config(path):
     if path is None:
         return Config()
     with Path(path).open("rb") as f:
-        return Config(**tomllib.load(f))
+        settings = tomllib.load(f)
+    # Accept TOML files written before the removal of monetary estimates.
+    for legacy_key in ("max_usd", "input_usd_per_million", "output_usd_per_million"):
+        settings.pop(legacy_key, None)
+    return Config(**settings)

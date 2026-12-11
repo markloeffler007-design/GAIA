@@ -16,11 +16,6 @@ max_steps = 12
 seconds = 120
 output_tokens = 650
 total_tokens = 160000
-max_usd = 0.10
-# Beispielhafte Budgettarife in USD pro Million Tokens.
-# Mit den eigenen Anbieter-Obergrenzen belegen; privat betriebenes Modell ggf. 0.
-input_usd_per_million = 1.0
-output_usd_per_million = 4.0
 source_domains = ["wikipedia.org", "wikimedia.org", "nasa.gov", "loc.gov", "noaa.gov", "britannica.com", "olympics.com", "eurostat.ec.europa.eu", "who.int"]
 ocr_language = "eng"
 # Optionale lokale Modellverzeichnisse: BLIP-VQA bzw. CTranslate2-Whisper.

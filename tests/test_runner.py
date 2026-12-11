@@ -105,8 +105,7 @@ def fixture(root):
 
 def exercise(root, out, endpoint):
     fixture(root)
-    cfg = Config(endpoint=endpoint, model="fixture-chat-1", key_env="", max_steps=4,
-                 input_usd_per_million=0, output_usd_per_million=0)
+    cfg = Config(endpoint=endpoint, model="fixture-chat-1", key_env="", max_steps=4)
     return validate(root, "fixture-v1", cfg, out, synthetic=True)
 
 
@@ -116,7 +115,9 @@ class PairedRun(unittest.TestCase):
             base = Path(tmp)
             out = base/"run"
             cfg = base/"config.toml"
-            cfg.write_text(f'endpoint = "{endpoint}"\nkey_env = ""\nmodel = "fixture-chat-1"\n', encoding="utf-8")
+            cfg.write_text(f'endpoint = "{endpoint}"\nkey_env = ""\nmodel = "fixture-chat-1"\n'
+                           'max_usd = 0\ninput_usd_per_million = 1\noutput_usd_per_million = 4\n',
+                           encoding="utf-8")
             fixture(base/"data")
             with contextlib.redirect_stdout(io.StringIO()):
                 code = main(["--config",str(cfg),"validate","--snapshot",str(base/"data"),
@@ -124,6 +125,9 @@ class PairedRun(unittest.TestCase):
             self.assertEqual(code,0)
             report = json.loads((out/"report.json").read_text())
             self.assertEqual(report["dataset"],"synthetic")
+            for name in ("manifest.json", "agent.jsonl", "direct.jsonl", "report.json",
+                         "agent-trace.jsonl", "direct-trace.jsonl"):
+                self.assertNotIn("_usd", (out/name).read_text(encoding="utf-8"))
             for mode in ("agent", "direct"):
                 rows = [json.loads(line) for line in (out/(mode+".jsonl")).read_text(encoding="utf-8").splitlines()]
                 traces = [json.loads(line) for line in (out/(mode+"-trace.jsonl")).read_text(encoding="utf-8").splitlines()]

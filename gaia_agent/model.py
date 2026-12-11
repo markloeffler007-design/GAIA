@@ -86,7 +86,6 @@ class ChatModel:
         self.emit = emit
         self.call_number = 0
         self.charged_tokens = 0
-        self.charged_usd = 0.0
 
     def complete(self, messages):
         if not self.c.model_ready():
@@ -95,14 +94,12 @@ class ChatModel:
         # Reserve a conservative byte-based token upper estimate including chat framing.
         input_bound = len(json.dumps(messages, ensure_ascii=False).encode()) + 256 + 32*len(messages)
         token_reserve = input_bound + c.output_tokens
-        price = (input_bound*c.input_usd_per_million + c.output_tokens*c.output_usd_per_million) / 1e6
-        if self.charged_tokens + token_reserve > c.total_tokens or self.charged_usd + price > c.max_usd:
-            raise BudgetError("Nächster Modellaufruf überschreitet das konfigurierte Budget")
+        if self.charged_tokens + token_reserve > c.total_tokens:
+            raise BudgetError("Nächster Modellaufruf überschreitet das konfigurierte Tokenbudget")
         self.charged_tokens += token_reserve
-        self.charged_usd += price
         self.call_number += 1
         self.emit({"event": "request", "call": self.call_number,
-                   "reserved_usd": price, "reserved_tokens": token_reserve})
+                   "reserved_tokens": token_reserve})
         headers = {"Content-Type": "application/json"}
         if c.key_env:
             headers["Authorization"] = "Bearer " + os.environ[c.key_env]
@@ -145,15 +142,14 @@ class ChatModel:
         n, m = u.get("prompt_tokens"), u.get("completion_tokens")
         if c.ollama_think is not None:
             n, m = response.get("prompt_eval_count"), response.get("eval_count")
-        cost = None
         if type(n) is int and type(m) is int and min(n, m) >= 0:
-            cost = (n*c.input_usd_per_million + m*c.output_usd_per_million)/1e6
             self.charged_tokens += n + m - token_reserve
-            self.charged_usd += cost - price
+        else:
+            n, m = None, None
         self.emit({"event": "usage", "call": self.call_number, "model": response.get("model"), "input_tokens": n,
-                   "output_tokens": m, "estimated_usd": cost})
-        if self.charged_tokens > c.total_tokens or self.charged_usd > c.max_usd:
-            raise BudgetError("Anbieter meldet mehr Verbrauch als im Budget vorgesehen")
+                   "output_tokens": m})
+        if self.charged_tokens > c.total_tokens:
+            raise BudgetError("Anbieter meldet mehr Verbrauch als im Tokenbudget vorgesehen")
         if c.ollama_think is not None:
             choice = {"message": response["message"], "finish_reason": response.get("done_reason")}
         else:

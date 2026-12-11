@@ -27,6 +27,11 @@ class NativeOllamaTest(unittest.TestCase):
                              "stream": False, "messages": messages,
                              "options": {"num_predict": config.output_tokens}})
             self.assertEqual(events[-1]["output_tokens"], 3)
+            from gaia_agent.runtime import usage
+            totals = usage(events)
+            self.assertEqual(totals["input_tokens_known"], 60)
+            self.assertEqual(totals["output_tokens_known"], 3)
+            self.assertEqual(totals["calls_without_usage"], 0)
             reply["done_reason"] = "length"
             send.return_value = io.BytesIO(json.dumps(reply).encode())
             with self.assertRaisesRegex(ValueError, "length.*650.*3"):

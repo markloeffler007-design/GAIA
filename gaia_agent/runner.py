@@ -66,11 +66,9 @@ def summarize(rows):
     return {"scores": {k: group(v) for k, v in groups.items()},
             "seconds": sum(r["seconds"] for r in rows),
             "calls": sum(r["usage"]["calls"] for r in rows),
-            "estimated_usd": (sum(r["usage"]["estimated_usd_known"] for r in rows)
-                              if all(r["usage"]["calls_without_usage"] == 0 for r in rows) else None),
             "models_reported": sorted({m for r in rows for m in r["usage"]["models_reported"]}),
             **{key: sum(r["usage"][key] for r in rows) for key in
-               ("input_tokens_known","output_tokens_known","estimated_usd_known","calls_without_usage")}}
+               ("input_tokens_known","output_tokens_known","calls_without_usage")}}
 
 
 def validate(root, revision, config, out, ids=None, levels=None, limit=None, synthetic=False):
