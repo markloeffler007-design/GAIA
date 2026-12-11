@@ -14,7 +14,7 @@ class BudgetError(Exception):
 
 
 def action_schema(first_turn, arithmetic_expression=None, available_tools=None, evidence_tools=None,
-                  source_urls=None, require_open_source=False):
+                  source_urls=None, require_open_source=False, allow_final=True):
     """Constrain local agent replies to the fields the solver understands."""
     text = {"type": "string"}
     def record(fields, required):
@@ -69,11 +69,11 @@ def action_schema(first_turn, arithmetic_expression=None, available_tools=None, 
     bases = ["attachment", "research", "calculation"]
     if evidence_tools is None or "search" not in evidence_tools.values():
         bases.insert(0, "given")
-    for action, fields in tool_actions + [
-        ("final", {"answer": text, "basis": {"enum": bases},
-                   "evidence": evidence, "checks": record(checks, list(checks))}),
-        ("unsolved", {"reason": text}),
-    ]:
+    if allow_final:
+        tool_actions.append(("final", {"answer": text, "basis": {"enum": bases},
+                                       "evidence": evidence, "checks": record(checks, list(checks))}))
+    tool_actions.append(("unsolved", {"reason": text}))
+    for action, fields in tool_actions:
         properties = {"action": {"enum": [action]}}
         properties["plan"] = plan
         properties.update(fields)
@@ -89,6 +89,7 @@ class ChatModel:
         self.evidence_tools = None
         self.source_urls = None
         self.require_open_source = False
+        self.allow_final = True
         self.arithmetic_expression = None
         self.structured_actions = False
         self.structured_answer = False
@@ -123,7 +124,7 @@ class ChatModel:
             if self.structured_actions:
                 body["format"] = action_schema(not any(msg["role"] == "assistant" for msg in messages),
                                                self.arithmetic_expression, self.available_tools, self.evidence_tools,
-                                               self.source_urls, self.require_open_source)
+                                               self.source_urls, self.require_open_source, self.allow_final)
             elif self.structured_answer:
                 body["format"] = {
                     "type": "object", "required": ["answer"], "additionalProperties": False,

@@ -6,6 +6,9 @@ CALC_WORDS = re.compile(r"\b(calculat(?:e|ion|ing)|compute|how many more|how muc
                         r"percentage change|difference between|berechne|gesamtumsatz|mittelwert)\b", re.I)
 
 
+CALC_TOOLS = {"python", "rank_sums"}
+
+
 class EvidenceError(ValueError):
     pass
 
@@ -81,8 +84,8 @@ def verify(action, task, observations, *, required_passages=None):
             raise EvidenceError("Geöffnete Webpassage fehlt")
     elif basis != "calculation":
         raise EvidenceError("Unbekannte Belegart")
-    if (basis == "calculation" or CALC_WORDS.search(task.question)) and not cited & {"python", "rank_sums"}:
-        raise CalculationError("Rechenbeleg fehlt")
+    if (basis == "calculation" or CALC_WORDS.search(task.question)) and not cited & CALC_TOOLS:
+        raise CalculationError("Rechenbeleg fehlt. Cite the successful python or rank_sums result ID.")
     if required_passages is not None and not cited_ids.intersection(required_passages):
         ids = ", ".join(map(str, sorted(required_passages)))
         raise EvidenceError(f"Cite the quote from the Wikipedia article named in the question (IDs: {ids})."

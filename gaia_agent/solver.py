@@ -7,7 +7,7 @@ from .demo import requested_year, solve_csv
 from .model import BudgetError, ChatModel
 from .tools import Toolbox, requested_wikipedia_url
 
-from .verification import CalculationError, EvidenceError, clean_answer, verify
+from .verification import CALC_TOOLS, CALC_WORDS, CalculationError, EvidenceError, clean_answer, verify
 
 
 def prompt(name):
@@ -93,6 +93,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             initial["search_scope"] = f"Only {config.wikipedia_host}; use article names and topic keywords."
     messages = [{"role": "system", "content": prompt("agent")},
                 {"role": "user", "content": json.dumps(initial, ensure_ascii=False)}]
+    needs_calculation = bool(CALC_WORDS.search(task.question))
     observations = {}
     attempted = set()
     planned = False
@@ -109,6 +110,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
         model.evidence_tools = {key: name for key, (name, _) in observations.items()}
         alternatives = box.urls - {repeated_url}
         source_urls = [next_source_url] if next_source_url else sorted(alternatives or box.urls)
+        model.allow_final = not needs_calculation or bool(CALC_TOOLS.intersection(model.evidence_tools.values()))
         model.source_urls = source_urls
         model.require_open_source = require_open_source or next_source_url is not None
         repeated_url = None
@@ -152,6 +154,8 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                 return failed(last_kind if last_kind != "step_limit" else "missing_facts",
                               action.get("reason") or last_error or "Keine ausreichende Evidenz")
             if action.get("action") == "final":
+                if not model.allow_final:
+                    raise CalculationError("Rechenbeleg fehlt. Find any missing inputs, then call python or rank_sums.")
                 required_passages = None
                 if requested_url is not None:
                     required_passages = {obs_id for key, obs_id in source_passages.items() if key[0] == requested_url}
