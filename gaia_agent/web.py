@@ -36,22 +36,40 @@ def allowed(url, domains):
 
 
 class VisibleText(HTMLParser):
+    VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+            "meta", "param", "source", "track", "wbr"}
+
     def __init__(self):
         super().__init__()
-        self.hidden = 0
+        self.stack = []
         self.parts = []
+        self.body = []
+        self.main = []
 
     def handle_starttag(self, tag, attrs):
-        if tag in {"script", "style", "noscript", "svg"}:
-            self.hidden += 1
+        if tag in self.VOID:
+            return
+        _, hidden, main, navigation = self.stack[-1] if self.stack else (None, False, False, False)
+        role = dict(attrs).get("role")
+        self.stack.append((tag, hidden or tag in {"script", "style", "noscript", "svg"},
+                           main or tag in {"main", "article"} or role == "main",
+                           navigation or tag in {"nav", "aside", "footer"} or role == "navigation"))
 
     def handle_endtag(self, tag):
-        if tag in {"script", "style", "noscript", "svg"}:
-            self.hidden = max(0, self.hidden - 1)
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == tag:
+                del self.stack[i:]
+                return
 
     def handle_data(self, data):
-        if not self.hidden:
-            self.parts.append(data)
+        _, hidden, main, navigation = self.stack[-1] if self.stack else (None, False, False, False)
+        if hidden:
+            return
+        self.parts.append(data)
+        if not navigation:
+            self.body.append(data)
+            if main:
+                self.main.append(data)
 
 
 def search_json(endpoint, params, timeout, headers=None):
@@ -184,18 +202,32 @@ def passage(url, payload, kind, encoding, page, offset, needle, scan_reader=None
         if kind != "text/plain":
             parser = VisibleText()
             parser.feed(text)
-            text = " ".join(parser.parts)
+            full_text = " ".join(" ".join(parser.parts).split())
+            if FORBIDDEN.search(full_text):
+                raise ValueError("Ausgeschlossenes Benchmark-Material auf der Seite")
+            text = " ".join(parser.main)
+            if text.strip():
+                method = "html-main"
+            else:
+                text = " ".join(parser.body)
+                method = "html-body"
         text = " ".join(text.split())
     else:
         raise ValueError(f"Nicht lesbarer Web-Medientyp {kind}")
     if FORBIDDEN.search(text):
         raise ValueError("Ausgeschlossenes Benchmark-Material auf der Seite")
-    if needle:
-        start = text.casefold().find(needle.casefold())
-        if start < 0:
-            raise ValueError("Suchbegriff in dieser Seite nicht gefunden")
-        offset = max(0, start - 300)
     if type(offset) is not int or not 0 <= offset < len(text):
         raise ValueError("Text leer oder Startposition außerhalb der Quelle")
+    if not isinstance(needle, str):
+        raise ValueError("needle muss ein Text sein")
+    match_offset = None
+    if needle:
+        match = re.compile(re.escape(needle), re.I).search(text, offset)
+        if not match:
+            raise ValueError("Suchbegriff ab dieser Position nicht in der Quelle gefunden")
+        match_offset = match.start()
+        offset = max(offset, match_offset - 300)
+    end = min(offset + 4000, len(text))
     return {"url": url, "page": page if is_pdf else None, "method": method,
-            "offset": offset, "text": text[offset:offset+4000], "length": len(text)}
+            "offset": offset, "text": text[offset:end], "length": len(text),
+            "next_offset": end if end < len(text) else None, "match_offset": match_offset}

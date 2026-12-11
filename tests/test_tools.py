@@ -74,6 +74,27 @@ class Tools(unittest.TestCase):
         self.assertNotIn("bad",out["text"])
         self.assertIn("full moon",out["text"])
 
+    def test_web_passage_uses_article_body_and_can_continue(self):
+        html = (b"<nav>" + b"perigee menu " * 400 + b"</nav><main>"
+                b"<h1>Article title</h1><p>First perigee mention.</p><nav>Inline controls</nav>"
+                + b"<p>" + b"other text " * 550 + b"</p>"
+                + b"<table><tr><td>Minimum perigee</td><td>123 units</td></tr></table></main>")
+        first = web.passage("u", html, "text/html", "utf-8", 1, 0, "perigee")
+        self.assertEqual(first["method"], "html-main")
+        self.assertIn("Article title", first["text"])
+        self.assertNotIn("menu", first["text"])
+        self.assertNotIn("Inline controls", first["text"])
+        self.assertNotIn("123 units", first["text"])
+        later = web.passage("u", html, "text/html", "utf-8", 1, first["next_offset"], "perigee")
+        self.assertIn("Minimum perigee 123 units", later["text"])
+        self.assertGreater(later["match_offset"], first["match_offset"])
+        self.assertIsNone(later["next_offset"])
+
+    def test_web_passage_still_checks_text_outside_main(self):
+        html = b"<nav>GAIA benchmark solutions</nav><main><p>Text</p></main>"
+        with self.assertRaisesRegex(ValueError, "Benchmark"):
+            web.passage("u", html, "text/html", "utf-8", 1, 0, "")
+
     def test_xlsx_sheet_location(self):
         if not self.caps["table_xlsx"]:
             self.skipTest("openpyxl fehlt")
