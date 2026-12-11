@@ -126,3 +126,26 @@ class NativeOllamaTest(unittest.TestCase):
                 self.assertFalse(body["format"]["additionalProperties"])
                 self.assertNotIn("tools", body)
                 self.assertIn('one field "answer"', body["messages"][0]["content"])
+
+    def test_native_citation_schema_excludes_search_hits(self):
+        from gaia_agent.model import action_schema
+        listing = {1: "search", 2: "open_source", 3: "python", 4: "search"}
+        schema = action_schema(False, available_tools=["search", "open_source", "python"], evidence_tools=listing)
+        final_action = next(v for v in schema["oneOf"] if v["properties"]["action"]["enum"] == ["final"])
+        passages, calculation = final_action["properties"]["evidence"]["items"]["oneOf"]
+        self.assertEqual(passages["properties"]["id"], {"enum": [2]})
+        self.assertEqual(passages["required"], ["id", "quote"])
+        self.assertEqual(calculation["properties"]["id"], {"enum": [3]})
+        self.assertEqual(calculation["required"], ["id"])
+
+    def test_native_http_error_reports_redacted_ollama_detail(self):
+        from urllib.error import HTTPError
+        config = Config(endpoint="http://localhost:11434/v1", model="qwen3:4b",
+                        key_env="TEST_OLLAMA_KEY", ollama_think=False)
+        model = ChatModel(config, lambda: 10, lambda _: None)
+        with patch.dict("os.environ", {"TEST_OLLAMA_KEY": "secret-key"}), patch("gaia_agent.model.build_opener") as opener:
+            opener.return_value.open.side_effect = HTTPError(
+                "http://localhost:11434/api/chat", 500, "Internal Server Error", {},
+                io.BytesIO(b'{"error":"runner stopped (secret-key)"}'))
+            with self.assertRaisesRegex(ValueError, r"HTTP 500.*runner stopped \(\[redacted\]\)"):
+                model.complete([])

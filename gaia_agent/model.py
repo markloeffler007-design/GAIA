@@ -13,7 +13,7 @@ class BudgetError(Exception):
     pass
 
 
-def action_schema(first_turn, arithmetic_expression=None, available_tools=None):
+def action_schema(first_turn, arithmetic_expression=None, available_tools=None, evidence_tools=None):
     """Constrain local agent replies to the fields the solver understands."""
     text = {"type": "string"}
     def record(fields, required):
@@ -29,7 +29,19 @@ def action_schema(first_turn, arithmetic_expression=None, available_tools=None):
     integer = {"type": "integer"}
     checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), text)
     checks["count"] = integer
-    citation = record({"id": integer, "quote": text}, ["id"])
+    evidence = {"type": "array", "items": record({"id": integer, "quote": text}, ["id"])}
+    if evidence_tools is not None:
+        passages = [key for key, name in evidence_tools.items() if name == "open_source"]
+        other = [key for key, name in evidence_tools.items() if name not in {"search", "open_source"}]
+        citations = []
+        if passages:
+            citations.append(record({"id": {"enum": passages}, "quote": text}, ["id", "quote"]))
+        if other:
+            citations.append(record({"id": {"enum": other}, "quote": text}, ["id"]))
+        if not citations:
+            evidence["maxItems"] = 0
+        else:
+            evidence["items"] = citations[0] if len(citations) == 1 else {"oneOf": citations}
     variants = []
     generic_args = {"type": "object", "additionalProperties": True}
     tool_actions = []
@@ -49,7 +61,7 @@ def action_schema(first_turn, arithmetic_expression=None, available_tools=None):
             tool_actions.append(("tool", {"tool": {"enum": others}, "args": generic_args}))
     for action, fields in tool_actions + [
         ("final", {"answer": text, "basis": {"enum": ["given", "attachment", "research", "calculation"]},
-                   "evidence": {"type": "array", "items": citation}, "checks": record(checks, list(checks))}),
+                   "evidence": evidence, "checks": record(checks, list(checks))}),
         ("unsolved", {"reason": text}),
     ]:
         properties = {"action": {"enum": [action]}}
@@ -64,6 +76,7 @@ class ChatModel:
     """OpenAI-compatible chat completions. No tools or automatic retries at provider."""
     def __init__(self, config, remaining, emit):
         self.available_tools = None
+        self.evidence_tools = None
         self.arithmetic_expression = None
         self.structured_actions = False
         self.structured_answer = False
@@ -97,7 +110,7 @@ class ChatModel:
                     "stream": False, "options": {"num_predict": c.output_tokens}}
             if self.structured_actions:
                 body["format"] = action_schema(not any(msg["role"] == "assistant" for msg in messages),
-                                               self.arithmetic_expression, self.available_tools)
+                                               self.arithmetic_expression, self.available_tools, self.evidence_tools)
             elif self.structured_answer:
                 body["format"] = {
                     "type": "object", "required": ["answer"], "additionalProperties": False,
@@ -110,7 +123,20 @@ class ChatModel:
             with build_opener(NoRedirect()).open(req, timeout=self.remaining()) as resp:
                 response = json.loads(resp.read(2_000_000))
         except HTTPError as exc:
-            raise ValueError(f"Modellendpunkt HTTP {exc.code}: {exc.reason}") from exc
+            reason = str(exc.reason)
+            with exc:
+                if c.ollama_think is not None:
+                    try:
+                        data = json.loads(exc.read(4096))
+                        detail = data.get("error") if isinstance(data, dict) else None
+                        if isinstance(detail, str) and detail.strip():
+                            key = os.getenv(c.key_env) if c.key_env else None
+                            if key:
+                                detail = detail.replace(key, "[redacted]")
+                            reason += " | Ollama: " + " ".join(detail.split())[:400]
+                    except (ValueError, OSError):
+                        pass
+            raise ValueError(f"Modellendpunkt HTTP {exc.code}: {reason}") from exc
         u = response.get("usage") or {}
         n, m = u.get("prompt_tokens"), u.get("completion_tokens")
         if c.ollama_think is not None:

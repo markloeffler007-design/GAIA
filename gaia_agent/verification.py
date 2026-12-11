@@ -53,7 +53,7 @@ def verify(action, task, observations):
             raise EvidenceError("Ungültiger Belegverweis")
         name, result = observations[key]
         if name == "search":
-            raise EvidenceError("Suchtreffer sind keine geprüften Passagen")
+            raise EvidenceError(f"ID {key} is a search hit. Cite the open_source result ID and quote the exact passage.")
         if name == "open_source":
             quote = ref.get("quote", "")
             if not isinstance(quote, str) or not quote.strip() or quote not in result["text"]:

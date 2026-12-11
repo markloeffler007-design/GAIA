@@ -99,6 +99,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
     last_kind = "step_limit"
     for step in range(1, config.max_steps+1):
         remaining()
+        model.evidence_tools = {key: name for key, (name, _) in observations.items()}
         raw = model.complete(messages)
         messages.append({"role": "assistant", "content": raw})
         name, args = None, None
@@ -143,7 +144,8 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             if len(json.dumps(out, default=str, ensure_ascii=False)) > 24000:
                 raise ValueError("Ergebnis zu groß; kleineren Ausschnitt oder weniger Spalten wählen")
             observations[step] = name, out
-            note = {"id": step, "tool": name, "untrusted_result": out}
+            note = {"id": step, "tool": name, "untrusted_result": out,
+                    "can_cite": name != "search"}
             emit({"event":"tool", "id":step, "tool":name, "args":args, "result":out})
             if expression and type(out.get("value")) is int:
                 checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), "")
@@ -166,6 +168,9 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             if isinstance(exc, CalculationError):
                 last_kind = "calculation_error"
             note = {"error": last_error}
+            if isinstance(exc, EvidenceError):
+                note["citable_results"] = {key: name for key, (name, _) in observations.items()
+                                           if name != "search"}
             emit({"event": last_kind, "tool":name, "args":args, "error":last_error})
         messages.append({"role": "user", "content": json.dumps({"observation": note}, ensure_ascii=False, default=str)})
     return failed(last_kind, f"Schrittlimit ({config.max_steps}). {last_error}".strip())
