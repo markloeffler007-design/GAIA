@@ -15,7 +15,7 @@ class BudgetError(Exception):
 
 
 def action_schema(plan_required, arithmetic_expression=None, available_tools=None, evidence_tools=None,
-                  source_urls=None, require_open_source=False, allow_final=True):
+                  source_urls=None, require_open_source=False, allow_final=True, final_basis=None):
     """Constrain local agent replies to the fields the solver understands."""
     text = {"type": "string"}
     def record(fields, required):
@@ -28,7 +28,8 @@ def action_schema(plan_required, arithmetic_expression=None, available_tools=Non
         args = record({"expression": {"enum": [arithmetic_expression]}}, ["expression"])
         fields = {"action": {"enum": ["tool"]}, "tool": {"enum": ["python"]}, "args": args,
                   "plan": plan}
-        return record({**fields, **summaries}, list(fields))
+        required = list(fields) if plan_required else ["action", "tool", "args"]
+        return record({**fields, **summaries}, required)
     integer = {"type": "integer"}
     source = record({"url": text if source_urls is None else {"enum": source_urls},
                      "needle": text, "offset": integer, "page": integer}, ["url"])
@@ -72,6 +73,8 @@ def action_schema(plan_required, arithmetic_expression=None, available_tools=Non
     bases = ["attachment", "research", "calculation"]
     if evidence_tools is None or "search" not in evidence_tools.values():
         bases.insert(0, "given")
+    if final_basis is not None:
+        bases = [final_basis]
     if allow_final:
         tool_actions.append(("final", {"answer": text, "basis": {"enum": bases},
                                        "evidence": evidence, "checks": record(checks, list(checks))}))
@@ -94,6 +97,7 @@ class ChatModel:
         self.require_open_source = False
         self.allow_final = True
         self.arithmetic_expression = None
+        self.final_basis = None
         self.structured_actions = False
         self.structured_answer = False
         self.plan_required = True
@@ -135,7 +139,8 @@ class ChatModel:
             if self.structured_actions:
                 body["format"] = action_schema(self.plan_required,
                                                self.arithmetic_expression, self.available_tools, self.evidence_tools,
-                                               self.source_urls, self.require_open_source, self.allow_final)
+                                               self.source_urls, self.require_open_source, self.allow_final,
+                                               self.final_basis)
             elif self.structured_answer:
                 body["format"] = {
                     "type": "object", "required": ["answer"], "additionalProperties": False,

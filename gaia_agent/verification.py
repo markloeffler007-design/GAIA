@@ -97,9 +97,10 @@ def verify(action, task, observations, *, required_passages=None):
         raise EvidenceError("Nach Webrecherche muss eine geöffnete Passage belegt sein")
     # Use the final numeric tool value after requested rounding and unit conversion.
     numeric = answer.removesuffix("%").strip().lstrip("$€£")
-    if numbers and NUMBER_ONLY.search(task.question) and not NUMBER.fullmatch(answer):
+    number_only = bool(NUMBER_ONLY.search(task.question))
+    if numbers and number_only and not NUMBER.fullmatch(answer):
         raise ValueError("Ausgabe muss ausschließlich die Zahl enthalten")
-    if numbers and checks["count"] <= 1 and NUMBER.fullmatch(numeric):
+    if numbers and (number_only or checks["count"] <= 1) and NUMBER.fullmatch(numeric):
         if Decimal(numeric) not in numbers:
             raise CalculationError("Endzahl weicht vom belegten Werkzeugwert ab; Umrechnung und Rundung berechnen")
     if rankings and checks["count"] > 1 and re.search(r"\b(Städte|Städtenamen|cities|city names)\b", task.question, re.I):

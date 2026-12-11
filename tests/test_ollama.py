@@ -67,6 +67,8 @@ class NativeOllamaTest(unittest.TestCase):
             def complete(self, messages):
                 if len(messages) == 2:
                     return json.dumps({"plan": plan, "action": "final", "basis": "given", "answer": "208"})
+                if self.arithmetic_expression is None:
+                    return json.dumps({"action": "unsolved", "reason": "fixture"})
                 schema = action_schema(False, self.arithmetic_expression)
                 props = schema["properties"]
                 return json.dumps({"action": "tool", "plan": plan, "tool": props["tool"]["enum"][0],

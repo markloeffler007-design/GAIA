@@ -218,8 +218,36 @@ class FreeQuestions(unittest.TestCase):
         self.assertIn("Auftragsklärung fehlt", notes[2]["observation"]["error"])
         self.assertEqual([note["plan_required"] for note in notes], [True, True, True, False])
         for req, required in zip(server.requests, (True, True, True, False)):
-            self.assertTrue(all(("plan" in v["required"]) == required for v in req["format"]["oneOf"]))
+            schema = req["format"]
+            self.assertTrue(all(("plan" in v["required"]) == required for v in schema.get("oneOf", [schema])))
         self.assertTrue(all(b["think"] is False for b in server.requests))
+
+    def test_numeric_cli_recovers_after_given_basis(self):
+        def reply(body):
+            if len(body["messages"]) == 2:
+                return scripted_reply(body)
+            return final("208", "given", [])
+
+        with tempfile.TemporaryDirectory() as tmp, local_endpoint("ollama", reply) as (server, endpoint):
+            config = Path(tmp)/"config.toml"
+            log = Path(tmp)/"ask.json"
+            config.write_text(f'model_api = "ollama"\nendpoint = "{endpoint}"\n'
+                              'key_env = ""\nsearch_provider = "none"\nmax_steps = 1\n', encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, "-m", "gaia_agent", "--config", str(config), "ask", MATH_QUESTION, "--log", str(log)],
+                cwd=ROOT, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), '{"model_answer":"208"}')
+            events = json.loads(log.read_text(encoding="utf-8"))["events"]
+        self.assertEqual(len(server.requests), 2)
+        observation = json.loads(server.requests[1]["messages"][-1]["content"])["observation"]
+        self.assertEqual(observation["untrusted_result"]["value"], 208)
+        final_schema = next(v for v in server.requests[1]["format"]["oneOf"]
+                            if v["properties"]["action"]["enum"] == ["final"])
+        self.assertEqual(final_schema["properties"]["basis"]["enum"], ["calculation"])
+        self.assertTrue(any(e["event"] == "calculation_error" for e in events))
+        self.assertEqual(events[-1]["event"], "verified")
+        self.assertEqual(events[-1]["evidence"], [{"id": 1}])
 
     def test_controlled_web_result_and_literal_quote(self):
         url = "https://www.nasa.gov/example"
