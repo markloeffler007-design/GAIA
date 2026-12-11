@@ -223,31 +223,36 @@ class FreeQuestions(unittest.TestCase):
         self.assertTrue(all(b["think"] is False for b in server.requests))
 
     def test_numeric_cli_recovers_after_given_basis(self):
-        def reply(body):
-            if len(body["messages"]) == 2:
-                return scripted_reply(body)
-            return final("208", "given", [])
-
-        with tempfile.TemporaryDirectory() as tmp, local_endpoint("ollama", reply) as (server, endpoint):
-            config = Path(tmp)/"config.toml"
-            log = Path(tmp)/"ask.json"
-            config.write_text(f'model_api = "ollama"\nendpoint = "{endpoint}"\n'
-                              'key_env = ""\nsearch_provider = "none"\nmax_steps = 1\n', encoding="utf-8")
-            result = subprocess.run(
-                [sys.executable, "-m", "gaia_agent", "--config", str(config), "ask", MATH_QUESTION, "--log", str(log)],
-                cwd=ROOT, capture_output=True, text=True, timeout=15)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.strip(), '{"model_answer":"208"}')
-            events = json.loads(log.read_text(encoding="utf-8"))["events"]
-        self.assertEqual(len(server.requests), 2)
-        observation = json.loads(server.requests[1]["messages"][-1]["content"])["observation"]
-        self.assertEqual(observation["untrusted_result"]["value"], 208)
-        final_schema = next(v for v in server.requests[1]["format"]["oneOf"]
-                            if v["properties"]["action"]["enum"] == ["final"])
-        self.assertEqual(final_schema["properties"]["basis"]["enum"], ["calculation"])
-        self.assertTrue(any(e["event"] == "calculation_error" for e in events))
-        self.assertEqual(events[-1]["event"], "verified")
-        self.assertEqual(events[-1]["evidence"], [{"id": 1}])
+        cases = [
+            (MATH_QUESTION, "(35 + 17) * 4", 208),
+            ("Berechne 19 mal 23. Gib ausschließlich die Zahl aus.", "(19 * 23)", 437),
+        ]
+        for question, expression, answer in cases:
+            replies = iter([
+                output("tool", tool="python", args={"expression": expression}),
+                final(str(answer), "given", [{"id": 1, "quote": str(answer)}]),
+            ])
+            with self.subTest(question=question), tempfile.TemporaryDirectory() as tmp, (
+                    local_endpoint("ollama", lambda _: next(replies))) as (server, endpoint):
+                config = Path(tmp)/"config.toml"
+                log = Path(tmp)/"ask.json"
+                config.write_text(f'model_api = "ollama"\nendpoint = "{endpoint}"\n'
+                                  'key_env = ""\nsearch_provider = "none"\nmax_steps = 1\n', encoding="utf-8")
+                result = subprocess.run(
+                    [sys.executable, "-m", "gaia_agent", "--config", str(config), "ask", question, "--log", str(log)],
+                    cwd=ROOT, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"model_answer": str(answer)})
+                events = json.loads(log.read_text(encoding="utf-8"))["events"]
+                self.assertEqual(len(server.requests), 2)
+                observation = json.loads(server.requests[1]["messages"][-1]["content"])["observation"]
+                self.assertEqual(observation["untrusted_result"]["value"], answer)
+                final_schema = next(v for v in server.requests[1]["format"]["oneOf"]
+                                    if v["properties"]["action"]["enum"] == ["final"])
+                self.assertEqual(final_schema["properties"]["basis"]["enum"], ["calculation"])
+                self.assertTrue(any(e["event"] == "calculation_error" for e in events))
+                self.assertEqual(events[-1]["event"], "verified")
+                self.assertEqual(events[-1]["evidence"], [{"id": 1}])
 
     def test_controlled_web_result_and_literal_quote(self):
         url = "https://www.nasa.gov/example"

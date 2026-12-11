@@ -77,6 +77,8 @@ def verify(action, task, observations, *, required_passages=None):
         if searched:
             raise EvidenceError("The search returned external sources. Use research, or calculation for a computed "
                                 "answer, and cite the opened passages.")
+        if CALC_WORDS.search(task.question):
+            raise CalculationError("Use basis calculation and cite the successful python or rank_sums result ID.")
         if answer.casefold() not in task.question.casefold():
             raise EvidenceError("Direkte Angabe fehlt im Fragetext")
     elif basis == "attachment":

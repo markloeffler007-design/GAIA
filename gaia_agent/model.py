@@ -15,7 +15,7 @@ class BudgetError(Exception):
 
 
 def action_schema(plan_required, arithmetic_expression=None, available_tools=None, evidence_tools=None,
-                  source_urls=None, require_open_source=False, allow_final=True, final_basis=None):
+                  source_urls=None, require_open_source=False, allow_final=True, final_basis=None, allow_given=True):
     """Constrain local agent replies to the fields the solver understands."""
     text = {"type": "string"}
     def record(fields, required):
@@ -71,7 +71,7 @@ def action_schema(plan_required, arithmetic_expression=None, available_tools=Non
         if others:
             tool_actions.append(("tool", {"tool": {"enum": others}, "args": generic_args}))
     bases = ["attachment", "research", "calculation"]
-    if evidence_tools is None or "search" not in evidence_tools.values():
+    if allow_given and (evidence_tools is None or "search" not in evidence_tools.values()):
         bases.insert(0, "given")
     if final_basis is not None:
         bases = [final_basis]
@@ -98,6 +98,7 @@ class ChatModel:
         self.allow_final = True
         self.arithmetic_expression = None
         self.final_basis = None
+        self.allow_given = True
         self.structured_actions = False
         self.structured_answer = False
         self.plan_required = True
@@ -140,7 +141,7 @@ class ChatModel:
                 body["format"] = action_schema(self.plan_required,
                                                self.arithmetic_expression, self.available_tools, self.evidence_tools,
                                                self.source_urls, self.require_open_source, self.allow_final,
-                                               self.final_basis)
+                                               self.final_basis, self.allow_given)
             elif self.structured_answer:
                 body["format"] = {
                     "type": "object", "required": ["answer"], "additionalProperties": False,

@@ -3,6 +3,7 @@ import re
 import time
 from pathlib import Path
 
+from .calc import normalize_simple_expression, same_simple_expression
 from .demo import requested_year, solve_csv
 from .model import BudgetError, ChatModel
 from .tools import Toolbox, requested_wikipedia_url
@@ -76,12 +77,12 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
         return answer_result(answer)
 
     model.structured_actions = True
-    # Only a self-contained integer expression with a bare-number output contract.
-    arithmetic = re.fullmatch(
-        r"(?:berechne|calculate|compute)\s+([0-9()+*\- \t]+?)\s*[.?]\s*(.+?)[.!?]?",
-        task.question.strip(), re.I)
-    expression = (arithmetic[1].strip() if arithmetic and task.data is None
-                  and NUMBER_ONLY.fullmatch(arithmetic[2]) else None)
+    # Only a self-contained expression with a bare-number output contract.
+    arithmetic = re.fullmatch(r"(?:berechne|calculate|compute)\s+(.+?)\s*[.?]\s*(.+?)[.!?]?",
+                              task.question.strip(), re.I)
+    expression = None
+    if arithmetic and task.data is None and NUMBER_ONLY.fullmatch(arithmetic[2]):
+        expression = normalize_simple_expression(arithmetic[1])
     calculation_id = None
     box = Toolbox(task, config, caps, remaining)
     attachment_tools = box.attachment_tools
@@ -124,6 +125,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
         model.plan_required = not planned
         model.arithmetic_expression = expression
         model.final_basis = "calculation" if calculation_id is not None else None
+        model.allow_given = not needs_calculation
         catalog = box.catalog()
         if finalizing or calculation_id is not None:
             catalog = {}
@@ -178,9 +180,12 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             elif action.get("action") == "unsolved":
                 decision["reason"] = action.get("reason")
             emit(decision)
-            if expression and (action.get("action") != "tool" or action.get("tool") != "python"
-                               or action.get("args") != {"expression": expression}):
-                raise CalculationError(f"Call python with expression {expression!r} to obtain the answer.")
+            if expression:
+                requested_args = action.get("args")
+                if (action.get("action") != "tool" or action.get("tool") != "python"
+                        or not isinstance(requested_args, dict) or set(requested_args) != {"expression"}
+                        or not same_simple_expression(expression, requested_args["expression"])):
+                    raise CalculationError(f"Call python with expression {expression!r} to obtain the answer.")
             if calculation_id is not None and (action.get("action") != "final" or action.get("basis") != "calculation"):
                 raise CalculationError(f"Use basis calculation and cite python result ID {calculation_id}.")
             if model.require_open_source and (action.get("action") != "tool" or action.get("tool") != "open_source"):
@@ -260,7 +265,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                                           "each input and the output unit. Answer only if it is supported; "
                                           "otherwise name the missing fact or calculation issue as unsolved.")
             emit({"event":"tool", "step":step, "id":step, "tool":name, "args":args, "result":out})
-            if expression and type(out.get("value")) is int:
+            if expression and type(out.get("value")) in (int, float):
                 calculation_id = step
             expression = None
             last_kind, last_error = "step_limit", ""

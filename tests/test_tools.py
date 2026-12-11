@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from gaia_agent import media, web
-from gaia_agent.calc import calculate
+from gaia_agent.calc import calculate, normalize_simple_expression, same_simple_expression
 from gaia_agent.config import Config
 from gaia_agent.data import Task
 from gaia_agent.model import BudgetError, ChatModel
@@ -42,6 +42,14 @@ class Tools(unittest.TestCase):
         for expr in ["open('metadata.jsonl')","(2).__class__","[1]*10000000","2**10000", "1/0"]:
             with self.assertRaises((ValueError,ZeroDivisionError)):
                 calculate(expr)
+
+    def test_simple_operator_words_keep_the_operands_and_precedence(self):
+        expression = normalize_simple_expression("(19 mal 23) minus 2")
+        self.assertTrue(same_simple_expression(expression, "(19 * 23) - 2"))
+        self.assertFalse(same_simple_expression(expression, "19 * (23 - 2)"))
+        self.assertFalse(same_simple_expression(expression, "19 * 24 - 2"))
+        self.assertEqual(normalize_simple_expression("7 geteilt durch 2"), "7 / 2")
+        self.assertIsNone(normalize_simple_expression("19 mal den Vorjahreswert"))
 
     def test_tools_have_no_file_path_or_shell(self):
         b = self.box(Task("read",".txt",b"own material"))
