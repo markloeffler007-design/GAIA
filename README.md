@@ -123,7 +123,7 @@ Die Bewertung folgt dem offiziellen GAIA-Scorer. Tests prüfen Zahlen, Reihenfol
 
 Mit `seconds = 0` in der TOML-Konfiguration laufen Agent und Direktmodell ohne Aufgabenzeitlimit. Modellanfragen haben dann ebenfalls keine clientseitige Zeitgrenze. Webabrufe behalten ihre eigene Netzwerkfrist. Positive Sekundenwerte begrenzen wie bisher die Laufzeit.
 
-Schritt-, Zeit- und Tokengrenzen gelten je Aufgabe und Vergleichsarm. Der Elternprozess kann einen hängenden Worker beenden. Vor einem Modellaufruf reserviert der Client Eingabebudget anhand der UTF-8-Länge samt Nachrichtenaufschlag sowie das volle Ausgabelimit. Gemeldete Token ersetzen die Reservierung. Fehlende Tokenangaben erscheinen als `calls_without_usage`. In bestehenden Konfigurationen werden die früheren Dollar- und Tarifwerte beim Laden ignoriert.
+Schritt-, Zeit- und Tokengrenzen gelten je Aufgabe und Vergleichsarm. Wenn genau der letzte reguläre Agentenschritt eine erfolgreiche Berechnung liefert, folgt eine einzelne Abschlussrunde ohne Werkzeuge. Für diese Runde gelten dieselben Zeit- und Tokenlimits. Der Elternprozess kann einen hängenden Worker beenden. Vor einem Modellaufruf reserviert der Client Eingabebudget anhand der UTF-8-Länge samt Nachrichtenaufschlag sowie das volle Ausgabelimit. Gemeldete Token ersetzen die Reservierung. Fehlende Tokenangaben erscheinen als `calls_without_usage`. In bestehenden Konfigurationen werden die früheren Dollar- und Tarifwerte beim Laden ignoriert.
 
 ## Den Score ablesen
 

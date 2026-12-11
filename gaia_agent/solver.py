@@ -105,8 +105,16 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
     next_source_url = None
     repeated_url = None
     source_passages = {}
-    for step in range(1, config.max_steps+1):
+    for step in range(1, config.max_steps + 2):
+        finalizing = step > config.max_steps
+        if finalizing:
+            last_observation = observations.get(config.max_steps)
+            if not last_observation or last_observation[0] not in CALC_TOOLS:
+                break
         remaining()
+        if finalizing:
+            model.available_tools = ()
+            emit({"event": "finalization", "step": step, "calculation_id": config.max_steps})
         model.evidence_tools = {key: name for key, (name, _) in observations.items()}
         alternatives = box.urls - {repeated_url}
         source_urls = [next_source_url] if next_source_url else sorted(alternatives or box.urls)
@@ -163,6 +171,8 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                 emit({"event": "verified", "step": step, "checks": action["checks"], "basis": action["basis"],
                       "evidence": action.get("evidence", [])})
                 return answer_result(answer)
+            if finalizing:
+                return failed("step_limit", "Abschlussrunde erlaubt nur eine Endantwort oder eine Meldung fehlender Fakten")
             if action.get("action") != "tool":
                 raise ValueError("Unbekannte Aktion")
             name, args = action["tool"], action["args"]
@@ -211,6 +221,10 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                         note["requested_article"] = requested_url
                 if out.get("cached") and box.urls and "open_source" not in attempted:
                     require_open_source = True
+            if step == config.max_steps and name in CALC_TOOLS:
+                note["next_step_hint"] = ("Tool steps are exhausted. For the final response, verify evidence for "
+                                          "each input and the output unit. Answer only if it is supported; "
+                                          "otherwise name the missing fact or calculation issue as unsolved.")
             emit({"event":"tool", "step":step, "id":step, "tool":name, "args":args, "result":out})
             if expression and type(out.get("value")) is int:
                 checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), "")

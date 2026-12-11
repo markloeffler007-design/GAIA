@@ -343,3 +343,33 @@ class NativeOllamaTest(unittest.TestCase):
         menus = [json.loads(call.args[0].data)["format"]["oneOf"] for call in send.call_args_list]
         actions = [{branch["properties"]["action"]["enum"][0] for branch in menu} for menu in menus]
         self.assertEqual(actions, [{"tool", "unsolved"}, {"tool", "unsolved"}, {"tool", "final", "unsolved"}])
+
+    def test_last_calculation_has_one_tool_free_finalization_turn(self):
+        from gaia_agent.data import Task
+        from gaia_agent.solver import solve
+
+        cfg = Config(endpoint="http://localhost:11434/v1", model="qwen3:4b", key_env="",
+                     ollama_think=False, max_steps=1)
+        plan = {"target": "total", "given": "two numerical values", "need": "multiply"}
+        checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), "")
+        checks["count"] = 1
+
+        def reply(action):
+            return io.BytesIO(json.dumps(
+                {"message": {"content": json.dumps(action)}, "done_reason": "stop"}).encode())
+
+        for candidate, status, expected in [("34", "answered", "34"), ("35", "calculation_error", "")]:
+            events = []
+            with patch("gaia_agent.model.build_opener") as opener:
+                send = opener.return_value.open
+                send.side_effect = [
+                    reply({"plan": plan, "action": "tool", "tool": "python", "args": {"expression": "2 * 17"}}),
+                    reply({"action": "final", "answer": candidate, "basis": "calculation",
+                           "checks": checks, "evidence": [{"id": 1}]}),
+                ]
+                result = solve(Task("Calculate 2 times 17."), cfg, {"web_search": False}, "agent", events.append)
+            self.assertEqual((result["status"], result["model_answer"]), (status, expected), result)
+            self.assertEqual(send.call_count, 2)
+            menu = json.loads(send.call_args.args[0].data)["format"]["oneOf"]
+            self.assertEqual({branch["properties"]["action"]["enum"][0] for branch in menu}, {"final", "unsolved"})
+            self.assertIn({"event": "finalization", "step": 2, "calculation_id": 1}, events)
