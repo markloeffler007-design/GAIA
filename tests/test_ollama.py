@@ -84,3 +84,45 @@ class NativeOllamaTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one numeric expression"):
             calculate("distance = 12\nprint(distance / 3)")
         self.assertEqual(calculate("12 / 3")["value"], 4)
+
+    def test_native_web_actions_have_distinct_arguments(self):
+        from gaia_agent.model import action_schema
+        from gaia_agent.data import Task
+        from gaia_agent.tools import Toolbox
+        tools = ["python", "search", "open_source", "table"]
+        schema = action_schema(True, available_tools=tools)
+        actions = {choice["properties"]["tool"]["enum"][0]: choice["properties"]["args"]
+                   for choice in schema["oneOf"] if "tool" in choice["properties"]}
+        self.assertEqual(list(actions["search"]["properties"]), ["query"])
+        self.assertEqual(actions["search"]["required"], ["query"])
+        self.assertFalse(actions["search"]["additionalProperties"])
+        self.assertIn("page", actions["open_source"]["properties"])
+        self.assertEqual(actions["open_source"]["required"], ["url"])
+        box = Toolbox(Task("Find a fact"), Config(), {"web_search": True}, lambda: 10)
+        with patch("gaia_agent.web.search", return_value={"results": []}) as search:
+            with self.assertRaisesRegex(ValueError, "Call search with only"):
+                box.call("search", {"query": "planet orbit", "page": 1})
+            self.assertEqual(box.call("search", {"query": "planet orbit"}), {"results": []})
+            search.assert_called_once()
+
+    def test_native_baseline_uses_single_answer_field_without_tools(self):
+        from gaia_agent.data import Task
+        from gaia_agent.solver import solve
+        config = Config(endpoint="http://localhost:11434/v1", model="qwen3:4b",
+                        key_env="", ollama_think=False)
+        with patch("gaia_agent.model.build_opener") as opener:
+            send = opener.return_value.open
+            for raw, status, expected in [
+                ('{"answer":"42"}', "answered", "42"),
+                ('{"answer":"UNSOLVED"}', "missing_facts", ""),
+                ('{"answer":"42","reason":"extra"}', "answer_format", ""),
+            ]:
+                send.return_value = io.BytesIO(json.dumps(
+                    {"message": {"content": raw}, "done_reason": "stop"}).encode())
+                result = solve(Task("How many?"), config, {}, "direct", lambda e: None)
+                self.assertEqual((result["status"], result["model_answer"]), (status, expected))
+                body = json.loads(send.call_args.args[0].data)
+                self.assertEqual(body["format"]["required"], ["answer"])
+                self.assertFalse(body["format"]["additionalProperties"])
+                self.assertNotIn("tools", body)
+                self.assertIn('one field "answer"', body["messages"][0]["content"])

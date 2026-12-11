@@ -42,6 +42,8 @@ class Toolbox:
     def call(self, name, args):
         if name not in self.methods or not isinstance(args, dict):
             raise ValueError("Werkzeug nicht verfügbar oder ungültige Argumente")
+        if name == "search" and set(args) != {"query"}:
+            raise ValueError('Call search with only {"query": "topic keywords"}. The page argument belongs to open_source.')
         return self.methods[name](**args)
 
     def _web_timeout(self):

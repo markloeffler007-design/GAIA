@@ -26,19 +26,25 @@ def action_schema(first_turn, arithmetic_expression=None, available_tools=None):
         fields = {"action": {"enum": ["tool"]}, "tool": {"enum": ["python"]}, "args": args,
                   "plan": plan}
         return record(fields, list(fields))
+    integer = {"type": "integer"}
     checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), text)
-    checks["count"] = {"type": "integer"}
-    citation = record({"id": {"type": "integer"}, "quote": text}, ["id"])
+    checks["count"] = integer
+    citation = record({"id": integer, "quote": text}, ["id"])
     variants = []
     generic_args = {"type": "object", "additionalProperties": True}
     tool_actions = []
     if available_tools is None:
         tool_actions.append(("tool", {"tool": text, "args": generic_args}))
     else:
-        if "python" in available_tools:
-            expression_args = record({"expression": text}, ["expression"])
-            tool_actions.append(("tool", {"tool": {"enum": ["python"]}, "args": expression_args}))
-        others = [name for name in available_tools if name != "python"]
+        typed_tools = {
+            "python": record({"expression": text}, ["expression"]),
+            "search": record({"query": text}, ["query"]),
+            "open_source": record({"url": text, "needle": text, "offset": integer, "page": integer}, ["url"]),
+        }
+        for name, args in typed_tools.items():
+            if name in available_tools:
+                tool_actions.append(("tool", {"tool": {"enum": [name]}, "args": args}))
+        others = [name for name in available_tools if name not in typed_tools]
         if others:
             tool_actions.append(("tool", {"tool": {"enum": others}, "args": generic_args}))
     for action, fields in tool_actions + [
@@ -60,6 +66,7 @@ class ChatModel:
         self.available_tools = None
         self.arithmetic_expression = None
         self.structured_actions = False
+        self.structured_answer = False
         self.c = config
         self.remaining = remaining
         self.emit = emit
@@ -91,6 +98,12 @@ class ChatModel:
             if self.structured_actions:
                 body["format"] = action_schema(not any(msg["role"] == "assistant" for msg in messages),
                                                self.arithmetic_expression, self.available_tools)
+            elif self.structured_answer:
+                body["format"] = {
+                    "type": "object", "required": ["answer"], "additionalProperties": False,
+                    "properties": {"answer": {"type": "string", "description": "Only the requested answer"}},
+                }
+            if self.structured_actions or self.structured_answer:
                 body["options"]["temperature"] = 0
         req = Request(url, data=json.dumps(body).encode(), headers=headers)
         try:

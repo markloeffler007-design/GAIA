@@ -43,11 +43,21 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             user["attachment_status"] = "binary; unavailable in text chat"
         emit({"event": "baseline_input", "attachment": ("raw_text" if "raw_attachment" in user else
               "type_only" if task.data is not None else "none")})
-        raw = model.complete([{"role": "system", "content": prompt("baseline")},
+        baseline_prompt = prompt("baseline")
+        native = config.ollama_think is not None
+        if native:
+            model.structured_answer = True
+            baseline_prompt += '\nReturn a JSON object with one field "answer". Its value must be the answer alone or "UNSOLVED".'
+        raw = model.complete([{"role": "system", "content": baseline_prompt},
                               {"role": "user", "content": json.dumps(user, ensure_ascii=False)}])
-        if raw == "UNSOLVED":
-            return failed("missing_facts", "Direktmodell meldet unzureichende Fakten")
         try:
+            if native:
+                data = json.loads(raw)
+                if not isinstance(data, dict) or set(data) != {"answer"}:
+                    raise ValueError("Direktmodell muss genau das JSON-Feld answer liefern")
+                raw = data["answer"]
+            if raw == "UNSOLVED":
+                return failed("missing_facts", "Direktmodell meldet unzureichende Fakten")
             return answer_result(clean_answer(raw))
         except ValueError as exc:
             return failed("answer_format", exc)
