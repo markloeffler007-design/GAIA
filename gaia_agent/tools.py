@@ -15,6 +15,7 @@ class Toolbox:
         self.caps = caps
         self.remaining = remaining
         self.urls = set()
+        self.search_results = {}
         self.pages = {}
         self.methods = {"python": calculate}
         if caps["web_search"] and config.source_domains:
@@ -51,12 +52,18 @@ class Toolbox:
         return 15 if remaining is None else min(15, remaining)
 
     def search(self, query):
+        if not isinstance(query, str):
+            raise ValueError("search expects a text query")
+        query = query.strip()
+        if query in self.search_results:
+            return {**self.search_results[query], "cached": True}
         tokens = lambda s: re.findall(r"\w+", s.casefold())
         words, question = tokens(query), tokens(self.task.question)
         if len(question) >= 8 and " ".join(question) in " ".join(words):
             raise ValueError("Nur sachbezogene Suchbegriffe verwenden, nicht die vollständige Aufgabenstellung")
         out = web.search(query, self.config, self._web_timeout())
         self.urls.update(item["url"] for item in out["results"])
+        self.search_results[query] = out
         return out
 
     def open_source(self, url, needle="", offset=0, page=1):

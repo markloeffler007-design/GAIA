@@ -197,3 +197,47 @@ class NativeOllamaTest(unittest.TestCase):
         self.assertEqual(decisions[1]["revision_summary"], "Compute the requested sum")
         self.assertEqual(decisions[2]["candidate_answer"], "5")
         self.assertEqual(events[-1]["step"], 3)
+
+    def test_research_recovers_from_duplicate_search_or_premature_unsolved(self):
+        from gaia_agent.data import Task
+        from gaia_agent.model import action_schema
+        from gaia_agent.solver import solve
+
+        url = "https://en.wikipedia.org/wiki/Test"
+        quote = "The marker is indigo."
+        query = {"query": "marker colour"}
+        plan = {"target": "colour", "given": "source article", "need": "look up marker"}
+        checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), "")
+        caps = {"web_search": True, "ocr": False, "pdf": False}
+
+        for stalled in ({"action": "tool", "tool": "search", "args": query},
+                        {"action": "unsolved", "reason": "No facts in result"}):
+            responses = iter([
+                {"action": "tool", "tool": "search", "args": query, "plan": plan},
+                stalled,
+                {"action": "tool", "tool": "open_source", "args": {"url": url}},
+                {"action": "final", "answer": "indigo", "basis": "research",
+                 "checks": {**checks, "count": 1}, "evidence": [{"id": 3, "quote": quote}]},
+            ])
+
+            testcase = self
+            class Script:
+                def complete(self, messages):
+                    if len(messages) == 6:
+                        schema = action_schema(False, source_urls=self.source_urls,
+                                               require_open_source=self.require_open_source)
+                        testcase.assertEqual(schema["properties"]["tool"]["enum"], ["open_source"])
+                        testcase.assertEqual(schema["properties"]["args"]["properties"]["url"]["enum"], [url])
+                    return json.dumps(next(responses))
+
+            events = []
+            with (
+                patch("gaia_agent.web.search", return_value={"results": [{"url": url, "title": "Test"}]}) as search,
+                patch("gaia_agent.web.retrieve", return_value=(url, "text/plain", "utf-8", quote.encode())) as retrieve,
+            ):
+                result = solve(Task("What colour is the marker?"), Config(), caps,
+                               "agent", events.append, lambda *args: Script())
+                self.assertEqual(result["model_answer"], "indigo", result)
+                search.assert_called_once()
+                retrieve.assert_called_once()
+                self.assertEqual([e["step"] for e in events if e["event"] == "verified"], [4])

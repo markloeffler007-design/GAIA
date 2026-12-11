@@ -99,9 +99,12 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
     last_error = ""
     last_kind = "step_limit"
     rejected_step = None
+    require_open_source = False
     for step in range(1, config.max_steps+1):
         remaining()
         model.evidence_tools = {key: name for key, (name, _) in observations.items()}
+        model.source_urls = sorted(box.urls)
+        model.require_open_source = require_open_source
         raw = model.complete(messages)
         messages.append({"role": "assistant", "content": raw})
         name, args = None, None
@@ -133,7 +136,12 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             if expression and (action.get("action") != "tool" or action.get("tool") != "python"
                                or action.get("args") != {"expression": expression}):
                 raise CalculationError(f"Call python with expression {expression!r} to obtain the answer.")
+            if require_open_source and (action.get("action") != "tool" or action.get("tool") != "open_source"):
+                raise EvidenceError("Choose a returned URL and call open_source to inspect its text.")
             if action.get("action") == "unsolved":
+                if box.urls and "open_source" not in attempted:
+                    require_open_source = True
+                    raise EvidenceError("Search returned URLs, not passages. Choose a URL and call open_source before giving up.")
                 return failed(last_kind if last_kind != "step_limit" else "missing_facts",
                               action.get("reason") or last_error or "Keine ausreichende Evidenz")
             if action.get("action") == "final":
@@ -150,6 +158,8 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             if name not in box.methods:
                 raise ValueError("Unbekanntes oder nicht einsatzbereites Werkzeug")
             attempted.add(name)
+            if name == "open_source":
+                require_open_source = False
             try:
                 out = box.call(name, args)
             except ValueError as exc:
@@ -164,6 +174,11 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             observations[step] = name, out
             note = {"id": step, "tool": name, "untrusted_result": out,
                     "can_cite": name != "search"}
+            if name == "search":
+                note["next_step_hint"] = ("Open a returned URL with open_source. Search results contain links; "
+                                          "use the page specified in the question when it is among the results.")
+                if out.get("cached") and box.urls and "open_source" not in attempted:
+                    require_open_source = True
             emit({"event":"tool", "step":step, "id":step, "tool":name, "args":args, "result":out})
             if expression and type(out.get("value")) is int:
                 checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), "")

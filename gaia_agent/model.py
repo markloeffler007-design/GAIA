@@ -13,7 +13,8 @@ class BudgetError(Exception):
     pass
 
 
-def action_schema(first_turn, arithmetic_expression=None, available_tools=None, evidence_tools=None):
+def action_schema(first_turn, arithmetic_expression=None, available_tools=None, evidence_tools=None,
+                  source_urls=None, require_open_source=False):
     """Constrain local agent replies to the fields the solver understands."""
     text = {"type": "string"}
     def record(fields, required):
@@ -28,6 +29,11 @@ def action_schema(first_turn, arithmetic_expression=None, available_tools=None, 
                   "plan": plan}
         return record({**fields, **summaries}, list(fields))
     integer = {"type": "integer"}
+    source = record({"url": text if source_urls is None else {"enum": source_urls},
+                     "needle": text, "offset": integer, "page": integer}, ["url"])
+    if require_open_source:
+        fields = {"action": {"enum": ["tool"]}, "tool": {"enum": ["open_source"]}, "args": source}
+        return record({**fields, **summaries}, list(fields))
     checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), text)
     checks["count"] = integer
     evidence = {"type": "array", "items": record({"id": integer, "quote": text}, ["id"])}
@@ -52,10 +58,10 @@ def action_schema(first_turn, arithmetic_expression=None, available_tools=None, 
         typed_tools = {
             "python": record({"expression": text}, ["expression"]),
             "search": record({"query": text}, ["query"]),
-            "open_source": record({"url": text, "needle": text, "offset": integer, "page": integer}, ["url"]),
+            "open_source": source,
         }
         for name, args in typed_tools.items():
-            if name in available_tools:
+            if name in available_tools and (name != "open_source" or source_urls != []):
                 tool_actions.append(("tool", {"tool": {"enum": [name]}, "args": args}))
         others = [name for name in available_tools if name not in typed_tools]
         if others:
@@ -78,6 +84,8 @@ class ChatModel:
     def __init__(self, config, remaining, emit):
         self.available_tools = None
         self.evidence_tools = None
+        self.source_urls = None
+        self.require_open_source = False
         self.arithmetic_expression = None
         self.structured_actions = False
         self.structured_answer = False
@@ -111,7 +119,8 @@ class ChatModel:
                     "stream": False, "options": {"num_predict": c.output_tokens}}
             if self.structured_actions:
                 body["format"] = action_schema(not any(msg["role"] == "assistant" for msg in messages),
-                                               self.arithmetic_expression, self.available_tools, self.evidence_tools)
+                                               self.arithmetic_expression, self.available_tools, self.evidence_tools,
+                                               self.source_urls, self.require_open_source)
             elif self.structured_answer:
                 body["format"] = {
                     "type": "object", "required": ["answer"], "additionalProperties": False,
