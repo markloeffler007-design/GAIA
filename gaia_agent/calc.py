@@ -24,6 +24,8 @@ def calculate(expression):
     def visit(node):
         if isinstance(node, ast.Constant) and type(node.value) in (int, float):
             value = node.value
+        elif isinstance(node, ast.Name):
+            raise ValueError(f"Unknown value {node.id!r}. Look it up if needed, then substitute its numeric value.")
         elif isinstance(node, (ast.List, ast.Tuple)):
             return [scalar(element) for element in node.elts]
         elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):

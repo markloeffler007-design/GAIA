@@ -66,8 +66,11 @@ def action_schema(first_turn, arithmetic_expression=None, available_tools=None, 
         others = [name for name in available_tools if name not in typed_tools]
         if others:
             tool_actions.append(("tool", {"tool": {"enum": others}, "args": generic_args}))
+    bases = ["attachment", "research", "calculation"]
+    if evidence_tools is None or "search" not in evidence_tools.values():
+        bases.insert(0, "given")
     for action, fields in tool_actions + [
-        ("final", {"answer": text, "basis": {"enum": ["given", "attachment", "research", "calculation"]},
+        ("final", {"answer": text, "basis": {"enum": bases},
                    "evidence": evidence, "checks": record(checks, list(checks))}),
         ("unsolved", {"reason": text}),
     ]:

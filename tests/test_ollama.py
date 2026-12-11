@@ -290,3 +290,28 @@ class NativeOllamaTest(unittest.TestCase):
         read.assert_called_once()
         duplicate = next(e for e in events if e["event"] == "repeated_passage")
         self.assertEqual(duplicate["original_id"], 2)
+
+    def test_basis_and_named_article_citation_after_search(self):
+        from gaia_agent.data import Task
+        from gaia_agent.model import action_schema
+        from gaia_agent.verification import EvidenceError, verify
+
+        source = "The experimental duration is 3 seconds."
+        other = "The nominal duration is 4 seconds."
+        obs = {1: ("search", {}), 2: ("open_source", {"text": source}),
+               3: ("open_source", {"text": other}), 4: ("python", {"value": 6})}
+        schema = action_schema(False, evidence_tools={key: name for key, (name, _) in obs.items()})
+        option = next(x for x in schema["oneOf"] if x["properties"]["action"]["enum"] == ["final"])
+        self.assertNotIn("given", option["properties"]["basis"]["enum"])
+        checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), "")
+        checks["count"] = 1
+        task = Task("Calculate double the experimental duration.")
+        candidate = {"answer": "6", "basis": "given", "checks": checks,
+                     "evidence": [{"id": 3, "quote": other}, {"id": 4}]}
+        with self.assertRaisesRegex(EvidenceError, "Use research, or calculation"):
+            verify(candidate, task, obs, required_passages={2})
+        candidate["basis"] = "calculation"
+        with self.assertRaisesRegex(EvidenceError, "article named in the question"):
+            verify(candidate, task, obs, required_passages={2})
+        candidate["evidence"][0] = {"id": 2, "quote": source}
+        self.assertEqual(verify(candidate, task, obs, required_passages={2}), "6")

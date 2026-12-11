@@ -2,7 +2,7 @@
 import re
 from decimal import Decimal
 
-CALC_WORDS = re.compile(r"\b(calculate|compute|how many more|how much more|sum of|average of|"
+CALC_WORDS = re.compile(r"\b(calculat(?:e|ion|ing)|compute|how many more|how much more|sum of|average of|"
                         r"percentage change|difference between|berechne|gesamtumsatz|mittelwert)\b", re.I)
 
 
@@ -40,11 +40,12 @@ def check_shape(question, answer, checks):
             raise ValueError("Ausgabe hat falsches Trennzeichen oder falsche Anzahl")
 
 
-def verify(action, task, observations):
+def verify(action, task, observations, *, required_passages=None):
     answer = clean_answer(action.get("answer"))
     checks = action["checks"]
     check_shape(task.question, answer, checks)
     cited = set()
+    cited_ids = set()
     numbers = []
     rankings = []
     for ref in action.get("evidence", []):
@@ -63,8 +64,13 @@ def verify(action, task, observations):
         if name == "rank_sums":
             rankings.append(result["ranking"])
         cited.add(name)
+        cited_ids.add(key)
     basis = action.get("basis")
+    searched = any(name == "search" for name, _ in observations.values())
     if basis == "given":
+        if searched:
+            raise EvidenceError("The search returned external sources. Use research, or calculation for a computed "
+                                "answer, and cite the opened passages.")
         if answer.casefold() not in task.question.casefold():
             raise EvidenceError("Direkte Angabe fehlt im Fragetext")
     elif basis == "attachment":
@@ -77,7 +83,11 @@ def verify(action, task, observations):
         raise EvidenceError("Unbekannte Belegart")
     if (basis == "calculation" or CALC_WORDS.search(task.question)) and not cited & {"python", "rank_sums"}:
         raise CalculationError("Rechenbeleg fehlt")
-    if any(n == "search" for n, _ in observations.values()) and "open_source" not in cited:
+    if required_passages is not None and not cited_ids.intersection(required_passages):
+        ids = ", ".join(map(str, sorted(required_passages)))
+        raise EvidenceError(f"Cite the quote from the Wikipedia article named in the question (IDs: {ids})."
+                            if ids else "Open the Wikipedia article named in the question and cite its passage.")
+    if searched and "open_source" not in cited:
         raise EvidenceError("Nach Webrecherche muss eine geöffnete Passage belegt sein")
     # Use the final numeric tool value after requested rounding and unit conversion.
     numeric = answer.removesuffix("%").strip().lstrip("$€£")

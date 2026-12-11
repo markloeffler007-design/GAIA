@@ -152,7 +152,10 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                 return failed(last_kind if last_kind != "step_limit" else "missing_facts",
                               action.get("reason") or last_error or "Keine ausreichende Evidenz")
             if action.get("action") == "final":
-                answer = verify(action, task, observations)
+                required_passages = None
+                if requested_url is not None:
+                    required_passages = {obs_id for key, obs_id in source_passages.items() if key[0] == requested_url}
+                answer = verify(action, task, observations, required_passages=required_passages)
                 emit({"event": "verified", "step": step, "checks": action["checks"], "basis": action["basis"],
                       "evidence": action.get("evidence", [])})
                 return answer_result(answer)
