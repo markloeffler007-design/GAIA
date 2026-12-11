@@ -12,6 +12,7 @@ class Config:
     endpoint: str = "https://api.openai.com/v1"
     model: str = "gpt-4o-mini-2024-07-18"
     ollama_think: bool | None = None
+    ollama_repeat_penalty: float = 1.1
     trace_ollama_thinking: bool = False
     token_parameter: str = "max_completion_tokens"
     key_env: str = "OPENAI_API_KEY"
@@ -43,6 +44,8 @@ class Config:
             raise ValueError("Modellendpunkt braucht HTTPS oder lokales HTTP")
         if self.ollama_think is not None and type(self.ollama_think) is not bool:
             raise ValueError("ollama_think muss true oder false sein")
+        if not math.isfinite(self.ollama_repeat_penalty) or self.ollama_repeat_penalty <= 0:
+            raise ValueError("ollama_repeat_penalty muss positiv sein")
         if type(self.trace_ollama_thinking) is not bool:
             raise ValueError("trace_ollama_thinking muss true oder false sein")
         if self.trace_ollama_thinking and (self.ollama_think is None or

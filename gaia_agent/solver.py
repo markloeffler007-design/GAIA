@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .demo import requested_year, solve_csv
 from .model import BudgetError, ChatModel
-from .tools import Toolbox
+from .tools import Toolbox, requested_wikipedia_url
 
 from .verification import CalculationError, EvidenceError, clean_answer, verify
 
@@ -100,11 +100,18 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
     last_kind = "step_limit"
     rejected_step = None
     require_open_source = False
+    requested_url = None
+    next_source_url = None
+    repeated_url = None
+    source_passages = {}
     for step in range(1, config.max_steps+1):
         remaining()
         model.evidence_tools = {key: name for key, (name, _) in observations.items()}
-        model.source_urls = sorted(box.urls)
-        model.require_open_source = require_open_source
+        alternatives = box.urls - {repeated_url}
+        source_urls = [next_source_url] if next_source_url else sorted(alternatives or box.urls)
+        model.source_urls = source_urls
+        model.require_open_source = require_open_source or next_source_url is not None
+        repeated_url = None
         raw = model.complete(messages)
         messages.append({"role": "assistant", "content": raw})
         name, args = None, None
@@ -136,7 +143,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             if expression and (action.get("action") != "tool" or action.get("tool") != "python"
                                or action.get("args") != {"expression": expression}):
                 raise CalculationError(f"Call python with expression {expression!r} to obtain the answer.")
-            if require_open_source and (action.get("action") != "tool" or action.get("tool") != "open_source"):
+            if model.require_open_source and (action.get("action") != "tool" or action.get("tool") != "open_source"):
                 raise EvidenceError("Choose a returned URL and call open_source to inspect its text.")
             if action.get("action") == "unsolved":
                 if box.urls and "open_source" not in attempted:
@@ -159,7 +166,18 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                 raise ValueError("Unbekanntes oder nicht einsatzbereites Werkzeug")
             attempted.add(name)
             if name == "open_source":
+                if next_source_url and args.get("url") != next_source_url:
+                    raise EvidenceError(f"Open the Wikipedia article named in the question: {next_source_url}")
+                passage_key = box.source_key(args)
+                if passage_key in source_passages:
+                    repeated_url = args["url"]
+                    previous = source_passages[passage_key]
+                    emit({"event": "repeated_passage", "step": step, "tool": name,
+                          "args": args, "original_id": previous})
+                    raise EvidenceError(f"Passage already read as evidence ID {previous}. Use that evidence, "
+                                        "choose another result, or search for the next missing fact.")
                 require_open_source = False
+                next_source_url = None
             try:
                 out = box.call(name, args)
             except ValueError as exc:
@@ -172,11 +190,18 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             if len(json.dumps(out, default=str, ensure_ascii=False)) > 24000:
                 raise ValueError("Ergebnis zu groß; kleineren Ausschnitt oder weniger Spalten wählen")
             observations[step] = name, out
+            if name == "open_source":
+                source_passages[passage_key] = step
             note = {"id": step, "tool": name, "untrusted_result": out,
                     "can_cite": name != "search"}
             if name == "search":
                 note["next_step_hint"] = ("Open a returned URL with open_source. Search results contain links; "
                                           "use the page specified in the question when it is among the results.")
+                if requested_url is None:
+                    requested_url = requested_wikipedia_url(task.question, out["results"])
+                    if requested_url:
+                        next_source_url = requested_url
+                        note["requested_article"] = requested_url
                 if out.get("cached") and box.urls and "open_source" not in attempted:
                     require_open_source = True
             emit({"event":"tool", "step":step, "id":step, "tool":name, "args":args, "result":out})

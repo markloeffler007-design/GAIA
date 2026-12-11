@@ -6,6 +6,8 @@ token_parameter = "max_completion_tokens" # alternativ max_tokens
 key_env = "OPENAI_API_KEY"
 # Bei lokalem Ollama optional den vom Server gelieferten Denktext aufzeichnen.
 trace_ollama_thinking = false
+# Gilt für strukturierte Agenten- und Direktantworten über natives Ollama.
+ollama_repeat_penalty = 1.1
 # wikipedia: ohne Schlüssel; searxng: eigene Instanz; none: keine Websuche.
 search_provider = "wikipedia"
 wikipedia_language = "en"

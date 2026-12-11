@@ -52,6 +52,7 @@ class NativeOllamaTest(unittest.TestCase):
                                  ["tool", "final", "unsolved"])
                 self.assertTrue(all(("plan" in v["required"]) == first for v in variants))
                 self.assertEqual(body["options"]["temperature"], 0)
+                self.assertEqual(body["options"]["repeat_penalty"], 1.1)
                 self.assertFalse(body["think"])
                 messages.append({"role":"assistant","content":"{}"})
 
@@ -130,6 +131,7 @@ class NativeOllamaTest(unittest.TestCase):
                 self.assertEqual(body["format"]["required"], ["answer"])
                 self.assertFalse(body["format"]["additionalProperties"])
                 self.assertNotIn("tools", body)
+                self.assertEqual(body["options"]["repeat_penalty"], 1.1)
                 self.assertIn('one field "answer"', body["messages"][0]["content"])
 
     def test_native_citation_schema_excludes_search_hits(self):
@@ -241,3 +243,50 @@ class NativeOllamaTest(unittest.TestCase):
                 search.assert_called_once()
                 retrieve.assert_called_once()
                 self.assertEqual([e["step"] for e in events if e["event"] == "verified"], [4])
+
+    def test_named_wikipedia_article_and_duplicate_passage_recovery(self):
+        from gaia_agent.data import Task
+        from gaia_agent.solver import solve
+        from gaia_agent.web import passage
+
+        distractor = "https://en.wikipedia.org/wiki/Earth_observation"
+        requested = "https://en.wikipedia.org/wiki/Earth"
+        quote = "The marker is indigo."
+        plan = {"target": "colour", "given": "named source", "need": "look up marker"}
+        caps = {"web_search": True, "ocr": False, "pdf": False}
+        checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), "")
+        responses = iter([
+            {"action": "tool", "tool": "search", "args": {"query": "marker colour"}, "plan": plan},
+            {"action": "tool", "tool": "open_source", "args": {"url": requested}},
+            {"action": "tool", "tool": "open_source",
+             "args": {"url": requested, "needle": "", "offset": 0, "page": 1}},
+            {"action": "final", "answer": "indigo", "basis": "research",
+             "checks": {**checks, "count": 1}, "evidence": [{"id": 2, "quote": quote}]},
+        ])
+
+        testcase = self
+        class Script:
+            def complete(self, messages):
+                if len(messages) == 4:
+                    testcase.assertTrue(self.require_open_source)
+                    testcase.assertEqual(self.source_urls, [requested])
+                if len(messages) == 8:
+                    testcase.assertEqual(self.source_urls, [distractor])
+                    testcase.assertIn("evidence ID 2", messages[-1]["content"])
+                    testcase.assertNotIn(quote, messages[-1]["content"])
+                return json.dumps(next(responses))
+
+        task = Task("What colour is the marker? Use the Wikipedia page for the Earth when checking.")
+        hits = {"results": [{"url": distractor, "title": "Earth observation"},
+                            {"url": requested, "title": "Earth"}]}
+        events = []
+        with (
+            patch("gaia_agent.web.search", return_value=hits),
+            patch("gaia_agent.web.retrieve", return_value=(requested, "text/plain", "utf-8", quote.encode())),
+            patch("gaia_agent.web.passage", wraps=passage) as read,
+        ):
+            result = solve(task, Config(), caps, "agent", events.append, lambda *args: Script())
+        self.assertEqual(result["model_answer"], "indigo", result)
+        read.assert_called_once()
+        duplicate = next(e for e in events if e["event"] == "repeated_passage")
+        self.assertEqual(duplicate["original_id"], 2)

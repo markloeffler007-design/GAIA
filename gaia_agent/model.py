@@ -128,6 +128,7 @@ class ChatModel:
                 }
             if self.structured_actions or self.structured_answer:
                 body["options"]["temperature"] = 0
+                body["options"]["repeat_penalty"] = c.ollama_repeat_penalty
         req = Request(url, data=json.dumps(body).encode(), headers=headers)
         try:
             with build_opener(NoRedirect()).open(req, timeout=self.remaining()) as resp:

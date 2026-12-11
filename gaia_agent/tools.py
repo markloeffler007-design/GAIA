@@ -1,10 +1,33 @@
 import inspect
 import re
 import io
+from urllib.parse import urlsplit
 
 from . import media, web
 from .calc import calculate
 from .table import csv_rows, rank
+
+
+WIKIPEDIA_PAGE = re.compile(
+    r"\bwikipedia\s+(?:page|article)\s+(?:for|on|about|titled|called)\s+(?:the\s+)?[\"“]?",
+    re.I,
+)
+
+
+def requested_wikipedia_url(question, results):
+    """Recognize a named article only among the search provider's allowed hits."""
+    match = WIKIPEDIA_PAGE.search(question)
+    if not match:
+        return None
+    tail = question[match.end():]
+    candidates = []
+    for hit in results:
+        host = urlsplit(hit["url"]).hostname or ""
+        title = hit["title"]
+        if title and host.endswith(".wikipedia.org") and re.match(
+                r"(?:the\s+)?" + re.escape(title) + r'(?=$|[.?!,;:”"]|\s+(?:when|while|for|to|using)\b)', tail, re.I):
+            candidates.append((len(title), hit["url"]))
+    return max(candidates)[1] if candidates else None
 
 
 class Toolbox:
@@ -65,6 +88,11 @@ class Toolbox:
         self.urls.update(item["url"] for item in out["results"])
         self.search_results[query] = out
         return out
+
+    def source_key(self, args):
+        bound = inspect.signature(self.open_source).bind(**args)
+        bound.apply_defaults()
+        return tuple(bound.arguments.values())
 
     def open_source(self, url, needle="", offset=0, page=1):
         if url not in self.urls:
