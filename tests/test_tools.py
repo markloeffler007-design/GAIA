@@ -139,7 +139,7 @@ class Tools(unittest.TestCase):
             result, events = self.agent(Task("Which colour?",".txt",b"blue"),steps)
         self.assertEqual(result["model_answer"],"blue")
         search.assert_not_called()
-        self.assertIn("Zuerst",events[1]["error"])
+        self.assertIn("Zuerst", next(e for e in events if e["event"] == "tool_error")["error"])
 
     def test_web_requires_verbatim_opened_passage(self):
         url = "https://www.nasa.gov/example"

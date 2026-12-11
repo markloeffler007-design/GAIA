@@ -20,12 +20,13 @@ def action_schema(first_turn, arithmetic_expression=None, available_tools=None, 
         return {"type": "object", "properties": fields, "required": required,
                 "additionalProperties": False}
 
+    summaries = {"decision_summary": text, "revision_summary": text}
     plan = record(dict.fromkeys(("target", "given", "need"), text), ["target", "given", "need"])
     if arithmetic_expression is not None:
         args = record({"expression": {"enum": [arithmetic_expression]}}, ["expression"])
         fields = {"action": {"enum": ["tool"]}, "tool": {"enum": ["python"]}, "args": args,
                   "plan": plan}
-        return record(fields, list(fields))
+        return record({**fields, **summaries}, list(fields))
     integer = {"type": "integer"}
     checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), text)
     checks["count"] = integer
@@ -68,7 +69,7 @@ def action_schema(first_turn, arithmetic_expression=None, available_tools=None, 
         properties["plan"] = plan
         properties.update(fields)
         required = [key for key in properties if first_turn or key != "plan"]
-        variants.append(record(properties, required))
+        variants.append(record({**properties, **summaries}, required))
     return {"oneOf": variants}
 
 
@@ -83,6 +84,7 @@ class ChatModel:
         self.c = config
         self.remaining = remaining
         self.emit = emit
+        self.call_number = 0
         self.charged_tokens = 0
         self.charged_usd = 0.0
 
@@ -98,7 +100,9 @@ class ChatModel:
             raise BudgetError("Nächster Modellaufruf überschreitet das konfigurierte Budget")
         self.charged_tokens += token_reserve
         self.charged_usd += price
-        self.emit({"event": "request", "reserved_usd": price, "reserved_tokens": token_reserve})
+        self.call_number += 1
+        self.emit({"event": "request", "call": self.call_number,
+                   "reserved_usd": price, "reserved_tokens": token_reserve})
         headers = {"Content-Type": "application/json"}
         if c.key_env:
             headers["Authorization"] = "Bearer " + os.environ[c.key_env]
@@ -146,7 +150,7 @@ class ChatModel:
             cost = (n*c.input_usd_per_million + m*c.output_usd_per_million)/1e6
             self.charged_tokens += n + m - token_reserve
             self.charged_usd += cost - price
-        self.emit({"event": "usage", "model": response.get("model"), "input_tokens": n,
+        self.emit({"event": "usage", "call": self.call_number, "model": response.get("model"), "input_tokens": n,
                    "output_tokens": m, "estimated_usd": cost})
         if self.charged_tokens > c.total_tokens or self.charged_usd > c.max_usd:
             raise BudgetError("Anbieter meldet mehr Verbrauch als im Budget vorgesehen")
@@ -154,6 +158,11 @@ class ChatModel:
             choice = {"message": response["message"], "finish_reason": response.get("done_reason")}
         else:
             choice = response["choices"][0]
+        if c.trace_ollama_thinking:
+            thinking = choice["message"].get("thinking")
+            if isinstance(thinking, str) and thinking.strip():
+                self.emit({"event": "ollama_thinking", "call": self.call_number,
+                           "finish_reason": choice.get("finish_reason"), "text": thinking})
         if choice.get("finish_reason") == "length":
             message = choice["message"]
             visible_chars = len((message.get("content") or "").strip())

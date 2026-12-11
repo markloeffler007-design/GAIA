@@ -4,6 +4,8 @@ endpoint = "https://api.openai.com/v1"
 model = "gpt-4o-mini-2024-07-18"
 token_parameter = "max_completion_tokens" # alternativ max_tokens
 key_env = "OPENAI_API_KEY"
+# Bei lokalem Ollama optional den vom Server gelieferten Denktext aufzeichnen.
+trace_ollama_thinking = false
 # wikipedia: ohne Schlüssel; searxng: eigene Instanz; none: keine Websuche.
 search_provider = "wikipedia"
 wikipedia_language = "en"

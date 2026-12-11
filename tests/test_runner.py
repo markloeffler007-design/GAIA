@@ -124,6 +124,13 @@ class PairedRun(unittest.TestCase):
             self.assertEqual(code,0)
             report = json.loads((out/"report.json").read_text())
             self.assertEqual(report["dataset"],"synthetic")
+            for mode in ("agent", "direct"):
+                rows = [json.loads(line) for line in (out/(mode+".jsonl")).read_text(encoding="utf-8").splitlines()]
+                traces = [json.loads(line) for line in (out/(mode+"-trace.jsonl")).read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(rows[0]["question"], QUESTION)
+                self.assertEqual(traces[0]["question"], QUESTION)
+                self.assertEqual(traces[0]["outcome"]["model_answer"], rows[0]["model_answer"])
+                self.assertNotIn("reference", traces[0]["outcome"])
             modes = {"agent":3,"direct":1}
             for mode, n in modes.items():
                 scores = report[mode]["scores"]
@@ -186,7 +193,9 @@ class PairedRun(unittest.TestCase):
                 code = main(["ask","Was steht darin?","--attachment",str(root/"absent.txt"),"--log",str(root/"log")])
             self.assertEqual(code,1)
             self.assertEqual(json.loads(out.getvalue()),{"model_answer":""})
-            self.assertEqual(json.loads((root/"log").read_text())["status"],"attachment_error")
+            log = json.loads((root/"log").read_text(encoding="utf-8"))
+            self.assertEqual(log["status"], "attachment_error")
+            self.assertEqual(log["question"], "Was steht darin?")
 
     def test_unlimited_task_time(self):
         with local_endpoint() as (server, endpoint):

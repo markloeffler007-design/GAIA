@@ -12,6 +12,7 @@ class Config:
     endpoint: str = "https://api.openai.com/v1"
     model: str = "gpt-4o-mini-2024-07-18"
     ollama_think: bool | None = None
+    trace_ollama_thinking: bool = False
     token_parameter: str = "max_completion_tokens"
     key_env: str = "OPENAI_API_KEY"
     max_steps: int = 12
@@ -47,6 +48,11 @@ class Config:
             raise ValueError("Modellendpunkt braucht HTTPS oder lokales HTTP")
         if self.ollama_think is not None and type(self.ollama_think) is not bool:
             raise ValueError("ollama_think muss true oder false sein")
+        if type(self.trace_ollama_thinking) is not bool:
+            raise ValueError("trace_ollama_thinking muss true oder false sein")
+        if self.trace_ollama_thinking and (self.ollama_think is None or
+                                          u.hostname not in {"127.0.0.1", "localhost", "::1"}):
+            raise ValueError("trace_ollama_thinking erfordert einen lokalen Ollama-Endpunkt")
         if self.token_parameter not in {"max_tokens", "max_completion_tokens"}:
             raise ValueError("Unbekannter Ausgabetokenparameter")
         if not self.model.strip():

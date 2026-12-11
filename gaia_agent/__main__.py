@@ -58,7 +58,8 @@ def main(argv=None):
                 result = {**failed("attachment_error", exc), "events": [], "seconds": time.monotonic()-started}
             else:
                 result = run_task(task, config, caps, "agent")
-            json.dump({"model": config.model, "capabilities": caps, **result, "usage": usage(result["events"])},
+            json.dump({"question": a.question, "model": config.model, "capabilities": caps,
+                       **result, "usage": usage(result["events"])},
                       f, ensure_ascii=False, default=str, indent=2)
         print(json.dumps({"model_answer":result["model_answer"]}, ensure_ascii=False))
         print(f'{result["status"]} {result["reason"]} | {log}', file=sys.stderr)

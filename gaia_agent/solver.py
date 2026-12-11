@@ -56,6 +56,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                 if not isinstance(data, dict) or set(data) != {"answer"}:
                     raise ValueError("Direktmodell muss genau das JSON-Feld answer liefern")
                 raw = data["answer"]
+            emit({"event": "direct_candidate", "answer": raw})
             if raw == "UNSOLVED":
                 return failed("missing_facts", "Direktmodell meldet unzureichende Fakten")
             return answer_result(clean_answer(raw))
@@ -97,6 +98,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
     planned = False
     last_error = ""
     last_kind = "step_limit"
+    rejected_step = None
     for step in range(1, config.max_steps+1):
         remaining()
         model.evidence_tools = {key: name for key, (name, _) in observations.items()}
@@ -111,8 +113,23 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                 plan = action.get("plan", {})
                 if not all(isinstance(plan.get(k), str) and plan[k].strip() for k in ("target", "given", "need")):
                     raise ValueError("Auftragsklärung fehlt: target, given, need")
-                emit({"event": "plan", **{k: plan[k][:400] for k in ("target", "given", "need")}})
+                emit({"event": "plan", "step": step, **{k: plan[k][:400] for k in ("target", "given", "need")}})
                 planned = True
+            decision = {"event": "decision", "step": step, "action": action.get("action")}
+            if rejected_step is not None:
+                decision["after_rejection_of_step"] = rejected_step
+            for key in ("decision_summary", "revision_summary"):
+                value = action.get(key)
+                if isinstance(value, str) and value.strip():
+                    decision[key] = value.strip()[:500]
+            if action.get("action") == "final":
+                decision.update(candidate_answer=action.get("answer"), basis=action.get("basis"),
+                                evidence=action.get("evidence", []))
+            elif action.get("action") == "tool":
+                decision.update(tool=action.get("tool"), args=action.get("args"))
+            elif action.get("action") == "unsolved":
+                decision["reason"] = action.get("reason")
+            emit(decision)
             if expression and (action.get("action") != "tool" or action.get("tool") != "python"
                                or action.get("args") != {"expression": expression}):
                 raise CalculationError(f"Call python with expression {expression!r} to obtain the answer.")
@@ -121,7 +138,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                               action.get("reason") or last_error or "Keine ausreichende Evidenz")
             if action.get("action") == "final":
                 answer = verify(action, task, observations)
-                emit({"event": "verified", "checks": action["checks"], "basis": action["basis"],
+                emit({"event": "verified", "step": step, "checks": action["checks"], "basis": action["basis"],
                       "evidence": action.get("evidence", [])})
                 return answer_result(answer)
             if action.get("action") != "tool":
@@ -138,7 +155,8 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             except ValueError as exc:
                 if name != "pdf" or "ohne Textschicht" not in str(exc) or "ocr" not in box.methods:
                     raise
-                emit({"event":"tool_error", "tool":name, "args":args, "error":str(exc)})
+                emit({"event":"tool_error", "step":step, "tool":name, "args":args, "error":str(exc)})
+                emit({"event":"fallback", "step":step, "from_tool":"pdf", "to_tool":"ocr"})
                 name, args = "ocr", {"page": args.get("page", 1)}
                 out = box.call(name, args)
             if len(json.dumps(out, default=str, ensure_ascii=False)) > 24000:
@@ -146,18 +164,19 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             observations[step] = name, out
             note = {"id": step, "tool": name, "untrusted_result": out,
                     "can_cite": name != "search"}
-            emit({"event":"tool", "id":step, "tool":name, "args":args, "result":out})
+            emit({"event":"tool", "step":step, "id":step, "tool":name, "args":args, "result":out})
             if expression and type(out.get("value")) is int:
                 checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), "")
                 checks["count"] = 1
                 result = {"answer": str(out["value"]), "basis": "calculation",
                           "evidence": [{"id": step}], "checks": checks}
                 answer = verify(result, task, observations)
-                emit({"event": "verified", **result})
+                emit({"event": "verified", "step": step, **result})
                 return answer_result(answer)
             if expression:
                 expression = model.arithmetic_expression = None
             last_kind, last_error = "step_limit", ""
+            rejected_step = None
         except (BudgetError, TimeoutError):
             raise
         except Exception as exc:
@@ -171,6 +190,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             if isinstance(exc, EvidenceError):
                 note["citable_results"] = {key: name for key, (name, _) in observations.items()
                                            if name != "search"}
-            emit({"event": last_kind, "tool":name, "args":args, "error":last_error})
+            rejected_step = step
+            emit({"event": last_kind, "step":step, "tool":name, "args":args, "error":last_error})
         messages.append({"role": "user", "content": json.dumps({"observation": note}, ensure_ascii=False, default=str)})
     return failed(last_kind, f"Schrittlimit ({config.max_steps}). {last_error}".strip())

@@ -109,11 +109,14 @@ def validate(root, revision, config, out, ids=None, levels=None, limit=None, syn
                     result = dict(error)
                 diag = diagnosis(result, entry.reference)
                 events = result.pop("events")
-                row = {"task_id": entry.task_id, "level": entry.level, "attachment_sha256": checksum, **result,
+                row = {"task_id": entry.task_id, "level": entry.level, "question": entry.question,
+                       "attachment_sha256": checksum, **result,
                        "usage": usage(events), "correct": diag == "correct", "diagnosis": diag}
                 records[mode].append(row)
                 output[mode].write(json.dumps(row, ensure_ascii=False)+"\n")
-                traces[mode].write(json.dumps({"task_id": entry.task_id, "events": events}, ensure_ascii=False, default=str)+"\n")
+                trace = {"task_id": entry.task_id, "question": entry.question, "events": events,
+                         "outcome": {key: row[key] for key in ("status", "model_answer", "reason", "correct", "diagnosis")}}
+                traces[mode].write(json.dumps(trace, ensure_ascii=False, default=str)+"\n")
                 output[mode].flush()
                 traces[mode].flush()
     summaries = {mode: summarize(rows) for mode, rows in records.items()}

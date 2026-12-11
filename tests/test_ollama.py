@@ -149,3 +149,46 @@ class NativeOllamaTest(unittest.TestCase):
                 io.BytesIO(b'{"error":"runner stopped (secret-key)"}'))
             with self.assertRaisesRegex(ValueError, r"HTTP 500.*runner stopped \(\[redacted\]\)"):
                 model.complete([])
+
+    def test_trace_ollama_thinking_even_on_truncation(self):
+        config = Config(endpoint="http://localhost:11434/v1", key_env="", ollama_think=True,
+                        trace_ollama_thinking=True)
+        events = []
+        client = ChatModel(config, lambda: 10, events.append)
+        with patch("gaia_agent.model.build_opener") as opener:
+            opener.return_value.open.return_value = io.BytesIO(
+                b'{"message":{"content":"","thinking":"Working on it"},"done_reason":"length"}')
+            with self.assertRaisesRegex(ValueError, "length"):
+                client.complete([])
+        self.assertIn({"event": "ollama_thinking", "call": 1, "finish_reason": "length",
+                       "text": "Working on it"}, events)
+        with self.assertRaisesRegex(ValueError, "lokalen Ollama"):
+            Config(endpoint="https://example.com/v1", ollama_think=True, trace_ollama_thinking=True)
+
+    def test_trace_tracks_rejected_and_revised_answers(self):
+        from gaia_agent.data import Task
+        from gaia_agent.solver import solve
+        checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), "")
+        checks["count"] = 1
+        responses = iter([
+            {"plan": {"target": "total", "given": "two values", "need": "add"},
+             "action": "final", "answer": "8", "basis": "given", "checks": checks},
+            {"action": "tool", "tool": "python", "args": {"expression": "2 + 3"},
+             "decision_summary": "Use the calculator", "revision_summary": "Compute the requested sum"},
+            {"action": "final", "answer": "5", "basis": "calculation", "evidence": [{"id": 2}], "checks": checks},
+        ])
+
+        class Script:
+            def complete(self, messages):
+                return json.dumps(next(responses))
+
+        events = []
+        result = solve(Task("Calculate 2 + 3"), Config(), {"web_search": False}, "agent",
+                       events.append, lambda *args: Script())
+        decisions = [e for e in events if e["event"] == "decision"]
+        self.assertEqual(result["model_answer"], "5")
+        self.assertEqual(decisions[0]["candidate_answer"], "8")
+        self.assertEqual(decisions[1]["after_rejection_of_step"], 1)
+        self.assertEqual(decisions[1]["revision_summary"], "Compute the requested sum")
+        self.assertEqual(decisions[2]["candidate_answer"], "5")
+        self.assertEqual(events[-1]["step"], 3)

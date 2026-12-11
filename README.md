@@ -109,9 +109,13 @@ Der Direktlauf verwendet denselben konfigurierten Endpunkt und Modellnamen. Er m
 | Datei im Laufverzeichnis | Inhalt |
 | --- | --- |
 | `manifest.json` | Modell und Einstellungen, Startzeit, Revision, Metadaten-Hash, ausgewählte IDs, verfügbare Werkzeuge |
-| `agent.jsonl`, `direct.jsonl` | Antwort oder leeres Feld, Status, Fehlergrund, Bewertung, Anhang-Hash, Zeit und Verbrauch je Aufgabe |
-| `agent-trace.jsonl`, `direct-trace.jsonl` | Werkzeugargumente, Ergebnisse, Quellenpassagen, Prüfungen und gemeldete Modellversion |
+| `agent.jsonl`, `direct.jsonl` | Frage, Antwort oder leeres Feld, Status, Fehlergrund, Bewertung, Anhang-Hash, Zeit und Verbrauch je Aufgabe |
+| `agent-trace.jsonl`, `direct-trace.jsonl` | Frage, geordnete Ereignisse und endgültiges Bewertungsergebnis je Aufgabe |
 | `report.json` | Korrekt/gesamt, unbeantwortete Aufgaben, Fehlerklassen je Stufe und insgesamt, Laufzeit und Kostenangaben |
+
+Im Agentenprotokoll stehen Schritt, vorgeschlagene Aktion, Werkzeuge, Quellenpassagen, vorläufige Antworten und Prüfergebnisse. Soweit das Modell sie liefert, stehen bei `decision` auch `decision_summary` und `revision_summary`. Nach einem abgelehnten Schritt zeigt `after_rejection_of_step` den Bezug zur Fehlermeldung. Das `ask`-Protokoll enthält ebenfalls die Frage. Der Direktlauf protokolliert seinen Antwortkandidaten. Der Einreichungsexport enthält weiterhin nur `task_id` und `model_answer`.
+
+Für von Ollama separat gelieferten Denktext kannst du bei einem lokalen Endpunkt `ollama_think = true` und `trace_ollama_thinking = true` setzen. Der Text erscheint dann als `ollama_thinking` in der lokalen Spur, sofern der Server ihn zurückgibt. Standardmäßig ist diese Aufzeichnung deaktiviert. Fragen, Modelltexte und Quellenauszüge gehören nur in lokale Auswertungsdateien.
 
 Die Bewertung folgt dem offiziellen GAIA-Scorer. Tests prüfen Zahlen, Reihenfolge und Länge von Listen, unterschiedliche Satzzeichenregeln für Listen und Einzeltexte sowie Großschreibung und Leerraum. Nur beantwortete Aufgaben können einen Punkt erhalten. Timeouts, Budgetabbrüche und Werkzeugfehler bleiben im Nenner. Bei falschen Antworten sind `facts_suspected` und `calculation_suspected` Diagnosehypothesen. Die Spur erlaubt die manuelle Prüfung. [Referenzimplementierung](https://huggingface.co/spaces/gaia-benchmark/leaderboard/blob/b28021f2f91627cdfcac37ff0b2f0d46f7cf4ad7/scorer.py)
 
