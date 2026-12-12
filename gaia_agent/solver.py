@@ -6,6 +6,7 @@ from pathlib import Path
 from .calc import normalize_simple_expression, same_simple_expression
 from .demo import requested_year, solve_csv
 from .model import BudgetError, ChatModel
+from .table import city_booking_call
 from .tools import TableColumnsError, Toolbox, requested_wikipedia_url
 
 from .verification import (CALC_TOOLS, NUMBER_ONLY, CalculationError, EvidenceError, clean_answer,
@@ -90,10 +91,15 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
     calculation_id = None
     box = Toolbox(task, config, caps, remaining)
     attachment_tools = box.attachment_tools
+    model.table_columns = box.delimited_columns()
+    table_call = city_booking_call(task.question, model.table_columns)
+    table_answer = None
     initial = {"question": task.question, "attachment_type": task.suffix or None}
-    if "open_source" in box.methods:
+    if model.table_columns:
+        initial["attachment_columns"] = model.table_columns
+    if table_call is None and "open_source" in box.methods:
         initial["source_domains"] = config.source_domains
-    if "search" in box.methods:
+    if table_call is None and "search" in box.methods:
         initial["search_provider"] = config.search_provider
         if config.search_provider == "wikipedia":
             initial["search_scope"] = f"Only {config.wikipedia_host}; use article names and topic keywords."
@@ -111,6 +117,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
     repeated_url = None
     source_passages = {}
     for step in range(1, config.max_steps + 2):
+        pending_table_call = table_call if table_answer is None else None
         finalizing = step > config.max_steps
         if finalizing:
             last_observation = observations.get(config.max_steps)
@@ -124,6 +131,8 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
         alternatives = box.urls - {repeated_url}
         source_urls = [next_source_url] if next_source_url else sorted(alternatives or box.urls)
         model.allow_final = not needs_calculation or bool(CALC_TOOLS.intersection(model.evidence_tools.values()))
+        if pending_table_call is not None:
+            model.allow_final = False
         model.source_urls = source_urls
         model.require_open_source = require_open_source or next_source_url is not None
         model.plan_required = not planned
@@ -131,12 +140,17 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
         model.final_basis = "calculation" if calculation_id is not None else None
         if literal is not None:
             model.final_basis = "given"
+        if table_answer is not None:
+            model.final_basis = table_answer["basis"]
         model.allow_given = not needs_calculation
         catalog = box.catalog()
-        if finalizing or calculation_id is not None or literal is not None:
+        if finalizing or calculation_id is not None or literal is not None or table_answer is not None:
             catalog = {}
         elif expression:
             catalog = {"python": catalog["python"]}
+        elif pending_table_call is not None:
+            required_name = pending_table_call["tool"]
+            catalog = {required_name: catalog[required_name]}
         elif model.require_open_source:
             catalog = {"open_source": catalog["open_source"]}
         else:
@@ -153,6 +167,10 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             user["final_requirements"] = {"basis": "calculation", "evidence": [{"id": calculation_id}]}
         if literal is not None:
             user["final_requirements"] = {"basis": "given", "answer": literal, "evidence": []}
+        if pending_table_call is not None:
+            user["required_tool_call"] = pending_table_call
+        if table_answer is not None:
+            user["final_requirements"] = table_answer
         messages.append({"role": "user", "content": json.dumps(user, ensure_ascii=False, default=str)})
         repeated_url = None
         raw = model.complete(messages)
@@ -188,6 +206,12 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             elif action.get("action") == "unsolved":
                 decision["reason"] = action.get("reason")
             emit(decision)
+            if pending_table_call is not None:
+                required = {"action": "tool", **pending_table_call}
+                if any(action.get(key) != value for key, value in required.items()):
+                    emit({"event": "fallback", "step": step, "tool": required["tool"], "args": required["args"],
+                          "reason": "Use the requested filters and the attachment's actual column names."})
+                    action = required
             if expression:
                 requested_args = action.get("args")
                 if (action.get("action") != "tool" or action.get("tool") != "python"
@@ -198,6 +222,10 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                 raise CalculationError(f"Use basis calculation and cite python result ID {calculation_id}.")
             if literal is not None and action.get("action") != "final":
                 raise EvidenceError("Gib das Wort aus den eckigen Klammern exakt mit basis given aus")
+            if table_answer is not None and (
+                    action.get("action") != "final"
+                    or any(action.get(key) != value for key, value in table_answer.items())):
+                raise EvidenceError("Gib den gefilterten Tabellenwert mit der angegebenen Beleg-ID aus")
             if model.require_open_source and (action.get("action") != "tool" or action.get("tool") != "open_source"):
                 raise EvidenceError("Choose a returned URL and call open_source to inspect its text.")
             if action.get("action") == "unsolved":
@@ -295,6 +323,17 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             emit({"event":"tool", "step":step, "id":step, "tool":name, "args":args, "result":out})
             if expression and type(out.get("value")) in (int, float):
                 calculation_id = step
+            if pending_table_call is not None:
+                if name == "table":
+                    if out["row_count"] != 1:
+                        return failed("missing_facts", f'Genau eine passende Tabellenzeile erwartet. '
+                                                      f'Gefunden: {out["row_count"]}')
+                    value, basis = out["rows"][0][0], "attachment"
+                    if not value.strip():
+                        return failed("missing_facts", "Die gefilterte Tabellenzelle ist leer")
+                else:
+                    value, basis = str(out["value"]), "calculation"
+                table_answer = {"answer": value, "basis": basis, "evidence": [{"id": step}]}
             expression = None
             last_kind, last_error = "step_limit", ""
             rejected_step = None
@@ -313,12 +352,15 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                                            if name != "search"}
             rejected_step = step
             emit({"event": last_kind, "step":step, "tool":name, "args":args, "error":last_error})
-            if calculation_id is not None or literal is not None:
+            if calculation_id is not None or literal is not None or table_answer is not None:
                 checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), "")
                 checks["count"] = 1
                 if literal is not None:
                     result = {"answer": literal, "basis": "given", "evidence": [], "checks": checks}
                     fallback = {"basis": "given"}
+                elif table_answer is not None:
+                    result = {**table_answer, "checks": checks}
+                    fallback = {"evidence": table_answer["evidence"]}
                 else:
                     value = observations[calculation_id][1]["value"]
                     result = {"answer": str(value), "basis": "calculation",

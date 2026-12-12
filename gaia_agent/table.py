@@ -1,14 +1,41 @@
 """Tabellenoperationen auf einem einzelnen, vom Runner bereitgestellten Anhang."""
 import csv
 import io
+import re
 from collections import defaultdict
 from decimal import Decimal
 
 
-def csv_rows(data: bytes):
+def csv_reader(data: bytes):
     text = data.decode("utf-8-sig")
     dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
-    return list(csv.reader(io.StringIO(text, newline=""), dialect))
+    return csv.reader(io.StringIO(text, newline=""), dialect)
+
+
+def csv_rows(data: bytes):
+    return list(csv_reader(data))
+
+
+def city_booking_call(question, columns):
+    """Translate explicit city/year booking lookups and row counts into validated tool inputs."""
+    city = [column for column in columns if column.casefold() in {"stadt", "city"}]
+    year = [column for column in columns if column.casefold() in {"jahr", "year"}]
+    if len(city) != 1 or len(year) != 1:
+        return None
+    lookup = re.fullmatch(
+        r"welche stadt steht in der einzigen (?:buchung|zeile) (?:für|aus|im jahr) (\d{4})\?"
+        r"(?:\s*gib (?:ausschließlich|nur) den stadtnamen aus[.!]?)?",
+        question.strip(), re.I)
+    if lookup:
+        return {"tool": "table", "args": {"columns": city, "where": {year[0]: lookup[1]}}}
+    count = re.fullmatch(
+        r"wie viele (?:buchungen|zeilen|einträge|datensätze) hat ([^.!?\r\n]+?) (?:im jahr|für) (\d{4})\?"
+        r"(?:\s*gib (?:ausschließlich|nur) die zahl aus[.!]?)?",
+        question.strip(), re.I)
+    if count:
+        return {"tool": "aggregate", "args": {
+            "operation": "count", "where": {city[0]: count[1].strip(), year[0]: count[2]}}}
+    return None
 
 
 def require_columns(header, names):

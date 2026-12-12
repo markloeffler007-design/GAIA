@@ -122,6 +122,8 @@ PDF-Belege enthalten die Seitennummer, Tabellenbelege Blatt und Spalten, Audiobe
 
 Bei Tabellen kann `table` mit `where` nach exakten Spaltenwerten filtern. `aggregate` zählt mit `operation="count"` alle passenden Datenzeilen oder summiert mit `operation="sum"` die angegebene `column`. Beide Operationen lesen alle passenden Zeilen unabhängig von der Größe einer vorherigen Vorschau. Die Spur enthält Filter, Ergebnis und die Beleg-ID.
 
+Bei CSV und TSV erhält das Modell die tatsächlichen Spaltennamen bereits im ersten Aufruf. Bei eindeutig erkannten Abfragen nach einer einzelnen Stadt in einem Jahr oder nach der Anzahl ihrer Buchungen bindet GAIA den Werkzeugaufruf an die aus der Frage gelesenen Filter. Eine Abfrage nach der einzigen Zeile verlangt genau einen Treffer.
+
 ## Auswertung und Protokolle
 
 Der Direktlauf verwendet denselben konfigurierten Endpunkt und Modellnamen. Er macht pro lesbarer Aufgabe einen einzelnen Modellaufruf ohne Werkzeuge. Textanhänge werden roh übergeben. Bei Binärformaten erhält der reine Text-Direktaufruf nur den Dateityp. Bei einem fehlenden Pflichtanhang zählen beide Arme die Aufgabe als ungelöst. [Direktprompt](gaia_agent/baseline_prompt.txt)

@@ -1,3 +1,4 @@
+import csv
 import io
 import inspect
 import re
@@ -6,7 +7,7 @@ from urllib.parse import urlsplit
 
 from . import media, web
 from .calc import calculate
-from .table import aggregate_rows, csv_rows, matching_rows, rank
+from .table import aggregate_rows, csv_reader, csv_rows, matching_rows, rank
 
 
 WIKIPEDIA_PAGE = re.compile(
@@ -83,6 +84,14 @@ class Toolbox:
     def catalog(self):
         return {name: (str(inspect.signature(method)) + " " + TOOL_HELP.get(name, "")).rstrip()
                 for name, method in self.methods.items()}
+
+    def delimited_columns(self):
+        if self.task.data is not None and self.task.suffix in {".csv", ".tsv"}:
+            try:
+                return next(csv_reader(self.task.data), [])
+            except (csv.Error, UnicodeError):
+                pass
+        return []
 
     def call(self, name, args):
         self.validate(name, args)

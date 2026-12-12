@@ -380,9 +380,9 @@ class FreeQuestions(unittest.TestCase):
 
     def test_csv_cli_filters_and_verifies_scalar_answers(self):
         cases = [
-            ("Welche Stadt steht in der einzigen Buchung für 2022? Gib ausschließlich den Stadtnamen aus.",
+            ("Welche Stadt nennt der Datensatz für die einzige Buchung aus 2022? Gib ausschließlich den Stadtnamen aus.",
              "table", {"columns": ["Stadt"], "where": {"Jahr": "2022"}}, "Essen", "attachment"),
-            ("Wie viele Buchungen hat Leipzig im Jahr 2023? Gib ausschließlich die Zahl aus.",
+            ("Wie viele Buchungen wurden 2023 in Leipzig erfasst? Gib ausschließlich die Zahl aus.",
              "aggregate", {"operation": "count", "where": {"Stadt": "Leipzig", "Jahr": "2023"}}, "2", "calculation"),
             ("Berechne den Gesamtumsatz von Dresden für 2023. Gib ausschließlich die Zahl aus.",
              "aggregate", {"operation": "sum", "column": "Umsatz", "where": {"Stadt": "Dresden", "Jahr": "2023"}},
@@ -419,6 +419,35 @@ class FreeQuestions(unittest.TestCase):
                 self.assertTrue(all("research" not in v["basis"]["enum"] for v in branches))
                 sourced = next(v for v in branches if basis in v["basis"]["enum"])
                 self.assertEqual(sourced["evidence"]["minItems"], 1)
+
+    def test_csv_known_lookup_and_count_recover_from_the_reported_model_actions(self):
+        cases = [
+            ("Welche Stadt steht in der einzigen Buchung für 2022? Gib ausschließlich den Stadtnamen aus.",
+             final("Berlin", "given", []), "table", {"Jahr": "2022"}, "Essen", "attachment"),
+            ("Wie viele Buchungen hat Leipzig im Jahr 2023? Gib ausschließlich die Zahl aus.",
+             output("tool", tool="table", args={"where": {"city": "Leipzig", "year": "2023"}}),
+             "aggregate", {"Stadt": "Leipzig", "Jahr": "2023"}, "2", "calculation"),
+        ]
+        for question, first_reply, tool, where, answer, basis in cases:
+            replies = iter([first_reply, output("unsolved", reason="fixture")])
+            with self.subTest(question=question), tempfile.TemporaryDirectory() as tmp, (
+                    local_endpoint("ollama", lambda _: next(replies))) as (server, endpoint):
+                root = Path(tmp)
+                config, log = root/"config.toml", root/"ask.json"
+                config.write_text(f'model_api = "ollama"\nendpoint = "{endpoint}"\nkey_env = ""\n', encoding="utf-8")
+                run = subprocess.run(
+                    [sys.executable, "-m", "gaia_agent", "--config", str(config), "ask", question,
+                     "--attachment", "examples/umsatz.csv", "--log", str(log)],
+                    cwd=ROOT, capture_output=True, text=True, timeout=15)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(json.loads(run.stdout), {"model_answer": answer})
+                events = json.loads(log.read_text(encoding="utf-8"))["events"]
+                self.assertEqual([(e["tool"], e["args"]["where"]) for e in events if e["event"] == "tool"],
+                                 [(tool, where)])
+                self.assertEqual((events[-1]["event"], events[-1]["basis"]), ("verified", basis))
+                initial = json.loads(server.requests[0]["messages"][-1]["content"])
+                self.assertEqual(initial["attachment_columns"], ["Stadt", "Jahr", "Umsatz"])
+                self.assertEqual(set(initial["tools"]), {tool})
 
     def test_endpoint_errors_are_actionable_and_redacted(self):
         key = "test-endpoint-token"
