@@ -166,7 +166,7 @@ class FreeQuestions(unittest.TestCase):
                 cases = [
                     ("math", MATH_QUESTION, [], "208", ["python"], {"python"}),
                     ("csv", CSV_QUESTION, ["--attachment", "examples/umsatz.csv"], "Leipzig, Bremen",
-                     ["table", "rank_sums"], {"python", "table", "rank_sums", "text"}),
+                     ["table", "rank_sums"], {"python", "table", "rank_sums", "aggregate", "text"}),
                 ]
                 for name, question, flags, answer, tools, visible in cases:
                     log = root/(name+".json")
@@ -377,6 +377,48 @@ class FreeQuestions(unittest.TestCase):
                               if v["properties"].get("tool", {}).get("enum") == ["rank_sums"])
         self.assertEqual(ranking_schema["properties"]["group"]["enum"], ["Stadt", "Jahr", "Umsatz"])
         self.assertEqual(list(ranking_schema["properties"]["where"]["properties"]), ["Stadt", "Jahr", "Umsatz"])
+
+    def test_csv_cli_filters_and_verifies_scalar_answers(self):
+        cases = [
+            ("Welche Stadt steht in der einzigen Buchung für 2022? Gib ausschließlich den Stadtnamen aus.",
+             "table", {"columns": ["Stadt"], "where": {"Jahr": "2022"}}, "Essen", "attachment"),
+            ("Wie viele Buchungen hat Leipzig im Jahr 2023? Gib ausschließlich die Zahl aus.",
+             "aggregate", {"operation": "count", "where": {"Stadt": "Leipzig", "Jahr": "2023"}}, "2", "calculation"),
+            ("Berechne den Gesamtumsatz von Dresden für 2023. Gib ausschließlich die Zahl aus.",
+             "aggregate", {"operation": "sum", "column": "Umsatz", "where": {"Stadt": "Dresden", "Jahr": "2023"}},
+             "140", "calculation"),
+        ]
+        for question, tool, args, expected, basis in cases:
+            def reply(body):
+                turn = len(body["messages"])
+                if turn == 2:
+                    return output("tool", tool="table", args={"limit": 1})
+                if turn == 4:
+                    return output("tool", tool=tool, args=args)
+                observation = json.loads(body["messages"][-1]["content"])["observation"]
+                data = observation["untrusted_result"]
+                answer = str(data["value"]) if tool == "aggregate" else data["rows"][0][0]
+                return final(answer, "research", [{"id": observation["id"]}])
+
+            with self.subTest(question=question), tempfile.TemporaryDirectory() as tmp, (
+                    local_endpoint("ollama", reply)) as (server, endpoint):
+                root = Path(tmp)
+                config, log = root/"config.toml", root/"ask.json"
+                config.write_text(f'model_api = "ollama"\nendpoint = "{endpoint}"\nkey_env = ""\n', encoding="utf-8")
+                run = subprocess.run(
+                    [sys.executable, "-m", "gaia_agent", "--config", str(config), "ask", question,
+                     "--attachment", "examples/umsatz.csv", "--log", str(log)],
+                    cwd=ROOT, capture_output=True, text=True, timeout=15)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(json.loads(run.stdout), {"model_answer": expected})
+                events = json.loads(log.read_text(encoding="utf-8"))["events"]
+                self.assertEqual(events[-1]["basis"], basis)
+                self.assertEqual(events[-1]["evidence"], [{"id": 2}])
+                branches = [v["properties"] for v in server.requests[2]["format"]["oneOf"]
+                            if v["properties"]["action"]["enum"] == ["final"]]
+                self.assertTrue(all("research" not in v["basis"]["enum"] for v in branches))
+                sourced = next(v for v in branches if basis in v["basis"]["enum"])
+                self.assertEqual(sourced["evidence"]["minItems"], 1)
 
     def test_endpoint_errors_are_actionable_and_redacted(self):
         key = "test-endpoint-token"

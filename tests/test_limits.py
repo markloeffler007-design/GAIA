@@ -11,7 +11,8 @@ from gaia_agent.demo import solve_csv
 from gaia_agent.media import inspect_capabilities
 from gaia_agent.runner import validate
 from gaia_agent.solver import failed, solve
-from gaia_agent.verification import CalculationError, EvidenceError, normalize_ranked_city_answer, verify
+from gaia_agent.verification import (CalculationError, EvidenceError, normalize_ranked_city_answer,
+                                     normalize_tabular_basis, verify)
 from tests.test_demo import QUESTION, ROOT
 from tests.test_runner import CHECKS, CSV_QUESTION, final, fixture, output
 
@@ -44,6 +45,17 @@ class AdditionalChecks(unittest.TestCase):
         self.assertEqual(normalize_ranked_city_answer(research, task, web_observations), research)
         with self.assertRaisesRegex(EvidenceError, "Geöffnete Webpassage fehlt"):
             verify(research, task, web_observations)
+
+    def test_tabular_basis_repair_requires_a_matching_cited_value(self):
+        task = Task("Wie viele Buchungen hat Leipzig im Jahr 2023? Gib ausschließlich die Zahl aus.", ".csv", b"")
+        observations = {2: ("aggregate", {"operation": "count", "value": 2})}
+        candidate = json.loads(final("2", "research", [{"id": 2}]))
+        self.assertEqual(verify(normalize_tabular_basis(candidate, observations), task, observations), "2")
+        for wrong in ({**candidate, "answer": "3"}, {**candidate, "evidence": []}):
+            with self.assertRaises(EvidenceError):
+                verify(normalize_tabular_basis(wrong, observations), task, observations)
+        with self.assertRaises(CalculationError):
+            verify({**candidate, "answer": "3", "basis": "calculation"}, task, observations)
 
     def test_general_table_loop(self):
         task = Task("Welche Städte haben 2023 den höchsten Umsatz? Gib zwei Namen kommagetrennt aus.",".csv",

@@ -8,8 +8,9 @@ from .demo import requested_year, solve_csv
 from .model import BudgetError, ChatModel
 from .tools import TableColumnsError, Toolbox, requested_wikipedia_url
 
-from .verification import (CALC_TOOLS, CALC_WORDS, NUMBER_ONLY, CalculationError, EvidenceError, clean_answer,
-                           normalize_ranked_city_answer, requested_bracket_word, verify)
+from .verification import (CALC_TOOLS, NUMBER_ONLY, CalculationError, EvidenceError, clean_answer,
+                           normalize_ranked_city_answer, normalize_tabular_basis, requested_bracket_word,
+                           requires_calculation, verify)
 
 
 def prompt(name):
@@ -97,7 +98,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
         if config.search_provider == "wikipedia":
             initial["search_scope"] = f"Only {config.wikipedia_host}; use article names and topic keywords."
     messages = [{"role": "system", "content": prompt("agent")}]
-    needs_calculation = literal is None and bool(CALC_WORDS.search(task.question))
+    needs_calculation = literal is None and requires_calculation(task)
     observations = {}
     attempted = set()
     planned = False
@@ -208,11 +209,12 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                               reason or "Keine ausreichende Evidenz")
             if action.get("action") == "final":
                 if not model.allow_final:
-                    raise CalculationError("Rechenbeleg fehlt. Find any missing inputs, then call python or rank_sums.")
+                    raise CalculationError("Rechenbeleg fehlt. Find any missing inputs, then call python, rank_sums or aggregate.")
                 required_passages = None
                 if requested_url is not None:
                     required_passages = {obs_id for key, obs_id in source_passages.items() if key[0] == requested_url}
                 action = normalize_ranked_city_answer(action, task, observations)
+                action = normalize_tabular_basis(action, observations)
                 answer = verify(action, task, observations, required_passages=required_passages)
                 emit({"event": "verified", "step": step, "checks": action["checks"], "basis": action["basis"],
                       "evidence": action.get("evidence", [])})

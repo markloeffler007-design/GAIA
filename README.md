@@ -120,6 +120,8 @@ Werkzeugergebnisse sind als Quellenmaterial gekennzeichnet. Die Laufzeit begrenz
 
 PDF-Belege enthalten die Seitennummer, Tabellenbelege Blatt und Spalten, Audiobelege Zeitmarken. Eine PDF-Seite ohne Textschicht löst bei verfügbarem Tesseract OCR aus. Das Bildwerkzeug liefert auch ohne VQA-Modell Abmessungen, Farbverteilung und Pixelwerte. Das Modell prüft Bezugsjahr, Entität, Einheit, Rundung, Reihenfolge, Trennzeichen und Sprache. Die Laufzeit prüft Belegverweise, Listenformat, numerische Rechenbelege und bei Städteranglisten die Reihenfolge. Inhaltliche Fehler bleiben über die lokalen Spuren überprüfbar.
 
+Bei Tabellen kann `table` mit `where` nach exakten Spaltenwerten filtern. `aggregate` zählt mit `operation="count"` alle passenden Datenzeilen oder summiert mit `operation="sum"` die angegebene `column`. Beide Operationen lesen alle passenden Zeilen unabhängig von der Größe einer vorherigen Vorschau. Die Spur enthält Filter, Ergebnis und die Beleg-ID.
+
 ## Auswertung und Protokolle
 
 Der Direktlauf verwendet denselben konfigurierten Endpunkt und Modellnamen. Er macht pro lesbarer Aufgabe einen einzelnen Modellaufruf ohne Werkzeuge. Textanhänge werden roh übergeben. Bei Binärformaten erhält der reine Text-Direktaufruf nur den Dateityp. Bei einem fehlenden Pflichtanhang zählen beide Arme die Aufgabe als ungelöst. [Direktprompt](gaia_agent/baseline_prompt.txt)

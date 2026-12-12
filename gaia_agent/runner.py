@@ -14,6 +14,7 @@ from .media import inspect_capabilities
 from .runtime import run_task, usage
 from .scoring import correct, number
 from .solver import failed
+from .verification import CALC_TOOLS
 
 
 def save_json(path, value):
@@ -50,7 +51,7 @@ def diagnosis(row, reference):
     parts = lambda s: [v.lower().strip(" .") for v in re.split(r"[,;|\n]", s)]
     if len(parts(reference)) > 1 and sorted(parts(value)) == sorted(parts(reference)):
         return "answer_format"
-    if number(reference) is not None and any(e.get("tool") in {"python", "rank_sums"}
+    if number(reference) is not None and any(e.get("tool") in CALC_TOOLS
                                               and e["event"] == "tool" for e in row["events"]):
         return "calculation_suspected"
     return "facts_suspected"

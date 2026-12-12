@@ -80,7 +80,7 @@ class Tools(unittest.TestCase):
             self.assertFalse(caps[name])
             self.assertIn(requirement, caps["unavailable"][name])
         box = Toolbox(Task("Rank", ".csv", b"City,Amount\nA,2\nB,1\n"), cfg, caps, lambda: 5)
-        self.assertEqual(set(box.catalog()), {"python", "table", "rank_sums", "text"})
+        self.assertEqual(set(box.catalog()), {"python", "table", "rank_sums", "aggregate", "text"})
         self.assertEqual(box.call("text", {})["text"], "City,Amount\nA,2\nB,1")
         self.assertEqual(box.call("rank_sums", {"group":"City","value":"Amount","where":{},"count":1})["ranking"],
                          [["A","2"]])

@@ -11,26 +11,63 @@ def csv_rows(data: bytes):
     return list(csv.reader(io.StringIO(text, newline=""), dialect))
 
 
-def rank(rows, group, value, where, count):
-    header, *body = rows
-    for name in (group, value, *where):
+def require_columns(header, names):
+    for name in names:
         if header.count(name) != 1:
             raise ValueError(f"Spalte fehlt oder ist mehrdeutig: {name}")
-    totals = defaultdict(Decimal)
-    matches = 0
-    for row in body:
+
+
+def matching_rows(header, rows, where):
+    require_columns(header, where)
+    if not all(type(value) in (str, int, float) for value in where.values()):
+        raise ValueError("where muss Spaltennamen auf Text oder Zahlen abbilden")
+    for row in rows:
         if not any(x is not None and x != "" for x in row):
             continue
         if len(row) != len(header):
             raise ValueError("Zeile und Kopf haben verschieden viele Spalten")
         item = dict(zip(header, row))
         if all(str(item[k]).strip() == str(v) for k, v in where.items()):
-            key = str(item[group]).strip()
-            amount = Decimal(str(item[value]).strip().replace(",", "."))
-            if not key or not amount.is_finite():
-                raise ValueError("Leere Gruppe oder ungültiger Betrag")
-            totals[key] += amount
-            matches += 1
+            yield row
+
+
+def amount(value):
+    number = Decimal(str(value).strip().replace(",", "."))
+    if not number.is_finite():
+        raise ValueError("Ungültiger Betrag")
+    return number
+
+
+def aggregate_rows(rows, operation, where, column):
+    header, *body = rows
+    if operation == "sum" and column:
+        require_columns(header, [column])
+        index = header.index(column)
+        total, count = Decimal(0), 0
+        for row in matching_rows(header, body, where):
+            total += amount(row[index])
+            count += 1
+        if not count:
+            raise ValueError("Keine passenden Zeilen für die Summe")
+        return {"value": str(total), "matched_rows": count}
+    if operation == "count" and column is None:
+        count = sum(1 for _ in matching_rows(header, body, where))
+        return {"value": count, "matched_rows": count}
+    raise ValueError("aggregate erwartet operation=count ohne column oder operation=sum mit column")
+
+
+def rank(rows, group, value, where, count):
+    header, *body = rows
+    require_columns(header, [group, value])
+    totals = defaultdict(Decimal)
+    matches = 0
+    group_index, value_index = header.index(group), header.index(value)
+    for row in matching_rows(header, body, where):
+        key = str(row[group_index]).strip()
+        if not key:
+            raise ValueError("Leere Gruppe")
+        totals[key] += amount(row[value_index])
+        matches += 1
     if len(totals) < count or not 1 <= count <= 100:
         raise ValueError("Zu wenige Gruppen oder ungültige Ergebnisanzahl")
     ordered = sorted(totals.items(), key=lambda x: (-x[1], x[0]))[:count]

@@ -4,6 +4,8 @@ import os
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .verification import CALC_TOOLS
+
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
@@ -73,9 +75,12 @@ def action_schema(plan_required, arithmetic_expression=None, available_tools=Non
             "search": record({"query": text}, ["query"]),
             "open_source": source,
             "table": record({"sheet": sheet, "start": {"type": "integer", "minimum": 0},
-                             "limit": row_limit, "columns": columns}, []),
+                             "limit": row_limit, "columns": columns, "where": where}, []),
             "rank_sums": record({"sheet": sheet, "group": column_name, "value": column_name, "where": where,
                                  "count": row_limit}, ["group", "value", "where", "count"]),
+            "aggregate": record({"sheet": sheet, "operation": {"enum": ["count", "sum"]},
+                                 "where": where, "column": {"anyOf": [column_name, {"type": "null"}]}},
+                                ["operation", "where"]),
         }
         for name, args in typed_tools.items():
             if name in available_tools and (name != "open_source" or source_urls != []):
@@ -84,13 +89,29 @@ def action_schema(plan_required, arithmetic_expression=None, available_tools=Non
         if others:
             tool_actions.append(("tool", {"tool": {"enum": others}, "args": generic_args}))
     bases = ["attachment", "research", "calculation"]
+    if evidence_tools is not None:
+        observed_tools = set(evidence_tools.values())
+        bases = []
+        if observed_tools - {"search", "open_source", "python"}:
+            bases.append("attachment")
+        if "open_source" in observed_tools:
+            bases.append("research")
+        if observed_tools & CALC_TOOLS:
+            bases.append("calculation")
     if allow_given and (evidence_tools is None or "search" not in evidence_tools.values()):
         bases.insert(0, "given")
     if final_basis is not None:
         bases = [final_basis]
-    if allow_final:
+    if allow_final and bases:
+        checks_schema = record(checks, list(checks))
+        if evidence_tools is not None and "given" in bases and len(bases) > 1:
+            bases.remove("given")
+            tool_actions.append(("final", {"answer": text, "basis": {"enum": ["given"]},
+                                           "evidence": {**evidence, "maxItems": 0}, "checks": checks_schema}))
+        if "given" not in bases:
+            evidence = {**evidence, "minItems": 1}
         tool_actions.append(("final", {"answer": text, "basis": {"enum": bases},
-                                       "evidence": evidence, "checks": record(checks, list(checks))}))
+                                       "evidence": evidence, "checks": checks_schema}))
     tool_actions.append(("unsolved", {"reason": text}))
     for action, fields in tool_actions:
         properties = {"action": {"enum": [action]}}

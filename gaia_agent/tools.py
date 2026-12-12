@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from . import media, web
 from .calc import calculate
-from .table import csv_rows, rank
+from .table import aggregate_rows, csv_rows, matching_rows, rank
 
 
 WIKIPEDIA_PAGE = re.compile(
@@ -15,8 +15,11 @@ WIKIPEDIA_PAGE = re.compile(
 )
 TOOL_HELP = {
     "pdf": "PDF text. Page numbers start at 1. Use OCR on the same page for scans.",
-    "table": 'Inspect columns and sheets. Data offsets start at 0. For CSV/TSV omit sheet or use "CSV".',
+    "table": 'Inspect a sheet or filter rows by exact column values with where. '
+             'Data offsets start at 0. For CSV/TSV omit sheet or use "CSV".',
     "rank_sums": "Filter by equality, sum by group, then sort descending. Accepts decimal commas.",
+    "aggregate": 'Apply where filters to the full table. Use operation="count" for matching rows or '
+                 'operation="sum" with the numeric column.',
     "image": "Image dimensions, common colors or RGB at a pixel.",
     "vision": "Ask a visual question in English.",
     "audio": "Transcribe audio with timestamps. The start position is in seconds.",
@@ -60,7 +63,7 @@ class Toolbox:
         if task.data is None:
             return
         if suffix in (".csv", ".tsv") or (suffix == ".xlsx" and caps.get("table_xlsx")):
-            self.methods.update(table=self.table, rank_sums=self.rank_sums)
+            self.methods.update(table=self.table, rank_sums=self.rank_sums, aggregate=self.aggregate)
         if suffix in (".txt", ".md", ".json", ".jsonl", ".xml", ".csv", ".tsv", ".html"):
             self.methods["text"] = self.text
         if suffix == ".pdf" and caps.get("pdf"):
@@ -165,13 +168,14 @@ class Toolbox:
         finally:
             wb.close()
 
-    def table(self, sheet: str = "", start: int = 0, limit: int = 20, columns: list | None = None):
+    def table(self, sheet: str = "", start: int = 0, limit: int = 20, columns: list | None = None,
+              where: dict | None = None):
         if columns is not None and not all(isinstance(column, str) for column in columns):
             raise ValueError("table.columns muss eine Liste von Spaltennamen sein")
         title, sheets, rows = self._rows(sheet)
         if not rows and start == 0:
             return {"sheet": title, "sheets": sheets, "columns": [], "rows": [], "row_count": 0}
-        if not 0 <= start <= len(rows)-1 or not 1 <= limit <= 100:
+        if not 1 <= limit <= 100:
             raise ValueError("Leere Tabelle oder ungültiger Zeilenbereich")
         header, *body = rows
         selected = columns or header
@@ -180,15 +184,30 @@ class Toolbox:
             raise TableColumnsError(f"Unbekannte Spalten: {repr(missing)[:500]}. "
                                     f"Verfügbare Spalten: {repr(header)[:1000]}")
         idx = [header.index(c) for c in selected]
-        return {"sheet": title, "sheets": sheets, "columns": selected, "available_columns": header, "data_offset": start,
-                "row_count": len(body), "rows": [[str(row[i]) if row[i] is not None else "" for i in idx]
-                                                 for row in body[start:start+limit]]}
+        if where:
+            body = list(matching_rows(header, body, where))
+        if not 0 <= start <= len(body):
+            raise ValueError("Zeilenoffset außerhalb der Tabelle")
+        result = {"sheet": title, "sheets": sheets, "columns": selected, "available_columns": header,
+                  "data_offset": start, "row_count": len(body),
+                  "rows": [[str(row[i]) if row[i] is not None else "" for i in idx]
+                           for row in body[start:start+limit]]}
+        if where:
+            result["where"] = where
+        return result
 
     def rank_sums(self, group: str, value: str, where: dict, count: int, sheet: str = ""):
         if not all(isinstance(key, str) and type(item) in (str, int, float) for key, item in where.items()):
             raise ValueError("rank_sums.where muss Spaltennamen auf Text oder Zahlen abbilden")
         title, _, rows = self._rows(sheet)
         return {"sheet": title, **rank(rows, group, value, where, count)}
+
+    def aggregate(self, operation: str, where: dict, column: str | None = None, sheet: str = ""):
+        title, _, rows = self._rows(sheet)
+        if not rows:
+            raise ValueError("Tabelle enthält keine Kopfzeile")
+        return {"sheet": title, "operation": operation, "where": where, "column": column,
+                **aggregate_rows(rows, operation, where, column)}
 
     def pdf(self, page: int = 1, offset: int = 0):
         result = media.pdf_text(self.task.data, page)
