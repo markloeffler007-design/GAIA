@@ -6,7 +6,7 @@ from pathlib import Path
 from .calc import normalize_simple_expression, same_simple_expression
 from .demo import requested_year, solve_csv
 from .model import BudgetError, ChatModel
-from .tools import Toolbox, requested_wikipedia_url
+from .tools import TableColumnsError, Toolbox, requested_wikipedia_url
 
 from .verification import (CALC_TOOLS, CALC_WORDS, NUMBER_ONLY, CalculationError, EvidenceError, clean_answer,
                            normalize_ranked_city_answer, requested_bracket_word, verify)
@@ -243,7 +243,16 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                           "args": args, "original_id": previous})
                     raise EvidenceError(f"Passage already read as evidence ID {previous}. Use that evidence, "
                                         "choose another result, or search for the next missing fact.")
+            table_recovery = None
             try:
+                out = box.call(name, args)
+            except TableColumnsError as exc:
+                if task.suffix not in {".csv", ".tsv"} or "table" in model.evidence_tools.values():
+                    raise
+                table_recovery = str(exc)
+                emit({"event": "tool_error", "step": step, "tool": name, "args": args, "error": table_recovery})
+                args = {**args, "columns": None}
+                emit({"event": "fallback", "step": step, "from_tool": "table", "to_tool": "table", "args": args})
                 out = box.call(name, args)
             except ValueError as exc:
                 if name != "pdf" or "ohne Textschicht" not in str(exc) or "ocr" not in box.methods:
@@ -261,6 +270,12 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                 source_passages[passage_key] = step
             note = {"id": step, "tool": name, "untrusted_result": out,
                     "can_cite": name != "search"}
+            if name == "table":
+                if task.suffix in {".csv", ".tsv"}:
+                    model.table_columns = out.get("available_columns")
+                if table_recovery is not None:
+                    note["next_step_hint"] = ("The requested column names were unavailable. This preview shows the "
+                                              "actual headers. Use these exact names in table or rank_sums.")
             if name == "search":
                 note["next_step_hint"] = ("Open a returned URL with open_source. Search results contain links; "
                                           "use the page specified in the question when it is among the results.")

@@ -39,6 +39,10 @@ def requested_wikipedia_url(question, results):
     return max(candidates)[1] if candidates else None
 
 
+class TableColumnsError(ValueError):
+    pass
+
+
 class Toolbox:
     """No open(path), arbitrary code, shell, URL entry point or dataset handle."""
     def __init__(self, task, config, caps, remaining):
@@ -171,8 +175,12 @@ class Toolbox:
             raise ValueError("Leere Tabelle oder ungültiger Zeilenbereich")
         header, *body = rows
         selected = columns or header
+        missing = [column for column in selected if column not in header]
+        if missing:
+            raise TableColumnsError(f"Unbekannte Spalten: {repr(missing)[:500]}. "
+                                    f"Verfügbare Spalten: {repr(header)[:1000]}")
         idx = [header.index(c) for c in selected]
-        return {"sheet": title, "sheets": sheets, "columns": selected, "data_offset": start,
+        return {"sheet": title, "sheets": sheets, "columns": selected, "available_columns": header, "data_offset": start,
                 "row_count": len(body), "rows": [[str(row[i]) if row[i] is not None else "" for i in idx]
                                                  for row in body[start:start+limit]]}
 

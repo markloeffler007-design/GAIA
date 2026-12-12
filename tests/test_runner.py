@@ -333,7 +333,7 @@ class FreeQuestions(unittest.TestCase):
         self.assertEqual(events[-1]["event"], "verified")
         self.assertEqual(events[-1]["basis"], "calculation")
 
-    def test_csv_cli_recovers_from_an_invalid_sheet_and_ranks_four_cities(self):
+    def test_csv_cli_recovers_from_invalid_table_selection_and_ranks_four_cities(self):
         question = "Welche vier Städte führen 2023 nach aufsummiertem Umsatz? Gib die vier Namen kommagetrennt aus."
 
         def reply(body):
@@ -342,7 +342,7 @@ class FreeQuestions(unittest.TestCase):
                 return output("tool", tool="table", args={"sheet": "Sheet1"})
             observation = json.loads(messages[-1]["content"])["observation"]
             if "error" in observation:
-                return output("tool", tool="table", args={})
+                return output("tool", tool="table", args={"columns": ["City", "Year", "Sales"]})
             data = observation["untrusted_result"]
             if observation["tool"] == "table":
                 city, year, value = data["columns"]
@@ -367,7 +367,16 @@ class FreeQuestions(unittest.TestCase):
         self.assertEqual(first_schema["table"]["properties"]["sheet"]["enum"], ["", "CSV"])
         self.assertIn("count", first_schema["rank_sums"]["required"])
         self.assertTrue(any("Einziges CSV-Blatt" in e.get("error", "") for e in events))
+        column_errors = [e["error"] for e in events if "Unbekannte Spalten" in e.get("error", "")]
+        self.assertEqual(len(column_errors), 1)
+        self.assertIn("Stadt", column_errors[0])
         self.assertEqual([e["tool"] for e in events if e["event"] == "tool"], ["table", "rank_sums"])
+        table_reply = json.loads(server.requests[2]["messages"][-1]["content"])["observation"]
+        self.assertEqual(table_reply["untrusted_result"]["available_columns"], ["Stadt", "Jahr", "Umsatz"])
+        ranking_schema = next(v["properties"]["args"] for v in server.requests[2]["format"]["oneOf"]
+                              if v["properties"].get("tool", {}).get("enum") == ["rank_sums"])
+        self.assertEqual(ranking_schema["properties"]["group"]["enum"], ["Stadt", "Jahr", "Umsatz"])
+        self.assertEqual(list(ranking_schema["properties"]["where"]["properties"]), ["Stadt", "Jahr", "Umsatz"])
 
     def test_endpoint_errors_are_actionable_and_redacted(self):
         key = "test-endpoint-token"
