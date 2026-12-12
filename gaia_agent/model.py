@@ -15,7 +15,8 @@ class BudgetError(Exception):
 
 
 def action_schema(plan_required, arithmetic_expression=None, available_tools=None, evidence_tools=None,
-                  source_urls=None, require_open_source=False, allow_final=True, final_basis=None, allow_given=True):
+                  source_urls=None, require_open_source=False, allow_final=True, final_basis=None, allow_given=True,
+                  attachment_type=None):
     """Constrain local agent replies to the fields the solver understands."""
     text = {"type": "string"}
     def record(fields, required):
@@ -59,10 +60,17 @@ def action_schema(plan_required, arithmetic_expression=None, available_tools=Non
     if available_tools is None:
         tool_actions.append(("tool", {"tool": text, "args": generic_args}))
     else:
+        sheet = {"enum": ["", "CSV"]} if attachment_type in {".csv", ".tsv"} else text
+        columns = {"anyOf": [{"type": "array", "items": text}, {"type": "null"}]}
+        row_limit = {"type": "integer", "minimum": 1, "maximum": 100}
         typed_tools = {
             "python": record({"expression": text}, ["expression"]),
             "search": record({"query": text}, ["query"]),
             "open_source": source,
+            "table": record({"sheet": sheet, "start": {"type": "integer", "minimum": 0},
+                             "limit": row_limit, "columns": columns}, []),
+            "rank_sums": record({"sheet": sheet, "group": text, "value": text, "where": generic_args,
+                                 "count": row_limit}, ["group", "value", "where", "count"]),
         }
         for name, args in typed_tools.items():
             if name in available_tools and (name != "open_source" or source_urls != []):
@@ -99,6 +107,7 @@ class ChatModel:
         self.arithmetic_expression = None
         self.final_basis = None
         self.allow_given = True
+        self.attachment_type = None
         self.structured_actions = False
         self.structured_answer = False
         self.plan_required = True
@@ -141,7 +150,7 @@ class ChatModel:
                 body["format"] = action_schema(self.plan_required,
                                                self.arithmetic_expression, self.available_tools, self.evidence_tools,
                                                self.source_urls, self.require_open_source, self.allow_final,
-                                               self.final_basis, self.allow_given)
+                                               self.final_basis, self.allow_given, self.attachment_type)
             elif self.structured_answer:
                 body["format"] = {
                     "type": "object", "required": ["answer"], "additionalProperties": False,

@@ -7,6 +7,14 @@ CALC_WORDS = re.compile(r"\b(calculat(?:e|ion|ing)|compute|how many more|how muc
 NUMBER_ONLY = re.compile(r"\b(?:gib (?:ausschließlich|nur) die zahl aus|antworte nur mit der zahl|"
                          r"(?:answer|respond) (?:only with|with only) the number)\b", re.I)
 NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+BRACKET_WORD = re.compile(
+    r"(?:welches wort steht (?:in|zwischen) (?:den )?eckigen klammern|"
+    r"what word is (?:in|between) (?:the )?square brackets)\s*"
+    r"\[\s*([^\W\d_]+(?:[-'’][^\W\d_]+)*)\s*\]\s*\?"
+    r"(?:\s*(?:gib (?:ausschließlich|nur) dieses wort aus|"
+    r"(?:give|output) only (?:that|this|the) word)[.!]?)?",
+    re.I,
+)
 COMMA_LIST = re.compile(r"\b(?:comma[- ]separated|kommagetrennt)\b", re.I)
 CITY_NAMES = r"(?:städte(?:namen)?|cities|city names)"
 CITY_LIST = re.compile(rf"\b{CITY_NAMES}\b", re.I)
@@ -27,6 +35,11 @@ class EvidenceError(ValueError):
 
 class CalculationError(ValueError):
     pass
+
+
+def requested_bracket_word(question):
+    match = BRACKET_WORD.fullmatch(question.strip())
+    return match[1] if match else None
 
 
 def clean_answer(value):
@@ -87,7 +100,13 @@ def check_shape(question, answer, checks):
 
 def verify(action, task, observations, *, required_passages=None):
     answer = clean_answer(action.get("answer"))
+    literal = requested_bracket_word(task.question) if task.data is None else None
     checks = action["checks"]
+    if literal is not None:
+        if answer != literal or action.get("basis") != "given" or action.get("evidence", []) != []:
+            raise EvidenceError("Gib das Wort aus den eckigen Klammern exakt mit basis given aus")
+        check_shape("", answer, checks)
+        return answer
     parts = check_shape(task.question, answer, checks)
     cited = set()
     cited_ids = set()

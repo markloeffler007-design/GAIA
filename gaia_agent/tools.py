@@ -15,7 +15,7 @@ WIKIPEDIA_PAGE = re.compile(
 )
 TOOL_HELP = {
     "pdf": "PDF text. Page numbers start at 1. Use OCR on the same page for scans.",
-    "table": "Inspect columns and sheets. Data offsets start at 0.",
+    "table": 'Inspect columns and sheets. Data offsets start at 0. For CSV/TSV omit sheet or use "CSV".',
     "rank_sums": "Filter by equality, sum by group, then sort descending. Accepts decimal commas.",
     "image": "Image dimensions, common colors or RGB at a pixel.",
     "vision": "Ask a visual question in English.",
@@ -142,7 +142,7 @@ class Toolbox:
     def _rows(self, sheet):
         if self.task.suffix != ".xlsx":
             if sheet not in ("", "CSV"):
-                raise ValueError("Einziges CSV-Blatt: CSV")
+                raise ValueError('Einziges CSV-Blatt: CSV. Lass sheet weg oder setze sheet="CSV".')
             return "CSV", ["CSV"], csv_rows(self.task.data)
         import openpyxl
         from zipfile import ZipFile

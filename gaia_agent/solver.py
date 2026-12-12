@@ -9,7 +9,7 @@ from .model import BudgetError, ChatModel
 from .tools import Toolbox, requested_wikipedia_url
 
 from .verification import (CALC_TOOLS, CALC_WORDS, NUMBER_ONLY, CalculationError, EvidenceError, clean_answer,
-                           normalize_ranked_city_answer, verify)
+                           normalize_ranked_city_answer, requested_bracket_word, verify)
 
 
 def prompt(name):
@@ -78,12 +78,14 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
         return answer_result(answer)
 
     model.structured_actions = True
+    model.attachment_type = task.suffix
     # Only a self-contained expression with a bare-number output contract.
     arithmetic = re.fullmatch(r"(?:berechne|calculate|compute)\s+(.+?)\s*[.?]\s*(.+?)[.!?]?",
                               task.question.strip(), re.I)
     expression = None
     if arithmetic and task.data is None and NUMBER_ONLY.fullmatch(arithmetic[2]):
         expression = normalize_simple_expression(arithmetic[1])
+    literal = requested_bracket_word(task.question) if task.data is None else None
     calculation_id = None
     box = Toolbox(task, config, caps, remaining)
     attachment_tools = box.attachment_tools
@@ -95,7 +97,7 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
         if config.search_provider == "wikipedia":
             initial["search_scope"] = f"Only {config.wikipedia_host}; use article names and topic keywords."
     messages = [{"role": "system", "content": prompt("agent")}]
-    needs_calculation = bool(CALC_WORDS.search(task.question))
+    needs_calculation = literal is None and bool(CALC_WORDS.search(task.question))
     observations = {}
     attempted = set()
     planned = False
@@ -126,9 +128,11 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
         model.plan_required = not planned
         model.arithmetic_expression = expression
         model.final_basis = "calculation" if calculation_id is not None else None
+        if literal is not None:
+            model.final_basis = "given"
         model.allow_given = not needs_calculation
         catalog = box.catalog()
-        if finalizing or calculation_id is not None:
+        if finalizing or calculation_id is not None or literal is not None:
             catalog = {}
         elif expression:
             catalog = {"python": catalog["python"]}
@@ -146,6 +150,8 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
             user["required_tool_call"] = {"tool": "python", "args": {"expression": expression}}
         if calculation_id is not None:
             user["final_requirements"] = {"basis": "calculation", "evidence": [{"id": calculation_id}]}
+        if literal is not None:
+            user["final_requirements"] = {"basis": "given", "answer": literal, "evidence": []}
         messages.append({"role": "user", "content": json.dumps(user, ensure_ascii=False, default=str)})
         repeated_url = None
         raw = model.complete(messages)
@@ -189,14 +195,17 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                     raise CalculationError(f"Call python with expression {expression!r} to obtain the answer.")
             if calculation_id is not None and (action.get("action") != "final" or action.get("basis") != "calculation"):
                 raise CalculationError(f"Use basis calculation and cite python result ID {calculation_id}.")
+            if literal is not None and action.get("action") != "final":
+                raise EvidenceError("Gib das Wort aus den eckigen Klammern exakt mit basis given aus")
             if model.require_open_source and (action.get("action") != "tool" or action.get("tool") != "open_source"):
                 raise EvidenceError("Choose a returned URL and call open_source to inspect its text.")
             if action.get("action") == "unsolved":
                 if box.urls and "open_source" not in attempted:
                     require_open_source = True
                     raise EvidenceError("Search returned URLs, not passages. Choose a URL and call open_source before giving up.")
+                reason = last_error if last_kind == "tool_error" else action.get("reason") or last_error
                 return failed(last_kind if last_kind != "step_limit" else "missing_facts",
-                              action.get("reason") or last_error or "Keine ausreichende Evidenz")
+                              reason or "Keine ausreichende Evidenz")
             if action.get("action") == "final":
                 if not model.allow_final:
                     raise CalculationError("Rechenbeleg fehlt. Find any missing inputs, then call python or rank_sums.")
@@ -287,15 +296,19 @@ def solve(task, config, caps, mode, emit, model_factory=ChatModel):
                                            if name != "search"}
             rejected_step = step
             emit({"event": last_kind, "step":step, "tool":name, "args":args, "error":last_error})
-            if calculation_id is not None:
-                # The only required input was the exact expression already evaluated by the calculator.
-                value = observations[calculation_id][1]["value"]
+            if calculation_id is not None or literal is not None:
                 checks = dict.fromkeys(("year", "entity", "unit", "rounding", "order", "separator", "language"), "")
                 checks["count"] = 1
-                result = {"answer": str(value), "basis": "calculation",
-                          "evidence": [{"id": calculation_id}], "checks": checks}
+                if literal is not None:
+                    result = {"answer": literal, "basis": "given", "evidence": [], "checks": checks}
+                    fallback = {"basis": "given"}
+                else:
+                    value = observations[calculation_id][1]["value"]
+                    result = {"answer": str(value), "basis": "calculation",
+                              "evidence": [{"id": calculation_id}], "checks": checks}
+                    fallback = {"calculation_id": calculation_id}
                 answer = verify(result, task, observations)
-                emit({"event": "fallback", "step": step, "calculation_id": calculation_id})
+                emit({"event": "fallback", "step": step, **fallback})
                 emit({"event": "verified", "step": step, **result})
                 return answer_result(answer)
     return failed(last_kind, f"Schrittlimit ({config.max_steps}). {last_error}".strip())

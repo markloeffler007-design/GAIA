@@ -254,6 +254,26 @@ class FreeQuestions(unittest.TestCase):
                 self.assertEqual(events[-1]["event"], "verified")
                 self.assertEqual(events[-1]["evidence"], [{"id": 1}])
 
+    def test_exact_bracket_extraction_rejects_an_expanded_name(self):
+        question = "Welches Wort steht in den eckigen Klammern [Bernstein]? Gib ausschließlich dieses Wort aus."
+        with tempfile.TemporaryDirectory() as tmp, local_endpoint(
+                "ollama", lambda _: final("Leonard Bernstein", "given", [])) as (server, endpoint):
+            root = Path(tmp)
+            (root/"config.toml").write_text(f'model_api = "ollama"\nendpoint = "{endpoint}"\nkey_env = ""\n',
+                                           encoding="utf-8")
+            run = subprocess.run(
+                [sys.executable, "-m", "gaia_agent", "--config", str(root/"config.toml"), "ask", question,
+                 "--log", str(root/"ask.json")], cwd=ROOT, capture_output=True, text=True, timeout=15)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(json.loads(run.stdout), {"model_answer": "Bernstein"})
+            events = json.loads((root/"ask.json").read_text(encoding="utf-8"))["events"]
+        self.assertEqual(len(server.requests), 1)
+        prompt = json.loads(server.requests[0]["messages"][-1]["content"])
+        self.assertEqual(prompt["tools"], {})
+        self.assertEqual(prompt["final_requirements"]["answer"], "Bernstein")
+        self.assertEqual(events[-1]["event"], "verified")
+        self.assertEqual(events[-1]["basis"], "given")
+
     def test_controlled_web_result_and_literal_quote(self):
         url = "https://www.nasa.gov/example"
         phrase = "The target is Moon."
@@ -312,6 +332,42 @@ class FreeQuestions(unittest.TestCase):
         self.assertEqual(events[-2]["basis"], "research")
         self.assertEqual(events[-1]["event"], "verified")
         self.assertEqual(events[-1]["basis"], "calculation")
+
+    def test_csv_cli_recovers_from_an_invalid_sheet_and_ranks_four_cities(self):
+        question = "Welche vier Städte führen 2023 nach aufsummiertem Umsatz? Gib die vier Namen kommagetrennt aus."
+
+        def reply(body):
+            messages = body["messages"]
+            if len(messages) == 2:
+                return output("tool", tool="table", args={"sheet": "Sheet1"})
+            observation = json.loads(messages[-1]["content"])["observation"]
+            if "error" in observation:
+                return output("tool", tool="table", args={})
+            data = observation["untrusted_result"]
+            if observation["tool"] == "table":
+                city, year, value = data["columns"]
+                return output("tool", tool="rank_sums",
+                              args={"group": city, "value": value, "where": {year: "2023"}, "count": 4})
+            return output("final", answer=",".join(row[0] for row in data["ranking"]), basis="calculation",
+                          evidence=[{"id": observation["id"]}], checks={**CHECKS, "count": 4, "separator": ","})
+
+        with tempfile.TemporaryDirectory() as tmp, local_endpoint("ollama", reply) as (server, endpoint):
+            config = Path(tmp)/"config.toml"
+            log = Path(tmp)/"ask.json"
+            config.write_text(f'model_api = "ollama"\nendpoint = "{endpoint}"\nkey_env = ""\n', encoding="utf-8")
+            run = subprocess.run(
+                [sys.executable, "-m", "gaia_agent", "--config", str(config), "ask", question,
+                 "--attachment", "examples/umsatz.csv", "--log", str(log)],
+                cwd=ROOT, capture_output=True, text=True, timeout=15)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(json.loads(run.stdout), {"model_answer": "Leipzig, Bremen, Dresden, Essen"})
+            events = json.loads(log.read_text(encoding="utf-8"))["events"]
+        first_schema = {v["properties"]["tool"]["enum"][0]: v["properties"]["args"]
+                        for v in server.requests[0]["format"]["oneOf"] if "tool" in v["properties"]}
+        self.assertEqual(first_schema["table"]["properties"]["sheet"]["enum"], ["", "CSV"])
+        self.assertIn("count", first_schema["rank_sums"]["required"])
+        self.assertTrue(any("Einziges CSV-Blatt" in e.get("error", "") for e in events))
+        self.assertEqual([e["tool"] for e in events if e["event"] == "tool"], ["table", "rank_sums"])
 
     def test_endpoint_errors_are_actionable_and_redacted(self):
         key = "test-endpoint-token"
