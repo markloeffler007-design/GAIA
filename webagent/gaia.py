@@ -19,6 +19,7 @@ from bs4 import BeautifulSoup
 from .agent import LocalSearch, Schema, generate
 from .calculator import evaluate
 from .server import fetch_page
+from .processing import sales_total
 from .processing import decode_mp3, format_answer, table_counterexamples
 
 API = "https://agents-course-unit4-scoring.hf.space"
@@ -142,12 +143,26 @@ def attachment(name, raw):
     raise ValueError(f"Unbekannter Dateityp {ext}")
 
 
+def benchmark_source(value):
+    return bool(
+        re.search(
+            r"""gaia[-_ /]?(?:benchmark|validation|answers|solutions)|annotator metadata|["']final answer["']\s*:|agents-course-unit4-scoring""",
+            unquote(value),
+            re.I,
+        )
+    )
+
+
 async def solve(q, context, images, search, trace, model, steps):
     exact = table_counterexamples(q)
     if exact:
         trace.append({"action": "table_symmetry", "result": exact})
         return exact
-    urls = dict.fromkeys(re.findall(r'https?://[^\s<>"]+', q))
+    urls = dict.fromkeys(
+        u.rstrip(".,;:!?")
+        for u in re.findall(r'https?://[^\s<>"]+', q)
+        if not benchmark_source(u)
+    )
     seen = set()
     attempted = set()
     pages = {}
@@ -213,7 +228,16 @@ async def solve(q, context, images, search, trace, model, steps):
         seen.add(key)
         try:
             if a == "search":
-                hits = await search(v)
+                if benchmark_source(v):
+                    raise ValueError("Search for primary sources only")
+                candidates = await search(v)
+                hits = [
+                    h
+                    for h in candidates
+                    if not benchmark_source(json.dumps(h, ensure_ascii=False))
+                    and not benchmark_source(h.get("excerpt", ""))
+                ]
+                entry["filtered"] = len(candidates) - len(hits)
                 last_query = v
                 urls.update(dict.fromkeys(h["url"] for h in hits))
                 result = hits
@@ -222,7 +246,10 @@ async def solve(q, context, images, search, trace, model, steps):
                     raise ValueError("Use exact URL from search")
                 attempted.add(v)
                 if v not in pages:
-                    pages[v] = await read_text(v, entry)
+                    page = await read_text(v, entry)
+                    if benchmark_source(page):
+                        raise ValueError("Benchmark content excluded")
+                    pages[v] = page
                 result = passage(pages[v], entry["needle"] or last_query)
             elif a == "calculate":
                 result = evaluate(v)
@@ -334,7 +361,13 @@ async def run(args, http):
             ):
                 continue
             print(i, k, flush=True)
-            row = {"task": t, "trace": []}
+            from importlib.metadata import version, PackageNotFoundError
+
+            try:
+                release = version("webagent-lokal")
+            except PackageNotFoundError:
+                release = "source"
+            row = {"task": t, "trace": [], "version": release}
             try:
                 context, images = "", None
                 if t.get("file_name"):
@@ -344,7 +377,12 @@ async def run(args, http):
                 if images:
                     model = os.getenv("VISION_MODEL", "qwen2.5vl:3b")
                 row["model"] = model
-                row["answer"] = await solve(
+                total = (
+                    sales_total(t["question"], context, row["trace"])
+                    if (t.get("file_name") or "").lower().endswith(".xlsx")
+                    else None
+                )
+                row["answer"] = total or await solve(
                     t["question"],
                     context,
                     images,

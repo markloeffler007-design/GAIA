@@ -5,3 +5,4 @@ __pycache__/
 build/
 .env
 gaia-files/
+gaia-runs-*/

@@ -56,3 +56,7 @@ Nach git pull im Projektordner mit der virtuellen Umgebung aktualisieren.
 ~~~
 
 MP3-Dateien dekodiert FFmpeg über imageio-ffmpeg lokal als Mono mit 16 kHz. Whisper erhält die Samples direkt. Bei abgebrochener Modellantwort gibt es einen verkürzten zweiten Versuch. Der Agent prüft außerdem einige Formatvorgaben und vergleicht bei passenden Kommutativitätsaufgaben die Tabellenzellen paarweise. Bereits vorhandene Antworten werden nur mit --redo ersetzt. Mit --out gaia-runs-123 lässt sich ein unabhängiger Vergleichslauf starten.
+
+## 1.2.4 – Quellen und Tabellen
+
+Neue Protokolle enthalten die installierte Paketversion. Die Suche filtert erkennbare GAIA-Lösungsseiten und Referenzdaten. Der Filter ist heuristisch. Für einfache Umsatzberichte mit einer Zeile pro Standort und bekannten Speise- und Getränkespalten summiert Python die Speisen mit Decimal. Die Summen pro Spalte stehen im Trace. Bei unbekannten Spalten übernimmt weiterhin das Modell.

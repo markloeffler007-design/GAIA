@@ -87,3 +87,87 @@ def format_answer(question, value):
     if "award number" in q and not re.search(r"\d", value):
         raise ValueError("Find the actual award identifier with digits")
     return value
+
+
+def sales_total(question, text, trace):
+    """Sum item columns for simple one-sheet food sales reports."""
+    from decimal import Decimal
+
+    q = question.casefold()
+    if not (
+        "total sales" in q
+        and "food" in q
+        and "two decimal places" in q
+        and re.search(r"(?:not including|excluding|without) (?:drinks|beverages)", q)
+    ):
+        return None
+    lines = text.splitlines()
+    if len(lines) < 3:
+        return None
+    columns = lines[1].split("\t")
+    if columns[0].strip().lower() not in {"location", "store", "branch", "restaurant"}:
+        return None
+    food = {
+        "burgers",
+        "hamburgers",
+        "cheeseburgers",
+        "hot dogs",
+        "salads",
+        "fries",
+        "french fries",
+        "ice cream",
+        "pizza",
+        "sandwiches",
+        "wraps",
+        "nuggets",
+        "tacos",
+        "cookies",
+        "desserts",
+    }
+    drinks = {
+        "soda",
+        "sodas",
+        "water",
+        "juice",
+        "coffee",
+        "tea",
+        "iced tea",
+        "soft drinks",
+        "drinks",
+        "beverages",
+        "milkshakes",
+        "lemonade",
+    }
+    names = [c.strip().casefold() for c in columns[1:]]
+    if (
+        not set(names) <= food | drinks
+        or not set(names) & food
+        or not set(names) & drinks
+        or len(set(names)) != len(names)
+    ):
+        return None
+    totals = {c: Decimal(0) for c, n in zip(columns[1:], names) if n in food}
+    for line in lines[2:]:
+        row = line.split("\t")
+        if (
+            len(row) != len(columns)
+            or not row[0].strip()
+            or re.search(r"total|average|summary", row[0], re.I)
+        ):
+            return None
+        for c, x in zip(columns[1:], row[1:]):
+            if c in totals:
+                if not re.fullmatch(r"-?\d+(?:\.\d+)?", x):
+                    return None
+                totals[c] += Decimal(x)
+    result = format(sum(totals.values()), ".2f")
+    trace.append(
+        {
+            "action": "sum_columns",
+            "rows": len(lines) - 2,
+            "totals": {c: str(v) for c, v in totals.items()},
+            "excluded": [c for c in columns[1:] if c not in totals],
+            "result": result,
+        }
+    )
+    return result

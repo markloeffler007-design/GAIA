@@ -202,3 +202,41 @@ def test_mp3(monkeypatch):
     monkeypatch.setattr(gaia, "whisper", lambda: model)
     assert gaia.attachment("clip.mp3", b"data") == ("hello", None)
     model.transcribe.assert_called_once_with(samples, beam_size=5)
+
+
+def test_sales():
+    q = "Total sales from food (not including drinks), two decimal places"
+    data = "Sales\nLocation\tSoda\tSalads\tIce Cream\nA\t999\t1.01\t2\nB\t8\t3\t4.10"
+    trace = []
+    assert gaia.sales_total(q, data, trace) == "10.11"
+    assert trace[0]["excluded"] == ["Soda"]
+    assert gaia.sales_total(q, data.replace("Salads", "Other"), []) is None
+    assert (
+        gaia.sales_total(
+            q, data.replace("B\\t", "Total\\t").replace("B\t", "Total\t"), []
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_exclude_reference(monkeypatch):
+    async def search(q):
+        return [
+            {"url": "https://example.org/gaia-benchmark/GAIA/discussions/1"},
+            {
+                "url": "https://example.org/other",
+                "excerpt": '{"Final answer": "secret"}',
+            },
+            {"url": "https://example.org/primary"},
+        ]
+
+    async def model(name, prompt, data, schema, images):
+        if data["history"] == "[]":
+            return schema(action="search", value="topic")
+        assert "secret" not in data["history"] and "discussions" not in data["history"]
+        assert "primary" in data["history"]
+        return schema(action="final", value="ok")
+
+    monkeypatch.setattr(gaia, "generate", model)
+    assert await gaia.solve("topic", "", None, search, [], "local", 2) == "ok"
