@@ -1,8 +1,7 @@
-__pycache__/
-*.pyc
-runs/
 .venv/
-build/
+gaia-runs/
+__pycache__/
 *.egg-info/
-config.toml
+build/
 .env
+gaia-files/
