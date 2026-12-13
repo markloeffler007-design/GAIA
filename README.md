@@ -45,3 +45,14 @@ Ersetze NAME und SPACE durch deinen Hugging-Face-Namen und Space-Namen. Export s
 ## 1.2.2 – Anhänge
 
 Lokale Dateien unter gaia-files/ mit Originalnamen haben Vorrang. Bei HTTP 404 der Kurs-API versucht der Agent mit HF_TOKEN oder dem über hf auth login gespeicherten Token die jeweilige Datei unter https://huggingface.co/datasets/gaia-benchmark/GAIA/tree/main/2023/validation zu laden. Zuerst dort die Zugangsbedingungen prüfen und akzeptieren. Ein Lesetoken mit Zugriff auf diesen Datensatz genügt. Keine Zugangs- oder Aufgabendateien veröffentlichen. Ohne --redo werden Fehler und skip erneut versucht, andere Antworten bleiben erhalten.
+
+## 1.2.3 – Audio und Antwortprüfung
+
+Nach git pull im Projektordner mit der virtuellen Umgebung aktualisieren.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pip install ".[gaia]"
+.\.venv\Scripts\python.exe -m webagent.gaia run
+~~~
+
+MP3-Dateien dekodiert FFmpeg über imageio-ffmpeg lokal als Mono mit 16 kHz. Whisper erhält die Samples direkt. Bei abgebrochener Modellantwort gibt es einen verkürzten zweiten Versuch. Der Agent prüft außerdem einige Formatvorgaben und vergleicht bei passenden Kommutativitätsaufgaben die Tabellenzellen paarweise. Bereits vorhandene Antworten werden nur mit --redo ersetzt. Mit --out gaia-runs-123 lässt sich ein unabhängiger Vergleichslauf starten.

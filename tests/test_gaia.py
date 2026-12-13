@@ -164,3 +164,41 @@ async def test_files(tmp_path, monkeypatch):
 def test_skip():
     with pytest.raises(ValueError):
         gaia.clean("skip")
+
+
+def test_table():
+    q = "Find subset of elements in counterexamples for not commutative, alphabetical order\n|*|x|y|z|\n|---|---|---|---|\n|x|x|y|x|\n|y|y|y|z|\n|z|y|z|z|"
+    assert gaia.table_counterexamples(q) == "x, z"
+    assert gaia.table_counterexamples(q.replace("|z|y|z|z|", "|z|x|z|z|")) is None
+
+
+def test_output():
+    assert gaia.format_answer("Numeric output?", "The output is -12.50.") == "-12.50"
+    with pytest.raises(ValueError):
+        gaia.format_answer("Numeric output?", "1 or 2")
+    with pytest.raises(ValueError):
+        gaia.format_answer("without abbreviations", "Mt. Example")
+
+
+@pytest.mark.asyncio
+async def test_image_retry(monkeypatch):
+    async def model(name, prompt, data, schema, images):
+        assert images == ["im"]
+        if schema is gaia.Step:
+            raise ValueError("Unvollständige Modellantwort")
+        return schema(action="final", value="test")
+
+    monkeypatch.setattr(gaia, "generate", model)
+    assert await gaia.solve("question", "", ["im"], None, [], "local", 3) == "test"
+
+
+def test_mp3(monkeypatch):
+    from unittest.mock import Mock
+
+    model = Mock()
+    model.transcribe.return_value = ([Mock(text="hello")], None)
+    samples = object()
+    monkeypatch.setattr(gaia, "decode_mp3", lambda raw: samples)
+    monkeypatch.setattr(gaia, "whisper", lambda: model)
+    assert gaia.attachment("clip.mp3", b"data") == ("hello", None)
+    model.transcribe.assert_called_once_with(samples, beam_size=5)
