@@ -18,8 +18,12 @@ from .agent import Schema, generate
 from .processing import format_answer
 
 
+class Eligibility(Schema):
+    include: bool
+
+
 class Selection(Schema):
-    ids: list[int]
+    ids: list[int] = Field(max_length=6)
 
 
 class Phrases(Schema):
@@ -53,12 +57,24 @@ async def select(q, items, model, trace):
     selected = []
     for start in range(0, len(items), 6):
         group = dict(enumerate(items[start : start + 6], start + 1))
-        choice = await generate(
-            model,
-            "Classify each supplied item independently using all inclusion and exclusion conditions. Return only eligible IDs from this batch. Respect scientific definitions. Empty list if none.",
-            {"question": q, "batch": group},
-            Selection,
-        )
+        try:
+            choice = await generate(
+                model,
+                "Classify each supplied item independently using all inclusion and exclusion conditions. Return only eligible IDs from this batch. Respect scientific definitions. Empty list if none.",
+                {"question": q, "batch": group},
+                Selection,
+            )
+        except ValueError as exc:
+            trace.append({"action": "classification_retry", "error": str(exc)[:150]})
+            ids = []
+            for key, item in group.items():
+                answer = await generate(
+                    model, "Does this one item meet the requested conditions? Return a boolean.",
+                    {"question": q, "item": item}, Eligibility,
+                )
+                if answer.include:
+                    ids.append(key)
+            choice = Selection(ids=ids)
         if not set(choice.ids) <= group.keys():
             raise ValueError("ID außerhalb der vorgegebenen Liste")
         selected.extend(group[i] for i in dict.fromkeys(choice.ids))

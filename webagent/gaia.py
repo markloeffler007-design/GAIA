@@ -17,6 +17,7 @@ import httpx
 from pydantic import Field
 
 from . import specialists
+from .extract import extract
 from .agent import Schema, generate
 from .calculator import evaluate
 from .evidence import Ledger
@@ -565,6 +566,10 @@ async def solve(q, context, images, search, trace, model, steps):
                     if v in ledger.counts:
                         entry["calculation"] = ledger.counts[v]
                     pages[v] = page
+                    if online and (found := extract(q, pages)):
+                        entry["result"] = passage(page, entry["needle"] or last_query, q)
+                        entry["extraction"] = found[1]
+                        return found[0]
                 result = passage(pages[v], entry["needle"] or last_query, q)
                 if not result.strip():
                     raise ValueError("Empty source")
@@ -690,6 +695,12 @@ async def run(args, http):
         release = version("webagent-lokal")
     except PackageNotFoundError:
         release = "source"
+    project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    if project.is_file():
+        import tomllib
+        metadata = tomllib.loads(project.read_text(encoding="utf-8")).get("project", {})
+        if metadata.get("name") == "webagent-lokal":
+            release = metadata.get("version", release)
     search = WebSearch()
     for i, t in enumerate(tasks, 1):
         k = t["task_id"]
