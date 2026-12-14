@@ -128,3 +128,17 @@ Test-Path $env:STOCKFISH_PATH
 ~~~
 
 Die Analyse verwendet vier Sekunden Suchzeit und nimmt keine Rochade- oder En-passant-Rechte an. Ein legaler Zug garantiert keinen Gewinn. Auch zwei übereinstimmende Bilderkennungen können dieselbe Figur falsch lesen.
+
+### CPU für Bilder und Videos bei Vulkan-Abstürzen
+
+Den normalen Ollama-Server auf Port 11434 für Text weiterlaufen lassen.
+In einem eigenen PowerShell-Fenster im Projektordner starten und offen lassen.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Start-VisionCPU.ps1
+```
+
+Im zweiten Fenster vor dem üblichen Lauf `$env:GAIA_VISION_CPU = "1"` setzen.
+Bildanfragen gehen dann ausschließlich an 127.0.0.1 auf Port 11435 mit 4096 Kontexttokens.
+Für den normalen Betrieb `Remove-Item Env:GAIA_VISION_CPU` ausführen und
+den zweiten Server im ersten Fenster mit Strg+C beenden.

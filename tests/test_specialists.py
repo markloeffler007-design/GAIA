@@ -131,6 +131,7 @@ async def test_local_video(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_image_error_details(monkeypatch):
+    monkeypatch.delenv("GAIA_VISION_CPU", raising=False)
     import httpx
     from webagent import agent
 
@@ -156,3 +157,24 @@ async def test_verified_count(monkeypatch):
     question = "How many books were published by Jane Doe between 1980 and 1990? https://en.wikipedia.org/wiki/Jane_Doe"
     assert await gaia.solve(question, "", None, WebSearch(), trace, "local", 5) == "2"
     assert trace[0]["calculation"]["rows"] == ["1985 | A", "1986 | B"]
+
+
+@pytest.mark.asyncio
+async def test_cpu_vision_routes_only_images(monkeypatch):
+    import httpx
+    from webagent import agent
+
+    monkeypatch.setenv("GAIA_VISION_CPU", "1")
+    calls = []
+
+    async def post(self, url, json):
+        calls.append((url, json["options"].get("num_gpu")))
+        return httpx.Response(500, request=httpx.Request("POST", url), json={"error": "test"})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    with pytest.raises(ValueError, match="HTTP 500"):
+        await agent.generate("vision", "test", {}, sp.Position, images=["test"])
+    with pytest.raises(httpx.HTTPStatusError):
+        await agent.generate("text", "test", {}, sp.Position)
+    assert calls == [("http://127.0.0.1:11435/api/chat", 0),
+                     ("http://127.0.0.1:11434/api/chat", None)]

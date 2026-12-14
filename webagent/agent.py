@@ -183,8 +183,12 @@ async def generate(model: str, prompt: str, data: dict, schema: type[Schema], *,
                 ],
             }
         url="http://127.0.0.1:11434/api/chat"
+        cpu_vision = bool(images) and os.getenv("GAIA_VISION_CPU") == "1"
+        if cpu_vision:
+            url = "http://127.0.0.1:11435/api/chat"
+            payload["options"].update(num_gpu=0, num_ctx=4096)
         r=await http.post(url,json=payload)
-        if images and r.status_code==500:
+        if images and not cpu_vision and r.status_code==500:
             payload["options"]["num_ctx"]=4096
             payload.pop("think",None)
             r=await http.post(url,json=payload)
