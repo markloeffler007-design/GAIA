@@ -1,0 +1,129 @@
+import asyncio
+import subprocess
+from types import SimpleNamespace
+
+import imageio_ffmpeg
+import pytest
+
+from webagent import gaia
+from webagent import specialists as sp
+from webagent.evidence import Ledger
+from webagent.research import WebSearch
+
+URL = "https://example.org/source"
+
+
+def test_conditions():
+    assert Ledger("Which country no longer exists?").audit(
+        "Jo", "1988 | Jo | France", URL
+    )
+    assert Ledger('What did he say in response to "Cold?"').audit(
+        "Yes", "His usual line is Yes.", URL
+    )
+    assert Ledger("Surname of veterinarian from exercise").audit(
+        "White", "Author White", URL
+    )
+    assert Ledger("Before and after, last names only").audit(
+        "2 Lee, 4 Kay", "2 Lee, 4 Kay", URL
+    )
+
+
+@pytest.mark.asyncio
+async def test_id_review(monkeypatch):
+    async def read(url, entry):
+        return "The city is St. George."
+
+    async def model(model, prompt, data, schema, **kw):
+        if schema is gaia.Review:
+            return schema(
+                supported=True,
+                evidence_id=data["evidence"]["records"][0]["evidence_id"],
+                next_query="",
+            )
+        return schema(action="final", value="Saint George")
+
+    monkeypatch.setattr(gaia, "read_text", read)
+    monkeypatch.setattr(gaia, "generate", model)
+    trace = []
+    assert (
+        await gaia.solve("Read " + URL, "", None, WebSearch(), trace, "local", 4)
+        == "Saint George"
+    )
+    assert trace[-1]["review"]["source"] == URL
+
+
+@pytest.mark.asyncio
+async def test_lists(monkeypatch):
+    async def model(model, prompt, data, schema, **kw):
+        if schema is sp.Selection:
+            return schema(ids=[2, 2, 1])
+        return schema(items=["beans", "salt"])
+
+    monkeypatch.setattr(sp, "generate", model)
+    q = "Choose from my list, comma separated list, alphabetize\npear, apple, kiwi, orange, lemon"
+    assert await sp.select(q, sp.options(q), "local", []) == "apple, pear"
+    assert (
+        await sp.ingredients(q, "two cups of ripe beans, salt", "local", [])
+        == "ripe beans, salt"
+    )
+    with pytest.raises(ValueError):
+        await sp.select(q, ["apple"], "local", [])
+
+
+@pytest.mark.asyncio
+async def test_board(monkeypatch):
+    async def model(*args, **kw):
+        return sp.Position(placement="7k/8/5KQ1/8/8/8/8/8")
+
+    monkeypatch.setattr(sp, "generate", model)
+    trace = []
+    assert (
+        await sp.chess_move("Chess, white to move", ["image"], "local", trace) == "Qg7#"
+    )
+    assert trace[0]["reads"] == 2
+    with pytest.raises(ValueError):
+        sp.best_move("8/8/8/8/8/8/8/8", "w")
+
+
+@pytest.mark.asyncio
+async def test_local_video(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "gaia-files").mkdir()
+    await asyncio.to_thread(
+        subprocess.run,
+        [
+            imageio_ffmpeg.get_ffmpeg_exe(),
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:size=160x90:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=2",
+            "-shortest",
+            "gaia-files/abcdefghijk.mp4",
+        ],
+        check=True,
+    )
+
+    async def model(model, prompt, data, schema, **kw):
+        if schema is sp.Phrases:
+            return schema(items=["Yes"])
+        assert kw["images"][0]
+        return schema(species=["gull", "Gull", "duck"])
+
+    monkeypatch.setattr(sp, "generate", model)
+
+    def transcribe(data, **kw):
+        assert len(data) > 30000
+        return [SimpleNamespace(text="Ready? Yes.")], None
+
+    whisper = lambda: SimpleNamespace(transcribe=transcribe)
+    assert await sp.video("species at once", "abcdefghijk", "local", [], whisper) == "2"
+    assert (
+        await sp.video('in response to "Ready?"', "abcdefghijk", "local", [], whisper)
+        == "Yes"
+    )

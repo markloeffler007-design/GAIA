@@ -98,3 +98,33 @@ git pull --ff-only
 ~~~
 
 Bei Unterbrechung denselben Befehl erneut verwenden. Der separate Ausgabeordner erhält die Ergebnisse von 1.2.5.
+
+## 1.2.7 – Belegprüfung, Listen und Medien
+
+~~~powershell
+Set-Location C:\GAIA
+git pull --ff-only
+.\.venv\Scripts\python.exe -m pip install ".[gaia]"
+.\.venv\Scripts\python.exe -m webagent.gaia run --limit 20 --out gaia-runs-127
+~~~
+
+Die Modellprüfung kann einen vorhandenen Beleg über evidence_id auswählen. Der Agent liest den Ausschnitt aus dem Faktenspeicher und gleicht ihn mit dem Originaltext ab. Wenn keine ID ausgewählt wird, bleibt die bisherige Zitatprüfung verfügbar. Für erkannte Fragetypen protokolliert review.required die Teilbedingungen und review.checks die Modellurteile. Ein aktueller ISO-Ländereintrag dient bei Fragen nach untergegangenen Staaten als Ausschlusskriterium. Historische Namensgleichheiten und unvollständige Quellen können Fehler verursachen.
+
+Bei erkannten geschlossenen Listen darf das Modell nur Positionen der Eingabeliste wählen. Bei Audio-Rezepten prüft der Agent die Phrasen am Whisper-Transkript. Er ergänzt direkt vorangestellte Beschreibungen bei erkannten Mengenangaben. Unvollständige Transkripte oder ausgelassene Zutaten können weiterhin zu Fehlern führen.
+
+### Video
+
+Für unterstützte YouTube-Fragen liest der Agent zuerst gaia-files/VIDEO_ID.mp4. Andernfalls versucht er über yt-dlp eine temporäre Kopie zu laden. Nur für Videos nutzen, für die das erlaubt ist. Mit $env:GAIA_VIDEO_DOWNLOAD = "0" lässt sich der Download deaktivieren. Bei gesperrten Abrufen kann eine eigene lokale MP4 verwendet werden. Die Dialogprüfung gleicht die gesprochene Antwort mit der vorangehenden Frage im Transkript ab. Falls die Dialoganalyse scheitert, bleibt die Textrecherche verfügbar.
+
+Die visuelle Artenzählung analysiert standardmäßig bis zu 24 Stichproben innerhalb der ersten fünf Minuten. Das Maximum der Bilder kann kurze Szenen übersehen. Für mehr Bilder vor dem Start z. B. $env:GAIA_VIDEO_FRAMES = "60" setzen. Obergrenze sind 300 Bilder. Die Auswertung nutzt VISION_MODEL und kann lange dauern.
+
+### Schach
+
+Das lokale Bildmodell liest das Brett bis zu dreimal. Zwei übereinstimmende Darstellungen und eine gültige Stellung sind erforderlich. Ein unmittelbares Matt erkennt die Schachbibliothek. Für weitere Stellungen [Stockfish](https://stockfishchess.org/download/) herunterladen und entpacken. Falls die Engine nicht im PATH liegt, vor dem Start im selben Terminal den tatsächlichen Pfad setzen. Beispiel mit umbenannter EXE:
+
+~~~powershell
+$env:STOCKFISH_PATH = "C:\Tools\Stockfish\stockfish.exe"
+Test-Path $env:STOCKFISH_PATH
+~~~
+
+Die Analyse verwendet vier Sekunden Suchzeit und nimmt keine Rochade- oder En-passant-Rechte an. Ein legaler Zug garantiert keinen Gewinn. Auch zwei übereinstimmende Bilderkennungen können dieselbe Figur falsch lesen.

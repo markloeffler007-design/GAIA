@@ -228,7 +228,10 @@ async def test_two_hop_query_and_early_fact_survives(monkeypatch):
         assert "Chris Park as Miles" in str(data["evidence"])
         if schema is gaia.Review:
             return schema(
-                supported=True, quote="Second Show: Chris Park as Andy", next_query=""
+                supported=True,
+                checks=[True, True],
+                quote="Second Show: Chris Park as Andy",
+                next_query="",
             )
         return schema(action="final", value="Andy")
 

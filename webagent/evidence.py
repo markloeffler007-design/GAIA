@@ -64,9 +64,35 @@ class Ledger:
         self.plan = []
         self.role = ""
         self.performer = ""
+        self.conditions = []
+        if "no longer exists" in self.q:
+            self.conditions.extend(
+                [
+                    "event date in period",
+                    "nationality recorded for this person",
+                    "country ceased to exist",
+                ]
+            )
+        if "in response" in self.q:
+            self.conditions.append("speaker replies directly to the quoted question")
+        if "surname" in self.q and "exercise" in self.q:
+            self.conditions.append(
+                "named practitioner in the exercise text, not an author"
+            )
+        if "before and after" in self.q:
+            self.conditions.extend(
+                [
+                    "identify central number",
+                    "adjacent numbers in order",
+                    "same team and requested year",
+                ]
+            )
+        if "tie" in self.q.split():
+            self.conditions.append("resolve all ties in requested order")
         target = re.search(r"\b(?:play|portray) in ([^?]+)", question, re.IGNORECASE)
         if target and "actor" in self.q:
             self.role = target[1].strip()
+            self.conditions.extend(["same performer", "character in the second work"])
             self.plan = [
                 "Identify the performer in the first work",
                 f"Look up the character in {self.role} using the performer name",
@@ -164,7 +190,7 @@ class Ledger:
         for start in range(0, min(len(page), 650000), 390):
             piece = page[start : start + 520]
             hits = self.terms & set(words(piece))
-            if hits:
+            if hits or start == 0:
                 record("passage", piece, min(12, len(hits)))
         best = sorted(found, key=lambda f: -f.weight)[:12]
         self.facts.extend(best)
@@ -210,11 +236,18 @@ class Ledger:
 
         rows = []
         used = set()
-        for f in sorted(self.facts, key=lambda f: -rank(f)):
+        for idx, f in sorted(enumerate(self.facts, 1), key=lambda pair: -rank(pair[1])):
             if norm(f.quote) in used:
                 continue
             used.add(norm(f.quote))
-            rows.append({"url": f.source[:240], "type": f.kind, "text": f.quote[:310]})
+            rows.append(
+                {
+                    "evidence_id": idx,
+                    "url": f.source,
+                    "type": f.kind,
+                    "text": f.quote[:420],
+                }
+            )
             if len(rows) >= 7:
                 break
         return {
@@ -264,6 +297,46 @@ class Ledger:
             )
         ):
             return "This repeats a question, not a finding."
+        if "in response" in self.q:
+            cue = re.search(r'["“]([^"”]+)["”]', self.question)
+            if cue and not re.search(
+                re.escape(norm(cue[1]).strip(" ?!."))
+                + r".{0,55}"
+                + re.escape(norm(answer)),
+                s,
+            ):
+                return "Find both dialogue lines in sequence"
+        if (
+            "surname" in self.q
+            and "exercise" in self.q
+            and (
+                "author@" in s
+                or "veterinarian" in self.q
+                and not re.search(r"\b(veterinarian|vet|equine|horse)\b", s)
+            )
+        ):
+            return "Locate the exercise itself and the named profession"
+        if "last names only" in self.q and "before and after" in self.q:
+            if len(answer.split(",")) != 2 or re.search(r"\d", answer):
+                return "Return two surnames only"
+            if "as of" in self.q and not any(
+                y in s or y in source for y in re.findall(YEAR, self.q)
+            ):
+                return "Find a roster for the requested year"
+        if "no longer exists" in self.q and "country" in self.q:
+            import pycountry
+
+            rows = quote.splitlines()
+            for i, line in enumerate(rows):
+                if not contains(line, answer):
+                    continue
+                fields = line.split("|")[1:] if "|" in line else rows[i + 1 : i + 2]
+                for field in fields:
+                    try:
+                        pycountry.countries.lookup(field.strip())
+                    except LookupError:
+                        continue
+                    return "The recorded country still has a current ISO entry. Check historical nationalities."
         if self.role:
             if (
                 self.performer

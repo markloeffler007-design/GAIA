@@ -27,7 +27,7 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept-Language": "de-DE,de;q=0.9,en;q=0.5",
 }
-RESEARCH_UA = "GAIAWebagent/1.2.6 (https://github.com/markloeffler007-design/GAIA)"
+RESEARCH_UA = "GAIAWebagent/1.2.7 (https://github.com/markloeffler007-design/GAIA)"
 MAX_BYTES = 1_000_000
 _cache = {}
 _cache_lock = threading.Lock()

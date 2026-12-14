@@ -2,3 +2,7 @@
 pytest==9.2.0
 pytest-asyncio==1.5.0
 pypdf>=6.10,<7
+chess>=1.11,<3
+pycountry>=24.6
+imageio-ffmpeg>=0.5,<1
+numpy>=1.26
