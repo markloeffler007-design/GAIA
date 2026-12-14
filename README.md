@@ -60,3 +60,22 @@ MP3-Dateien dekodiert FFmpeg über imageio-ffmpeg lokal als Mono mit 16 kHz. Whi
 ## 1.2.4 – Quellen und Tabellen
 
 Neue Protokolle enthalten die installierte Paketversion. Die Suche filtert erkennbare GAIA-Lösungsseiten und Referenzdaten. Der Filter ist heuristisch. Für einfache Umsatzberichte mit einer Zeile pro Standort und bekannten Speise- und Getränkespalten summiert Python die Speisen mit Decimal. Die Summen pro Spalte stehen im Trace. Bei unbekannten Spalten übernimmt weiterhin das Modell.
+
+## 1.2.5 – Webrecherche im GAIA-Modus
+
+Aktualisiere den bestehenden Klon in PowerShell. Ein neuer Ausgabeordner hält den Vergleichslauf getrennt von älteren Daten.
+
+~~~powershell
+Set-Location C:\GAIA
+git pull --ff-only
+.\.venv\Scripts\python.exe -m pip install ".[gaia]"
+.\.venv\Scripts\python.exe -m webagent.gaia run --limit 20 --out gaia-runs-125
+~~~
+
+Bei einer Unterbrechung denselben Befehl wiederholen. Mit --redo werden auch beantwortete Aufgaben im gewählten Ordner neu bearbeitet.
+
+Die GAIA-Suche sendet Suchbegriffe parallel an DuckDuckGo und die englische Wikipedia. Bei wissenschaftlichen Themen wird zusätzlich Crossref angefragt. Wer SEARXNG_URL setzt, bezieht auch diese Instanz ein. Die Auswahl gewichtet Rang, Relevanz, in der Frage genannte Quellen und die Vielfalt der Anbieter. Bei Wiederholungen kann das lokale Modell bis zu zweimal eine neue Folgefrage formulieren. Die eigentliche Modellversion bleibt unverändert.
+
+Unter gaia-runs-125/runs.json zeigt trace für jeden Schritt die Suchanfrage, bei providers die Trefferzahl oder Fehler pro Dienst, bei links ausgewählte Folgelinks und bei review die geprüfte Textstelle mit URL. Das Modell bewertet die inhaltliche Zuordnung. Python prüft, ob die zitierte Passage tatsächlich im gelesenen Text steht. Das schließt Interpretationsfehler nicht aus. Eine unbelegte Webantwort kann als Fehler enden. Falls eine Antwort fehlt, bleibt der Export gesperrt.
+
+Für PDFs mit Textschicht liest der Agent bis zu 5 MB und berücksichtigt die ersten 32 und letzten 8 Seiten. Für Scans gibt es keine OCR. Wikipedia kann bei einem Abruffehler über die API der jeweiligen Sprache gelesen werden. Sie liefert den aktuellen Stand. Bei historischen Fragen ist die passende Fassung gesondert zu prüfen. Zusätzliche Modellaufrufe und Suchanfragen können die Laufzeit erhöhen.

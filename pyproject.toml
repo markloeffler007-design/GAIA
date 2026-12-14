@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "webagent-lokal"
-version = "1.2.4"
+version = "1.2.5"
 requires-python = ">=3.11"
 dynamic = ["dependencies"]
 
@@ -15,4 +15,4 @@ packages = ["webagent"]
 dependencies = {file = ["requirements.txt"]}
 
 [project.optional-dependencies]
-gaia = ["imageio-ffmpeg>=0.5,<1", "numpy>=1.26", "huggingface-hub>=1,<2", "openpyxl>=3.1,<4", "faster-whisper>=1,<2"]
+gaia = ["pypdf>=6.10,<7", "imageio-ffmpeg>=0.5,<1", "numpy>=1.26", "huggingface-hub>=1,<2", "openpyxl>=3.1,<4", "faster-whisper>=1,<2"]

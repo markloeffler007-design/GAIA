@@ -82,6 +82,17 @@ def format_answer(question, value):
         if len(numbers) != 1:
             raise ValueError("Return just one numeric output")
         return numbers[0]
+    if "comma" in q and ("list" in q or "separated" in q or "delimited" in q):
+        items = [x.strip() for x in value.split(",")]
+        if not all(items):
+            raise ValueError("Missing list element")
+        if "alphabetiz" in q or "alphabetical" in q:
+            items.sort(key=str.casefold)
+        if "ascending" in q and all(x.isdecimal() for x in items):
+            items.sort(key=int)
+        value = ", ".join(items)
+    if "without abbreviations" in q and "city" in q:
+        value = re.sub(r"^St\.\s+(?=[A-Z])", "Saint ", value)
     if "without abbreviations" in q and re.search(r"\b[A-Za-z]{1,4}\.", value):
         raise ValueError("Spell out all abbreviations in the full name")
     if "award number" in q and not re.search(r"\d", value):
@@ -152,7 +163,7 @@ def sales_total(question, text, trace):
         if (
             len(row) != len(columns)
             or not row[0].strip()
-            or re.search(r"total|average|summary", row[0], re.I)
+            or re.search(r"total|average|summary", row[0], re.IGNORECASE)
         ):
             return None
         for c, x in zip(columns[1:], row[1:]):

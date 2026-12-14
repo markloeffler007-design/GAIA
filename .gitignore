@@ -6,3 +6,4 @@ build/
 .env
 gaia-files/
 gaia-runs-*/
+pytest-of-*/

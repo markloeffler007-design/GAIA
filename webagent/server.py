@@ -27,6 +27,7 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept-Language": "de-DE,de;q=0.9,en;q=0.5",
 }
+RESEARCH_UA = "GAIAWebagent/1.2.5 (https://github.com/markloeffler007-design/GAIA)"
 MAX_BYTES = 1_000_000
 _cache = {}
 _cache_lock = threading.Lock()
@@ -63,7 +64,7 @@ def destination(href: str) -> str | None:
     return None
 
 
-def duck_hits(document: str) -> list[dict]:
+def duck_hits(document: str, limit=4) -> list[dict]:
     hits = []
     for row in BeautifulSoup(document, "html.parser").select(".result"):
         if "result--ad" in row.get("class", []):
@@ -82,7 +83,7 @@ def duck_hits(document: str) -> list[dict]:
                     "excerpt": excerpt,
                 }
             )
-        if len(hits) == 4:
+        if len(hits) == limit:
             break
     return hits
 
@@ -249,6 +250,10 @@ async def fetch_page(url, *, detailed=False):
             address = await public_address(target)
             # Connect only to the checked IP. Preserve the hostname for TLS and Host.
             headers = {"Host": target.netloc.decode(), "Accept-Encoding": "identity"}
+            if detailed:
+                headers.update(
+                    {"User-Agent": RESEARCH_UA, "Accept-Language": "en,en-US;q=0.8"}
+                )
             async with (
                 httpx.AsyncClient(
                     trust_env=False, headers=HEADERS, timeout=8
@@ -272,7 +277,9 @@ async def fetch_page(url, *, detailed=False):
                     .strip()
                     .lower()
                 )
-                if response.status_code != 200 or mime != "text/html":
+                if response.status_code != 200 or (
+                    mime != "text/html" and not (detailed and mime == "application/pdf")
+                ):
                     return reject(f"HTTP {response.status_code}, MIME {mime}")
                 if (
                     response.headers.get("content-encoding", "identity").lower()
@@ -286,6 +293,8 @@ async def fetch_page(url, *, detailed=False):
                     if len(body) + len(chunk) > limit:
                         return reject(f"HTML exceeds {limit} bytes")
                     body.extend(chunk)
+                if mime == "application/pdf":
+                    return bytes(body)
                 return body.decode(response.encoding or "utf-8", errors="replace")
 
 
