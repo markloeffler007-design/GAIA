@@ -9,6 +9,11 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from typing import Annotated
+
+import httpx
+from pydantic import Field
+
 from .agent import Schema, generate
 from .processing import format_answer
 
@@ -22,11 +27,11 @@ class Phrases(Schema):
 
 
 class Position(Schema):
-    placement: str
+    placement: str = Field(min_length=15, max_length=71)
 
 
 class Observation(Schema):
-    species: list[str]
+    species: list[Annotated[str, Field(max_length=80)]] = Field(max_length=48)
 
 
 def options(q):
@@ -125,19 +130,27 @@ async def chess_move(q, images, model, trace):
     if not turn:
         raise ValueError("Zugfarbe fehlt")
     votes = []
+    failures = 0
     for mode in (
         "Read each rank left to right.",
         "Count empty squares and verify every piece.",
         "Check board coordinates and piece colors carefully.",
     ):
-        pos = await generate(
-            model,
-            "Convert the chess diagram to FEN piece placement only, rank 8 to 1, file a to h, uppercase white, lowercase black. "
-            + mode,
-            {},
-            Position,
-            images=images,
-        )
+        try:
+            pos = await generate(
+                model,
+                "Convert the chess diagram to FEN piece placement only, rank 8 to 1, file a to h, uppercase white, lowercase black. "
+                + mode,
+                {},
+                Position,
+                images=images,
+            )
+        except (ValueError, httpx.TimeoutException) as exc:
+            trace.append({"action": "board_error", "sample": mode, "error": str(exc)[:250]})
+            failures += 1
+            if failures >= 2:
+                raise
+            continue
         fen = pos.placement.strip().split(" ")[0]
         if re.fullmatch(r"[prnbqkPRNBQK1-8/]{15,71}", fen):
             votes.append(fen)
@@ -231,24 +244,32 @@ async def video(q, identifier, model, trace, whisper):
             limit = max(1, min(300, int(os.getenv("GAIA_VIDEO_FRAMES", "24"))))
             indices = sorted(
                 {
-                    round(i * (len(data) - 1) / max(1, limit - 1))
+                    round(i * (len(data) - 1) / max(1, min(limit, len(data)) - 1))
                     for i in range(min(limit, len(data)))
                 }
             )
             counts = []
+            successful = []
             for i in indices:
-                obs = await generate(
-                    os.getenv("VISION_MODEL", "qwen2.5vl:3b"),
-                    "List distinct visible species of the animal group requested. Count each species once. Ignore captions and uncertain guesses.",
-                    {"question": q},
-                    Observation,
-                    images=[base64.b64encode(data[i].read_bytes()).decode()],
-                )
+                try:
+                    obs = await generate(
+                        os.getenv("VISION_MODEL", "qwen2.5vl:3b"),
+                        "List distinct visible species of the animal group requested. Count each species once. Ignore captions and uncertain guesses.",
+                        {"question": q},
+                        Observation,
+                        images=[base64.b64encode(data[i].read_bytes()).decode()],
+                    )
+                except (ValueError, httpx.TimeoutException) as exc:
+                    trace.append({"action": "frame_error", "sample": i, "error": str(exc)[:250]})
+                    if i == indices[-1] and not counts:
+                        raise
+                    continue
+                successful.append(i)
                 counts.append(
                     len({x.strip().casefold() for x in obs.species if x.strip()})
                 )
             trace.append(
-                {"action": "sample_video", "frames": indices, "counts": counts}
+                {"action": "sample_video", "frames": successful, "requested": indices, "counts": counts}
             )
             return str(max(counts))
         segments, _ = whisper().transcribe(data, beam_size=5)

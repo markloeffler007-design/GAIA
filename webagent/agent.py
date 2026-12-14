@@ -187,11 +187,24 @@ async def generate(model: str, prompt: str, data: dict, schema: type[Schema], *,
         if cpu_vision:
             url = "http://127.0.0.1:11435/api/chat"
             payload["options"].update(num_gpu=0, num_ctx=4096)
-        r=await http.post(url,json=payload)
-        if images and not cpu_vision and r.status_code==500:
-            payload["options"]["num_ctx"]=4096
-            payload.pop("think",None)
-            r=await http.post(url,json=payload)
+        if images and set(schema.model_fields) in ({"species"}, {"placement"}):
+            payload["options"]["num_predict"] = 384
+            payload["messages"][-1]["content"] += (
+                "\nReturn only compact JSON matching this schema: "
+                + json.dumps(payload["format"])
+            )
+        r = await http.post(url, json=payload)
+        if images:
+            repeat = r.is_error and "token repeat limit" in r.text.lower()
+            truncated = r.is_success and r.json().get("done_reason") == "length"
+            if repeat or truncated:
+                payload["options"].update(temperature=0.25, repeat_penalty=1.1, seed=42)
+                payload["messages"][-1]["content"] += "\nUse short values. No explanations."
+                r = await http.post(url, json=payload)
+            elif not cpu_vision and r.status_code == 500:
+                payload["options"]["num_ctx"] = 4096
+                payload.pop("think", None)
+                r = await http.post(url, json=payload)
         if r.is_error and images:
             try:
                 detail=r.json().get("error") or r.text

@@ -252,7 +252,7 @@ async def solve(q, context, images, search, trace, model, steps):
         except Exception as exc:
             trace.append({"action": "video_error", "error": str(exc)[:250]})
             if "species" in q.lower():
-                raise ValueError("Keine auswertbaren Videobilder") from exc
+                raise ValueError(f"Keine auswertbaren Videobilder – {str(exc)[:250]}") from exc
     exact = table_counterexamples(q)
     if exact:
         trace.append({"action": "table_symmetry", "result": exact})

@@ -178,3 +178,49 @@ async def test_cpu_vision_routes_only_images(monkeypatch):
         await agent.generate("text", "test", {}, sp.Position)
     assert calls == [("http://127.0.0.1:11435/api/chat", 0),
                      ("http://127.0.0.1:11434/api/chat", None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["length", "repeat"])
+async def test_image_retry(monkeypatch, failure):
+    import httpx
+    from webagent import agent
+
+    monkeypatch.setenv("GAIA_VISION_CPU", "1")
+    calls = []
+
+    async def post(self, url, json):
+        calls.append((url, json["options"]["temperature"]))
+        req = httpx.Request("POST", url)
+        if len(calls) == 1:
+            if failure == "repeat":
+                return httpx.Response(500, request=req, json={"error": "token repeat limit reached"})
+            return httpx.Response(200, request=req, json={"done_reason": "length"})
+        return httpx.Response(200, request=req, json={"message": {"content": '{"species":["duck"]}'}})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    result = await agent.generate("vision", "test", {}, sp.Observation, images=["test"])
+    assert result.species == ["duck"]
+    assert calls == [("http://127.0.0.1:11435/api/chat", t) for t in (0, 0.25)]
+
+
+@pytest.mark.asyncio
+async def test_partial_frames(monkeypatch, tmp_path):
+    frame = tmp_path / "frame"
+    frame.write_bytes(b"test")
+    monkeypatch.setenv("GAIA_VIDEO_FRAMES", "24")
+    monkeypatch.setattr(sp, "video_file", lambda *args: frame)
+    monkeypatch.setattr(sp, "extract_video", lambda *args: [frame] * 3)
+    results = iter([None, ["duck"], ["duck", "gull"]])
+
+    async def observe(*args, **kwargs):
+        value = next(results)
+        if value is None:
+            raise ValueError("length")
+        return sp.Observation(species=value)
+
+    monkeypatch.setattr(sp, "generate", observe)
+    trace = []
+    assert await sp.video("species at once", "id", "local", trace, None) == "2"
+    assert trace[0]["action"] == "frame_error"
+    assert trace[-1]["frames"] == [1, 2]
