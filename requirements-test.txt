@@ -6,3 +6,6 @@ chess>=1.11,<3
 pycountry>=24.6
 imageio-ffmpeg>=0.5,<1
 numpy>=1.26
+
+pillow>=11
+resvg-py>=0.5,<1

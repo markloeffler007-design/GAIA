@@ -149,11 +149,49 @@ def best_move(placement, turn):
         return board.san(result.move)
 
 
+class Tile(Schema):
+    symbol: str = Field(pattern=r"^[KQRBNPkqrbnp.]$")
+
+
+async def grid_position(image, model, trace, side):
+    import chess
+    from .board import read_grid
+
+    flipped = os.getenv("GAIA_BOARD_BOTTOM", "white").lower() == "black"
+    board, uncertain = await asyncio.to_thread(read_grid, image, flipped)
+    event = {"action": "grid", "flipped": flipped, "uncertain": list(uncertain),
+             "templates": board.board_fen(), "tiles": {}}
+    trace.append(event)
+    if len(uncertain) > 32:
+        raise ValueError("Zu viele unsichere Felder")
+    for square, crop in uncertain.items():
+        tile = await generate(
+            model,
+            "Identify one chess square. Return one symbol. White K king, Q queen, "
+            "R rook, B bishop, N knight, P pawn. Black uses lowercase k q r b n p. "
+            "Empty or unknown is a dot.",
+            {}, Tile, images=[crop],
+        )
+        event["tiles"][square] = tile.symbol
+        if tile.symbol != ".":
+            board.set_piece_at(chess.parse_square(square), chess.Piece.from_symbol(tile.symbol))
+    event["placement"] = board.board_fen()
+    return checked_board(board.board_fen(), side).board_fen()
+
+
 async def chess_move(q, images, model, trace):
     turn = re.search(r"\b(black|white)(?:['’]s turn| to move)", q, re.IGNORECASE)
     if not turn:
         raise ValueError("Zugfarbe fehlt")
     side = turn[1][0].lower()
+    if images and images[0] and len(images[0]) > 64:
+        try:
+            grid_fen = await grid_position(images[0], model, trace, side)
+        except (ValueError, OSError, httpx.TimeoutException, ImportError) as exc:
+            trace.append({"action": "grid_error", "error": str(exc)[:250]})
+        else:
+            trace.append({"action": "board", "mode": "grid", "placement": grid_fen})
+            return await asyncio.to_thread(best_move, grid_fen, side)
     votes = []
     use_pieces = False
     for attempt in range(1, 5):

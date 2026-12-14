@@ -142,3 +142,17 @@ Im zweiten Fenster vor dem üblichen Lauf `$env:GAIA_VISION_CPU = "1"` setzen.
 Bildanfragen gehen dann ausschließlich an 127.0.0.1 auf Port 11435 mit 4096 Kontexttokens.
 Für den normalen Betrieb `Remove-Item Env:GAIA_VISION_CPU` ausführen und
 den zweiten Server im ersten Fenster mit Strg+C beenden.
+
+### Schachdiagramme ab 1.2.12
+
+Nach dem Update mit `python -m pip install ".[gaia]"` die Bildbibliotheken installieren.
+Der Agent sucht ein quadratisches 8×8-Raster, vergleicht jedes Feld mit
+Figuren aus python-chess und fragt das Bildmodell nur zu unsicheren Feldern.
+Eine regelkonforme Stellung aus diesem Verfahren wird direkt ausgewertet.
+Bei fehlgeschlagener Erkennung folgen die bisherigen Ganzbildversuche.
+Standardmäßig steht Weiß unten. Für Schwarz unten vor dem Lauf
+`$env:GAIA_BOARD_BOTTOM = "black"` setzen. Mit
+`Remove-Item Env:GAIA_BOARD_BOTTOM` zurücksetzen.
+Die Ausrichtung ist unabhängig von der Zugfarbe. Im Trace zeigt
+`grid` die Vorlagentreffer, unsichere Felder und die rekonstruierte Stellung.
+Perspektivische Aufnahmen und abweichende Figurenstile können zu Fehlern führen.
