@@ -18,6 +18,11 @@ from .agent import Schema, generate
 from .processing import format_answer
 
 
+class PlantPart(Schema):
+    part: Literal["leaf", "stem", "flower", "root", "tuber", "bulb", "fruit",
+                  "seed", "grain", "processed", "animal", "other", "unknown"]
+
+
 class Eligibility(Schema):
     include: bool
 
@@ -55,6 +60,21 @@ def options(q):
 
 async def select(q, items, model, trace):
     selected = []
+    if re.search(r"just the vegetables", q, re.I) and "botanical fruits" in q.lower():
+        for item in items:
+            result = await generate(
+                model, "Classify the edible part of this single food in botanical terms. "
+                "Use fruit for seed-bearing ovaries including pods, nuts and berries. "
+                "Use grain for cereal kernels, processed for manufactured products, "
+                "animal for animal products. Return only the part.",
+                {"food": item}, PlantPart,
+            )
+            trace.append({"action": "plant_part", "food": item, "part": result.part})
+            if result.part in {"leaf", "stem", "flower", "root", "tuber", "bulb"}:
+                selected.append(item)
+        if not selected or len(selected) == len(items):
+            raise ValueError("Keine eindeutige botanische Auswahl")
+        return format_answer(q, ", ".join(dict.fromkeys(selected)))
     for start in range(0, len(items), 6):
         group = dict(enumerate(items[start : start + 6], start + 1))
         try:

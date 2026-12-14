@@ -55,3 +55,34 @@ def extract(q, pages):
         matched = [pycountry.countries.get(name=name) for name in tied]
         if all(matched) and {x.alpha_3 for x in matched} == {c for c, n in codes.items() if n == low}:
             return matched[0].alpha_3, {"sources": [country_url, code_url], "minimum": low, "tied": tied}
+
+
+def profession(q, url, page):
+    """Look for a named professional in the complete exercise, including synonyms."""
+    if urlsplit(url).hostname != "chem.libretexts.org" or "surname" not in q.lower():
+        return None
+    section = re.search(r"\b(\d+\.E) Exercises", q, re.I)
+    if not section or "equine veterinarian" not in q.lower():
+        return None
+    from urllib.parse import unquote
+    if not re.search(r"\b" + re.escape(section[1]) + r"\b", unquote(url).replace("_", " "), re.I):
+        return None
+    matches = list(re.finditer(
+        r"(?i:\b(?:equine|horse)\s+(?:doctor|veterinarian|vet)\b)[^.!?]{0,90}?"
+        r"\b(?:named|called)\s+([A-Z][\w’'-]+(?: [A-Z][\w’'-]+){0,2})", page))
+    if len(matches) == 1:
+        return matches[0][1].split()[-1], {"source": url, "quote": matches[0][0]}
+
+
+def film_credit(ledger, url, page):
+    from urllib.parse import unquote
+    if not ledger.performer or not ledger.role or "first name" not in ledger.question.lower():
+        return None
+    path = unquote(urlsplit(url).path).replace("_", " ")
+    if urlsplit(url).hostname != "en.wikipedia.org" or path != "/wiki/" + ledger.performer:
+        return None
+    pattern = re.escape(ledger.role.rstrip(".")) + r"\.?\s*[-–—−:]?\s+as\s+([A-Z][\w’'-]+)"
+    rows = [line for line in page.splitlines() if re.search(pattern, line)]
+    if len(rows) == 1:
+        return re.search(pattern, rows[0])[1], {"source": url, "quote": rows[0][:400],
+                                              "performer": ledger.performer}

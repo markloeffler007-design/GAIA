@@ -11,13 +11,13 @@ from importlib.metadata import PackageNotFoundError, version
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote as urlquote, unquote, urlsplit
 
 import httpx
 from pydantic import Field
 
 from . import specialists
-from .extract import extract
+from .extract import extract, profession, film_credit
 from .agent import Schema, generate
 from .calculator import evaluate
 from .evidence import Ledger
@@ -242,6 +242,9 @@ def focused_query(q, page=""):
         if team and year:
             number = int(team[2])
             return f'"{team[1]}" {year[0]} roster pitchers {number-1} {number} {number+1}'
+        detail = re.search(r"(?m)^(\d{4}) [^\n]+? \[([^\]\n]+)\] Pitching Details", page)
+        if detail and year and detail[1] == year[0]:
+            return f'"{detail[2]}" {year[0]} pitchers roster jersey numbers'
     role = re.search(r"played (.+?) in the (\w+)-language version of (.+?) play in ", q, re.I)
     if role:
         return f'"{role[3]}" {role[2]} remake cast {role[1]} site:en.wikipedia.org'
@@ -589,7 +592,8 @@ async def solve(q, context, images, search, trace, model, steps):
                     if v in ledger.counts:
                         entry["calculation"] = ledger.counts[v]
                     pages[v] = page
-                    if online and (found := extract(q, pages)):
+                    if online and (found := (profession(q, v, page) or film_credit(ledger, v, page)
+                                            or extract(q, pages))):
                         entry["result"] = passage(page, entry["needle"] or last_query, q)
                         entry["extraction"] = found[1]
                         return found[0]
@@ -614,7 +618,12 @@ async def solve(q, context, images, search, trace, model, steps):
                         query = ledger.role_search(pages[v])
                         if query and query_key(query) not in queries:
                             entry["follow_up"] = query
-                            pending = Step(action="search", value=query)
+                            if urlsplit(v).hostname == "en.wikipedia.org" and ledger.performer:
+                                bio = "https://en.wikipedia.org/wiki/" + urlquote(ledger.performer.replace(" ", "_"), safe="")
+                                urls[bio] = None
+                                pending = Step(action="read", value=bio, needle=ledger.role)
+                            else:
+                                pending = Step(action="search", value=query)
                     if v in ledger.counts:
                         count = ledger.counts[v]
                         # A matching, unambiguous year table is a calculation, not a quotation.

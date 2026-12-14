@@ -52,3 +52,29 @@ def test_roster_search():
     from webagent.gaia import focused_query
     assert focused_query("pitchers before and after in 2018", "Example Team – No. 8") == (
         '"Example Team" 2018 roster pitchers 7 8 9')
+
+
+def test_profession():
+    from webagent.extract import profession
+    url = "https://chem.libretexts.org/2.E%3A_Exercises"
+    q = "surname of the equine veterinarian in 2.E Exercises"
+    assert profession(q, url, "A horse doctor in France named Smith,")[0] == "Smith"
+    assert not profession(q, url, "A doctor named Smith,")
+
+
+def test_cast_credit():
+    from webagent.extract import film_credit
+    from webagent.evidence import Ledger
+    ledger = Ledger("Who did the actor who played Miles in A play in B.? First name only.")
+    ledger.role_search("Chris Park as Miles")
+    assert film_credit(ledger, "https://en.wikipedia.org/wiki/Chris_Park",
+                       "2007: B. − as Max King")[0] == "Max"
+
+
+@pytest.mark.asyncio
+async def test_botany(monkeypatch):
+    async def identify(model, prompt, data, schema):
+        return schema(part={"kale": "leaf", "apple": "fruit", "cheese": "animal"}[data["food"]])
+    monkeypatch.setattr(sp, "generate", identify)
+    assert await sp.select("Just the vegetables, exclude botanical fruits",
+                           ["apple", "cheese", "kale"], "local", []) == "kale"
