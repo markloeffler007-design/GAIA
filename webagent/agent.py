@@ -187,7 +187,7 @@ async def generate(model: str, prompt: str, data: dict, schema: type[Schema], *,
         if cpu_vision:
             url = "http://127.0.0.1:11435/api/chat"
             payload["options"].update(num_gpu=0, num_ctx=4096)
-        if images and set(schema.model_fields) in ({"species"}, {"placement"}):
+        if images and set(schema.model_fields) in ({"species"}, {"placement"}, {"pieces"}):
             payload["options"]["num_predict"] = 384
             payload["messages"][-1]["content"] += (
                 "\nReturn only compact JSON matching this schema: "

@@ -224,3 +224,35 @@ async def test_partial_frames(monkeypatch, tmp_path):
     assert await sp.video("species at once", "id", "local", trace, None) == "2"
     assert trace[0]["action"] == "frame_error"
     assert trace[-1]["frames"] == [1, 2]
+    assert trace[-1]["species"] == [["duck"], ["duck", "gull"]]
+
+
+@pytest.mark.asyncio
+async def test_bad_fen_switches_to_pieces(monkeypatch):
+    async def model(model, prompt, data, schema, **kwargs):
+        if schema is sp.Position:
+            return schema(placement="/".join(["8"] * 36))
+        return schema(pieces=["kh8", "Kf6", "Qg6"])
+
+    monkeypatch.setattr(sp, "generate", model)
+    trace = []
+    assert await sp.chess_move("white to move", ["image"], "local", trace) == "Qg7#"
+    assert trace[0]["action"] == "board_error"
+    assert trace[-1]["reads"] == 3
+
+
+def test_reject_duplicate_square():
+    with pytest.raises(ValueError, match="mehrfach"):
+        sp.piece_placement(["Ka1", "ka1"])
+
+
+@pytest.mark.asyncio
+async def test_repeated_empty_board_cannot_win(monkeypatch):
+    async def model(*args, **kwargs):
+        return sp.Position(placement="8/8/8/8/8/8/8/8") if args[3] is sp.Position else sp.PieceList(pieces=["Ka1", "kh8"])
+
+    monkeypatch.setattr(sp, "generate", model)
+    trace = []
+    with pytest.raises(ValueError, match="Schachbrett"):
+        await sp.chess_move("white to move", ["image"], "local", trace)
+    assert len(trace) == 4 and all(t["action"] == "board_error" for t in trace)

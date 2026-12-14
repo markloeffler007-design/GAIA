@@ -30,6 +30,12 @@ class Position(Schema):
     placement: str = Field(min_length=15, max_length=71)
 
 
+class PieceList(Schema):
+    pieces: list[Annotated[str, Field(pattern=r"^[KQRBNPkqrbnp][a-h][1-8]$")]] = Field(
+        min_length=2, max_length=32
+    )
+
+
 class Observation(Schema):
     species: list[Annotated[str, Field(max_length=80)]] = Field(max_length=48)
 
@@ -100,13 +106,31 @@ async def ingredients(q, context, model, trace):
     return format_answer(q, ", ".join(dict.fromkeys(items)))
 
 
-def best_move(placement, turn):
+def checked_board(placement, turn):
     import chess
-    import chess.engine
 
     board = chess.Board(f"{placement} {turn} - - 0 1")
     if not board.is_valid() or board.is_game_over():
         raise ValueError("Ungültige oder beendete Schachstellung")
+    return board
+
+
+def piece_placement(pieces):
+    import chess
+
+    board = chess.Board.empty()
+    for entry in pieces:
+        square = chess.parse_square(entry[1:])
+        if board.piece_at(square):
+            raise ValueError(f"Feld {entry[1:]} mehrfach belegt")
+        board.set_piece_at(square, chess.Piece.from_symbol(entry[0]))
+    return board.board_fen()
+
+
+def best_move(placement, turn):
+    import chess.engine
+
+    board = checked_board(placement, turn)
     for move in list(board.legal_moves):
         board.push(move)
         mate = board.is_checkmate()
@@ -129,34 +153,45 @@ async def chess_move(q, images, model, trace):
     turn = re.search(r"\b(black|white)(?:['’]s turn| to move)", q, re.IGNORECASE)
     if not turn:
         raise ValueError("Zugfarbe fehlt")
+    side = turn[1][0].lower()
     votes = []
-    failures = 0
-    for mode in (
-        "Read each rank left to right.",
-        "Count empty squares and verify every piece.",
-        "Check board coordinates and piece colors carefully.",
-    ):
+    use_pieces = False
+    for attempt in range(1, 5):
+        mode = "pieces" if use_pieces else "fen"
         try:
-            pos = await generate(
-                model,
-                "Convert the chess diagram to FEN piece placement only, rank 8 to 1, file a to h, uppercase white, lowercase black. "
-                + mode,
-                {},
-                Position,
-                images=images,
-            )
+            if use_pieces:
+                order = "white first" if attempt % 2 else "black first"
+                result = await generate(
+                    model,
+                    "Read only occupied squares of this chess diagram, " + order
+                    + ". Use printed coordinates. Each entry is one piece letter "
+                    "KQRBNP for white or kqrbnp for black followed by its square "
+                    "(file a-h, rank 1-8). Include both kings. No empty squares.",
+                    {}, PieceList, images=images,
+                )
+                placement = piece_placement(result.pieces)
+            else:
+                order = "Read ranks carefully." if attempt == 1 else "Verify each empty run."
+                pos = await generate(
+                    model,
+                    "Return FEN placement only. Exactly eight ranks from 8 to 1 "
+                    "separated by seven slashes, eight squares per rank, a to h. "
+                    "Uppercase white, lowercase black. " + order,
+                    {}, Position, images=images,
+                )
+                placement = pos.placement.strip().split(" ")[0]
+            fen = checked_board(placement, side).board_fen()
         except (ValueError, httpx.TimeoutException) as exc:
-            trace.append({"action": "board_error", "sample": mode, "error": str(exc)[:250]})
-            failures += 1
-            if failures >= 2:
-                raise
+            trace.append({"action": "board_error", "attempt": attempt,
+                          "mode": mode, "error": str(exc)[:250]})
+            use_pieces = True
             continue
-        fen = pos.placement.strip().split(" ")[0]
-        if re.fullmatch(r"[prnbqkPRNBQK1-8/]{15,71}", fen):
-            votes.append(fen)
+        votes.append(fen)
         if votes.count(fen) >= 2:
-            trace.append({"action": "board", "placement": fen, "reads": len(votes)})
-            return await asyncio.to_thread(best_move, fen, turn[1][0].lower())
+            trace.append({"action": "board", "placement": fen, "reads": attempt})
+            return await asyncio.to_thread(best_move, fen, side)
+        if len(votes) >= 2:
+            use_pieces = True
     raise ValueError("Schachbrett nicht übereinstimmend erkannt")
 
 
@@ -249,12 +284,13 @@ async def video(q, identifier, model, trace, whisper):
                 }
             )
             counts = []
+            species = []
             successful = []
             for i in indices:
                 try:
                     obs = await generate(
                         os.getenv("VISION_MODEL", "qwen2.5vl:3b"),
-                        "List distinct visible species of the animal group requested. Count each species once. Ignore captions and uncertain guesses.",
+                        "Inspect foreground and background of this single frame. List one short common name per distinct visible species of the requested group. Omit counts, generic group labels, captions and uncertain guesses. Return an empty list if none.",
                         {"question": q},
                         Observation,
                         images=[base64.b64encode(data[i].read_bytes()).decode()],
@@ -265,11 +301,12 @@ async def video(q, identifier, model, trace, whisper):
                         raise
                     continue
                 successful.append(i)
-                counts.append(
-                    len({x.strip().casefold() for x in obs.species if x.strip()})
-                )
+                names = sorted({x.strip().casefold() for x in obs.species if x.strip()})
+                species.append(names)
+                counts.append(len(names))
             trace.append(
-                {"action": "sample_video", "frames": successful, "requested": indices, "counts": counts}
+                {"action": "sample_video", "frames": successful, "requested": indices,
+                 "counts": counts, "species": species}
             )
             return str(max(counts))
         segments, _ = whisper().transcribe(data, beam_size=5)
