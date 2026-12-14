@@ -156,3 +156,8 @@ Standardmäßig steht Weiß unten. Für Schwarz unten vor dem Lauf
 Die Ausrichtung ist unabhängig von der Zugfarbe. Im Trace zeigt
 `grid` die Vorlagentreffer, unsichere Felder und die rekonstruierte Stellung.
 Perspektivische Aufnahmen und abweichende Figurenstile können zu Fehlern führen.
+
+Für die lokale Diagnose speichert `$env:GAIA_SAVE_BOARD = "1"` das
+Schachbild als PNG im gewählten Ausgabeordner (z. B. board-4.png).
+Mit `Remove-Item Env:GAIA_SAVE_BOARD` wieder abschalten.
+Bilder aus zugangsbeschränkten Datensätzen lokal halten und nicht ins Repo aufnehmen.

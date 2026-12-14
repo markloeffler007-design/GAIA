@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 import httpx
 from pydantic import Field
@@ -150,7 +150,18 @@ def best_move(placement, turn):
 
 
 class Tile(Schema):
-    symbol: str = Field(pattern=r"^[KQRBNPkqrbnp.]$")
+    piece: Literal["king", "queen", "rook", "bishop", "knight", "pawn", "empty", "unknown"]
+    color: Literal["white", "black", "unknown"]
+
+    @property
+    def symbol(self):
+        if self.piece == "empty":
+            return "."
+        if self.piece == "unknown" or self.color == "unknown":
+            return "?"
+        code = {"king": "k", "queen": "q", "rook": "r", "bishop": "b",
+                "knight": "n", "pawn": "p"}[self.piece]
+        return code.upper() if self.color == "white" else code
 
 
 async def grid_position(image, model, trace, side):
@@ -167,15 +178,20 @@ async def grid_position(image, model, trace, side):
     for square, crop in uncertain.items():
         tile = await generate(
             model,
-            "Identify one chess square. Return one symbol. White K king, Q queen, "
-            "R rook, B bishop, N knight, P pawn. Black uses lowercase k q r b n p. "
-            "Empty or unknown is a dot.",
+            "Identify this one chess piece by its top and silhouette. A cross "
+            "suggests king, pointed crown queen, battlements rook, horse knight, "
+            "slit cap bishop, plain round head pawn. Determine color by the body "
+            "fill, ignoring outline and square background. Use unknown if unclear.",
             {}, Tile, images=[crop],
         )
         event["tiles"][square] = tile.symbol
-        if tile.symbol != ".":
+        if tile.symbol not in (".", "?"):
             board.set_piece_at(chess.parse_square(square), chess.Piece.from_symbol(tile.symbol))
     event["placement"] = board.board_fen()
+    if "?" in event["tiles"].values():
+        raise ValueError("Figur oder Farbe unklar")
+    if any(len(board.pieces(chess.KING, color)) != 1 for color in chess.COLORS):
+        raise ValueError("Genau ein König pro Farbe erforderlich")
     return checked_board(board.board_fen(), side).board_fen()
 
 

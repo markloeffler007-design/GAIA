@@ -37,3 +37,29 @@ async def test_mate_grid(monkeypatch):
     monkeypatch.delenv("GAIA_BOARD_BOTTOM", raising=False)
     assert await sp.chess_move("white to move", [render(board)], "local", trace) == "Qg7#"
     assert trace[-1]["mode"] == "grid"
+
+
+@pytest.mark.parametrize("piece,code", list(zip(
+    ["king", "queen", "rook", "bishop", "knight", "pawn"], "kqrbnp"
+)))
+def test_symbol(piece, code):
+    assert sp.Tile(piece=piece, color="white").symbol == code.upper()
+    assert sp.Tile(piece=piece, color="black").symbol == code
+    assert sp.Tile(piece=piece, color="unknown").symbol == "?"
+
+
+@pytest.mark.asyncio
+async def test_uncertain_squares(monkeypatch):
+    from webagent import board as grid
+
+    monkeypatch.setattr(grid, "read_grid", lambda *_: (
+        chess.Board.empty(), {"h8": "black", "f6": "white", "g6": "queen"}
+    ))
+
+    async def identify(*args, images):
+        return sp.Tile(piece="queen" if images == ["queen"] else "king",
+                       color="black" if images == ["black"] else "white")
+
+    monkeypatch.setattr(sp, "generate", identify)
+    trace = []
+    assert await sp.grid_position("image", "model", trace, "w") == "7k/8/5KQ1/8/8/8/8/8"

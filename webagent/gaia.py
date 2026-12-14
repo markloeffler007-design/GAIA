@@ -713,6 +713,14 @@ async def run(args, http):
             if t.get("file_name"):
                 raw = await download(http, k, t["file_name"], row)
                 context, images = attachment(t["file_name"], raw)
+            if images and "chess" in t["question"].lower() and os.getenv("GAIA_SAVE_BOARD") == "1":
+                from PIL import Image
+
+                target = folder / f"board-{i}.png"
+                with Image.open(BytesIO(raw)) as board_image:
+                    if max(board_image.size) <= 4096:
+                        board_image.convert("RGB").save(target)
+                        print(f"Brettbild gespeichert unter {target}", flush=True)
             model = os.getenv("MODEL", "qwen3:4b")
             if images:
                 model = os.getenv("VISION_MODEL", "qwen2.5vl:3b")
