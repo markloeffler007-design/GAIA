@@ -63,3 +63,12 @@ async def test_uncertain_squares(monkeypatch):
     monkeypatch.setattr(sp, "generate", identify)
     trace = []
     assert await sp.grid_position("image", "model", trace, "w") == "7k/8/5KQ1/8/8/8/8/8"
+
+
+@pytest.mark.asyncio
+async def test_auto_orientation(monkeypatch):
+    monkeypatch.delenv("GAIA_BOARD_BOTTOM", raising=False)
+    trace = []
+    position = await sp.grid_position(render(chess.Board(), False, chess.BLACK), "local", trace, "w")
+    assert trace[0]["flipped"]
+    assert position == chess.Board().board_fen()

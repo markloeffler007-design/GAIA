@@ -120,7 +120,7 @@ Die visuelle Artenzählung analysiert standardmäßig bis zu 24 Stichproben inne
 
 ### Schach
 
-Das lokale Bildmodell liest das Brett bis zu dreimal. Zwei übereinstimmende Darstellungen und eine gültige Stellung sind erforderlich. Ein unmittelbares Matt erkennt die Schachbibliothek. Für weitere Stellungen [Stockfish](https://stockfishchess.org/download/) herunterladen und entpacken. Falls die Engine nicht im PATH liegt, vor dem Start im selben Terminal den tatsächlichen Pfad setzen. Beispiel mit umbenannter EXE:
+Falls die Felderkennung scheitert, liest das lokale Bildmodell das Brett bis zu viermal. In diesem Fall müssen zwei gültige Stellungen übereinstimmen. Ein unmittelbares Matt erkennt die Schachbibliothek. Für weitere Stellungen [Stockfish](https://stockfishchess.org/download/) herunterladen und entpacken. Falls die Engine nicht im PATH liegt, vor dem Start im selben Terminal den tatsächlichen Pfad setzen. Beispiel mit umbenannter EXE:
 
 ~~~powershell
 $env:STOCKFISH_PATH = "C:\Tools\Stockfish\stockfish.exe"
@@ -150,7 +150,7 @@ Der Agent sucht ein quadratisches 8×8-Raster, vergleicht jedes Feld mit
 Figuren aus python-chess und fragt das Bildmodell nur zu unsicheren Feldern.
 Eine regelkonforme Stellung aus diesem Verfahren wird direkt ausgewertet.
 Bei fehlgeschlagener Erkennung folgen die bisherigen Ganzbildversuche.
-Standardmäßig steht Weiß unten. Für Schwarz unten vor dem Lauf
+Bei ungeeigneten Vorlagen prüft der Agent auch die Figurenumrisse. Die automatische Ausrichtung erkennt Schwarz unten, wenn beide Könige und jeweils mindestens zwei Bauern auf den entsprechend vertauschten Grund- und Bauernreihen stehen. Sonst wird Weiß unten angenommen. Für Schwarz unten vor dem Lauf
 `$env:GAIA_BOARD_BOTTOM = "black"` setzen. Mit
 `Remove-Item Env:GAIA_BOARD_BOTTOM` zurücksetzen.
 Die Ausrichtung ist unabhängig von der Zugfarbe. Im Trace zeigt

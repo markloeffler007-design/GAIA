@@ -73,9 +73,12 @@ def read_grid(encoded, flipped=False):
     top, bottom = bounds(a.T)
     if abs((right-left)/(bottom-top)-1) > .04:
         raise ValueError("Brett nicht quadratisch")
-    grid = im.crop((left, top, right, bottom)).resize((512, 512))
+    region = im.crop((left, top, right, bottom))
+    detailed = region.resize((768, 768))
+    grid = region.resize((512, 512))
     board = chess.Board.empty()
     uncertain = {}
+    outlines = {}
     for row in range(8):
         for col in range(8):
             square = chess.square(col, 7-row)
@@ -91,9 +94,54 @@ def read_grid(encoded, flipped=False):
                 errors[token] = min(error, errors.get(token, 256))
             first, second = sorted(errors, key=errors.get)[:2]
             if errors[first] > 28 or errors[second]-errors[first] < 4:
+                piece = silhouette(detailed.crop((96*col, 96*row, 96*col+96, 96*row+96)))
+                if piece is not None:
+                    outlines[square] = piece
                 buf = BytesIO()
                 tile.resize((256, 256)).save(buf, "PNG")
                 uncertain[chess.square_name(square)] = base64.b64encode(buf.getvalue()).decode()
             else:
                 board.set_piece_at(square, chess.Piece.from_symbol(first))
+    if not board.piece_map() and len(outlines) >= 2:
+        for square, piece in outlines.items():
+            board.set_piece_at(square, piece)
+            del uncertain[chess.square_name(square)]
     return board, uncertain
+
+
+def silhouette(tile):
+    """Classify flat, outlined pieces from height and horizontal spans."""
+    a = np.asarray(tile, dtype=float)
+    mask = abs(a - np.median(a[:6])) > 32
+    mask[:30, :20] = False
+    mask[-30:, 75:] = False
+    mask[:2] = mask[-2:] = False
+    mask[:, :2] = mask[:, -2:] = False
+    y, x = np.where(mask)
+    if len(x) < 240:
+        return None
+    h, w = np.ptp(y)+1, np.ptp(x)+1
+    if not (60 <= h <= 84 and 45 <= w <= 81):
+        return None
+    mid = a[42:70, 38:58].mean()
+    if 110 < mid < 175:
+        return None
+    crest = np.where(mask[y.min()+5:y.min()+14])[1]
+    if not len(crest):
+        return None
+    crown = np.ptp(crest)+1
+    if h <= 68 and w <= 55 and crown < 33:
+        symbol = "p"
+    elif 67 <= h <= 74 and 49 <= w <= 60 and crown >= 39:
+        symbol = "r"
+    elif h >= 74 and w >= 69 and crown <= 30:
+        symbol = "k"
+    elif h >= 74 and w >= 69 and crown >= 36:
+        symbol = "q"
+    elif h >= 74 and w <= 58 and crown <= 25:
+        symbol = "b"
+    elif h >= 74 and 59 <= w <= 68 and crown <= 40:
+        symbol = "n"
+    else:
+        return None
+    return chess.Piece.from_symbol(symbol.upper() if mid > 175 else symbol)

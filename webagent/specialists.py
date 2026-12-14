@@ -168,8 +168,18 @@ async def grid_position(image, model, trace, side):
     import chess
     from .board import read_grid
 
-    flipped = os.getenv("GAIA_BOARD_BOTTOM", "white").lower() == "black"
+    orientation = os.getenv("GAIA_BOARD_BOTTOM", "auto").lower()
+    flipped = orientation == "black"
     board, uncertain = await asyncio.to_thread(read_grid, image, flipped)
+    if orientation == "auto":
+        # Require evidence from both armies on opposite home ranks.
+        white = board.pieces(chess.PAWN, chess.WHITE)
+        black = board.pieces(chess.PAWN, chess.BLACK)
+        if (len(white & chess.BB_RANK_7) >= 2 and len(black & chess.BB_RANK_2) >= 2
+                and board.pieces(chess.KING, chess.WHITE) & chess.BB_RANK_8
+                and board.pieces(chess.KING, chess.BLACK) & chess.BB_RANK_1):
+            flipped = True
+            board, uncertain = await asyncio.to_thread(read_grid, image, flipped)
     event = {"action": "grid", "flipped": flipped, "uncertain": list(uncertain),
              "templates": board.board_fen(), "tiles": {}}
     trace.append(event)
