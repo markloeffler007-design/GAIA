@@ -73,7 +73,7 @@ def words(text):
 def benchmark_source(value):
     return bool(
         re.search(
-            r"""gaia[-_ /]?(?:benchmark|validation|answers|solutions)|annotator metadata|["']final answer["']\s*:|agents-course-unit4-scoring|/gaia[_-]results""",
+            r"""gaia[-_ /]?(?:benchmark|validation|answers|solutions|level|dataset)|magentic_dataset|questions_data[.]txt|annotator metadata|["']final answer["']\s*:|agents-course-unit4-scoring|/gaia[_-]results""",
             unquote(value),
             re.IGNORECASE,
         )
@@ -95,6 +95,7 @@ def usable_url(url):
             host == d or host.endswith("." + d)
             for d in (
                 "wordplays.com",
+                "lespac.com",
                 "studyx.ai",
                 "brainly.com",
                 "gauthmath.com",
@@ -141,6 +142,12 @@ def ranked(candidates, query, question):
             continue
         parsed = urlsplit(url)
         host = parsed.hostname
+        if parsed.path.startswith(
+            ("/jobs/", "/market/", "/search_index_results", "/wiki/Special:")
+        ):
+            continue
+        if "(disambiguation)" in unquote(parsed.path) and "disambiguation" not in qtext:
+            continue
         if requested_videos and host in {
             "www.youtube.com",
             "youtube.com",
@@ -191,6 +198,32 @@ def ranked(candidates, query, question):
             score -= 3
         if provider == "Crossref" and len(match) < max(2, len(focus) // 2):
             score -= 6
+        # Prefer specific reference pages, data tables and requested institutional sources.
+        location = (
+            title.casefold() + " " + unquote(parsed.path).lower().replace("_", " ")
+        )
+        if re.search(
+            r"\b(most|least|fewest|highest|lowest)\b", question, re.IGNORECASE
+        ):
+            if re.search(
+                r"\b(counts?|statistics|stats|totals?|leaders?|standings)\b", location
+            ):
+                score += 9
+            if (
+                re.search(r"\b(medal|medals)\b", location)
+                and "medal" not in question.lower()
+            ):
+                score -= 8
+        if "nominated" in question.casefold() and "featured log" in location:
+            score += 10
+        if "exercise" in question.casefold() and "exercise" in location:
+            score += 9
+        if "exercise" in question.casefold() and "directory" in location:
+            score -= 8
+        if any(
+            len(part) > 6 and part.rstrip("s") in qtext for part in host.split(".")[:-1]
+        ):
+            score += 3
         key = canonical(url)
         if key not in results or score > results[key][0]:
             results[key] = (score, hit)

@@ -79,3 +79,22 @@ Die GAIA-Suche sendet Suchbegriffe parallel an DuckDuckGo und die englische Wiki
 Unter gaia-runs-125/runs.json zeigt trace für jeden Schritt die Suchanfrage, bei providers die Trefferzahl oder Fehler pro Dienst, bei links ausgewählte Folgelinks und bei review die geprüfte Textstelle mit URL. Das Modell bewertet die inhaltliche Zuordnung. Python prüft, ob die zitierte Passage tatsächlich im gelesenen Text steht. Das schließt Interpretationsfehler nicht aus. Eine unbelegte Webantwort kann als Fehler enden. Falls eine Antwort fehlt, bleibt der Export gesperrt.
 
 Für PDFs mit Textschicht liest der Agent bis zu 5 MB und berücksichtigt die ersten 32 und letzten 8 Seiten. Für Scans gibt es keine OCR. Wikipedia kann bei einem Abruffehler über die API der jeweiligen Sprache gelesen werden. Sie liefert den aktuellen Stand. Bei historischen Fragen ist die passende Fassung gesondert zu prüfen. Zusätzliche Modellaufrufe und Suchanfragen können die Laufzeit erhöhen.
+
+## 1.2.6 – Recherche in mehreren Schritten
+
+Jede Aufgabe beginnt mit einem leeren Faktenspeicher. Für Webfragen hält der Agent die gesuchte Rolle, relevante Zeiträume und mögliche Zwischenschritte fest. Er speichert Auszüge mit Quelle, darunter Tabellenzeilen, Nominierungen und Förderangaben. Diese Auszüge bleiben auch dann verfügbar, wenn die letzten Werkzeugaufrufe ältere Einträge aus dem Modellkontext verdrängen. Beim Prüfen einer Antwort durchsucht er die bereits geladenen Texte nochmals gezielt nach dem vorgeschlagenen Wert.
+
+Für ausgewählte Fragetypen gelten zusätzliche Prüfungen. Bei einer eindeutig benannten Tabelle mit Jahreszahlen zählt Python die passenden Zeilen. Bei einem Vergleich einfacher Ganzzahlspalten berücksichtigt es Gleichstände. Bei klar erkennbaren Besetzungslisten kann eine Folgesuche den Namen der Person mit dem zweiten Werk verbinden. Fehlende Wikipedia-Tabellen werden nach Möglichkeit über die API für die vollständige Seite nachgeladen.
+
+Die Prüfung gleicht das Zitat mit dem gelesenen Dokument ab und prüft je nach Frage Zahlen, Namen, Rollen und Jahresgrenzen. Bei einem fehlenden Beleg kann eine weitere Suche folgen. Bei zehn Schritten versucht der Agent nach sechs Aktionen eine erste Antwort, sofern bereits Quellen vorliegen und keine Aktion ansteht. Pro Aufgabe sind höchstens zwei Antwortprüfungen, zwei Neuplanungen und zwei automatische Quellenwechsel bei Wiederholungen vorgesehen. Zusätzliche Modellaufrufe zählen separat vom Aktionslimit.
+
+In runs.json enthält trace je nach Schritt plan, facts, calculation, follow_up, candidate_context und review. Unter review.reason steht der Ablehnungsgrund. Ein fehlender Beleg kann auch einen sachlich richtigen Vorschlag blockieren. Mehrdeutige Tabellen, unvollständige Quellen und veränderte Webseiten bleiben Fehlerquellen. Die Belege werden lokal gespeichert. Veröffentliche den Laufordner nicht.
+
+~~~powershell
+Set-Location C:\GAIA
+git pull --ff-only
+.\.venv\Scripts\python.exe -m pip install ".[gaia]"
+.\.venv\Scripts\python.exe -m webagent.gaia run --limit 20 --out gaia-runs-126
+~~~
+
+Bei Unterbrechung denselben Befehl erneut verwenden. Der separate Ausgabeordner erhält die Ergebnisse von 1.2.5.
