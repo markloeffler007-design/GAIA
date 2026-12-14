@@ -64,6 +64,8 @@ async def select(q, items, model, trace):
                 {"question": q, "batch": group},
                 Selection,
             )
+            if not set(choice.ids) <= group.keys():
+                raise ValueError("ID außerhalb der vorgegebenen Liste")
         except ValueError as exc:
             trace.append({"action": "classification_retry", "error": str(exc)[:150]})
             ids = []
@@ -75,8 +77,6 @@ async def select(q, items, model, trace):
                 if answer.include:
                     ids.append(key)
             choice = Selection(ids=ids)
-        if not set(choice.ids) <= group.keys():
-            raise ValueError("ID außerhalb der vorgegebenen Liste")
         selected.extend(group[i] for i in dict.fromkeys(choice.ids))
         trace.append({"action": "classify", "batch": group, "selected": choice.ids})
     if not selected:

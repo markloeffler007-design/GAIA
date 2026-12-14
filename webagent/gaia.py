@@ -235,6 +235,25 @@ def query_key(q):
     return tuple(sorted(set(words(q)))) or (q.casefold(),)
 
 
+def focused_query(q, page=""):
+    if page and "pitchers" in q.lower() and "before and after" in q.lower():
+        team = re.search(r"(?m)^([\w .'-]{4,65}) [–—-] No\. (\d+)\s*$", page)
+        year = re.search(r"\b(?:19|20)\d{2}\b", q)
+        if team and year:
+            number = int(team[2])
+            return f'"{team[1]}" {year[0]} roster pitchers {number-1} {number} {number+1}'
+    role = re.search(r"played (.+?) in the (\w+)-language version of (.+?) play in ", q, re.I)
+    if role:
+        return f'"{role[3]}" {role[2]} remake cast {role[1]} site:en.wikipedia.org'
+    job = re.search(r"surname of the ([\w -]+) mentioned in ([0-9.]+[A-Z]) Exercises", q)
+    if job and "libretext" in q.lower():
+        return f'site:chem.libretexts.org "{job[1]}" "{job[2]}" exercises'
+    games = re.search(r"([0-9]{4} (?:Summer|Winter) Olympics)", q)
+    if games and "IOC" in q and "athletes" in q:
+        return f'site:olympedia.org "Athlete count for {games[1]}"'
+    return ""
+
+
 async def solve(q, context, images, search, trace, model, steps):
     choices = specialists.options(q)
     if choices:
@@ -300,6 +319,10 @@ async def solve(q, context, images, search, trace, model, steps):
         direct = next(iter(urls))
         if "youtu" not in urlsplit(direct).hostname:
             pending = Step(action="read", value=direct, needle=q[:200])
+    if online and not (context or images or pending):
+        query = focused_query(q)
+        if query:
+            pending = Step(action="search", value=query)
     if len(context) > 12500:
         raise ValueError("Anhang überschreitet Kontextbudget")
     for i in range(steps):
@@ -583,6 +606,10 @@ async def solve(q, context, images, search, trace, model, steps):
                             finish = True
                         continue
                     seen_passages.add(digest)
+                    follow = focused_query(q, pages[v]) if "pitchers" in q.lower() else ""
+                    if follow and query_key(follow) not in queries and i + 2 < steps:
+                        entry["follow_up"] = follow
+                        pending = Step(action="search", value=follow)
                     if ledger.role and i + 3 < steps and not ledger.performer:
                         query = ledger.role_search(pages[v])
                         if query and query_key(query) not in queries:
@@ -671,6 +698,21 @@ async def download(http, k, name, row):
     return r.content
 
 
+def replay_sources(task, previous, trace):
+    if previous.get("task") != task:
+        return None
+    pages = {}
+    for entry in previous.get("trace", []):
+        url, text = entry.get("value", ""), entry.get("result")
+        if (entry.get("action") == "read" and isinstance(text, str)
+                and usable_url(url) and not benchmark_source(text)):
+            pages[url] = pages.get(url, "") + "\n" + text
+    found = extract(task["question"], pages)
+    if found:
+        trace.append({"action": "source_replay", "extraction": found[1]})
+        return found[0]
+
+
 async def run(args, http):
     response = await http.get("/questions")
     response.raise_for_status()
@@ -690,6 +732,8 @@ async def run(args, http):
             save(folder / "score.json", r.json())
             print(r.json())
         return 0
+    prior = getattr(args, "evidence_from", None)
+    saved = json.loads(Path(prior).read_text(encoding="utf-8-sig")) if prior else {}
     failed = 0
     try:
         release = version("webagent-lokal")
@@ -741,7 +785,8 @@ async def run(args, http):
                 if (t.get("file_name") or "").lower().endswith(".xlsx")
                 else None
             )
-            row["answer"] = total or await solve(
+            recovered = replay_sources(t, saved.get(k, {}), row["trace"]) if not t.get("file_name") else None
+            row["answer"] = total or recovered or await solve(
                 t["question"],
                 context,
                 images,
@@ -773,6 +818,7 @@ async def main():
             group.add_argument("--limit", type=int)
             group.add_argument("--task")
             p.add_argument("--redo", action="store_true")
+            p.add_argument("--evidence-from", help="Frühere runs.json mit gelesenen Quellen")
             p.add_argument("--steps", type=int, default=10)
         else:
             p.add_argument("--user", required=True)

@@ -57,6 +57,8 @@ async def test_lists(monkeypatch):
     async def model(model, prompt, data, schema, **kw):
         if schema is sp.Selection:
             return schema(ids=[2, 2, 1])
+        if schema is sp.Eligibility:
+            return schema(include=False)
         return schema(items=["beans", "salt"])
 
     monkeypatch.setattr(sp, "generate", model)

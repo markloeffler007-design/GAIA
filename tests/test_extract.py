@@ -35,3 +35,20 @@ async def test_batch_retry(monkeypatch):
 
     monkeypatch.setattr(sp, "generate", generate)
     assert await sp.select("fruit", ["pear", "rock"], "test", []) == "pear"
+
+
+def test_replay_reads_only():
+    from webagent.gaia import replay_sources
+    t = {"question": 'What does Pat say in response to the question "Ready?"'}
+    row = {"task": t, "answer": "wrong", "trace": []}
+    assert replay_sources(t, row, []) is None
+    row["trace"].append({"action": "read", "value": "https://example.org/dialog",
+                         "result": "A: Ready?\nPat: Absolutely."})
+    assert replay_sources(t, row, []) == "Absolutely"
+    assert replay_sources({"question": "different"}, row, []) is None
+
+
+def test_roster_search():
+    from webagent.gaia import focused_query
+    assert focused_query("pitchers before and after in 2018", "Example Team – No. 8") == (
+        '"Example Team" 2018 roster pitchers 7 8 9')
