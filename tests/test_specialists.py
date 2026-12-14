@@ -127,3 +127,32 @@ async def test_local_video(monkeypatch, tmp_path):
         await sp.video('in response to "Ready?"', "abcdefghijk", "local", [], whisper)
         == "Yes"
     )
+
+
+@pytest.mark.asyncio
+async def test_image_error_details(monkeypatch):
+    import httpx
+    from webagent import agent
+
+    calls = []
+
+    async def post(self, url, json):
+        calls.append(json["options"]["num_ctx"])
+        return httpx.Response(500, json={"error": "test diagnostic"})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    with pytest.raises(ValueError, match="test diagnostic"):
+        await agent.generate("vision", "test", {}, sp.Position, images=["test"])
+    assert calls == [8192, 4096]
+
+
+@pytest.mark.asyncio
+async def test_verified_count(monkeypatch):
+    async def read(url, entry):
+        return "Jane Doe\nBooks\nYear | Title\n1985 | A\n1986 | B\n1995 | C"
+
+    monkeypatch.setattr(gaia, "read_text", read)
+    trace = []
+    question = "How many books were published by Jane Doe between 1980 and 1990? https://en.wikipedia.org/wiki/Jane_Doe"
+    assert await gaia.solve(question, "", None, WebSearch(), trace, "local", 5) == "2"
+    assert trace[0]["calculation"]["rows"] == ["1985 | A", "1986 | B"]

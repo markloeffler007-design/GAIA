@@ -171,9 +171,7 @@ async def generate(model: str, prompt: str, data: dict, schema: type[Schema], *,
         raise ValueError("Nur lokale Ollama-Modelle verwenden.")
     content = prompt_content(prompt, data)
     async with httpx.AsyncClient(trust_env=False, timeout=180) as http:
-        r = await http.post(
-            "http://127.0.0.1:11434/api/chat",
-            json={
+        payload={
                 "model": model,
                 "stream": False,
                 "think": False,
@@ -183,8 +181,19 @@ async def generate(model: str, prompt: str, data: dict, schema: type[Schema], *,
                     {"role": "system", "content": prompt},
                     {"role": "user", "content": content, **({"images": images} if images else {})},
                 ],
-            },
-        )
+            }
+        url="http://127.0.0.1:11434/api/chat"
+        r=await http.post(url,json=payload)
+        if images and r.status_code==500:
+            payload["options"]["num_ctx"]=4096
+            payload.pop("think",None)
+            r=await http.post(url,json=payload)
+        if r.is_error and images:
+            try:
+                detail=r.json().get("error") or r.text
+            except (ValueError,AttributeError):
+                detail=r.text
+            raise ValueError(f"Ollama {model} HTTP {r.status_code} – {str(detail)[:500]}")
         r.raise_for_status()
         body = r.json()
         if body.get("done_reason") == "length":

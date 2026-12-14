@@ -584,6 +584,14 @@ async def solve(q, context, images, search, trace, model, steps):
                             entry["follow_up"] = query
                             pending = Step(action="search", value=query)
                     if v in ledger.counts:
+                        count = ledger.counts[v]
+                        # A matching, unambiguous year table is a calculation, not a quotation.
+                        if (urlsplit(v).hostname or "").endswith(
+                            ".wikipedia.org"
+                        ) and all(row in pages[v] for row in count["rows"]):
+                            entry["result"] = result
+                            entry["answer_method"] = "count_year_rows"
+                            return str(count["total"])
                         finish = True
             elif a == "calculate":
                 result = evaluate(v)

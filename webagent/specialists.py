@@ -147,7 +147,7 @@ async def chess_move(q, images, model, trace):
     raise ValueError("Schachbrett nicht übereinstimmend erkannt")
 
 
-def video_file(identifier, folder):
+def video_file(identifier, folder, visual):
     local = Path("gaia-files") / (identifier + ".mp4")
     if local.is_file():
         return local.resolve()
@@ -162,7 +162,11 @@ def video_file(identifier, folder):
             "retries": 1,
             "socket_timeout": 12,
             "max_filesize": 150_000_000,
-            "format": "best[height<=720]/best",
+            "format": (
+                "bestvideo[height<=720]/best[height<=720]/bestvideo/best"
+                if visual
+                else "bestaudio/best"
+            ),
             "outtmpl": str(folder / "clip.%(ext)s"),
         }
     ) as client:
@@ -219,7 +223,7 @@ async def video(q, identifier, model, trace, whisper):
     )
     with TemporaryDirectory() as tmp:
         folder = Path(tmp)
-        path = await asyncio.to_thread(video_file, identifier, folder)
+        path = await asyncio.to_thread(video_file, identifier, folder, visual)
         data = await asyncio.to_thread(extract_video, path, folder, visual)
         if visual:
             if not data:
