@@ -10,6 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import Field
 
 from .agent import Schema, generate
+from .rowcheck import adjacent_subject, check_rows, requested_year, scope_lines
 from .hybrid import Ranker, windows
 from .research import benchmark_source, canonical, usable_url
 
@@ -189,13 +190,18 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate):
                         and not benchmark_source(str(link))
                     ):
                         queue.setdefault(canonical(target), link)
+                scopes = scope_lines(page)
+                year = requested_year(q)
+                if year and adjacent_subject(q) and scopes and all(year not in line for line in scopes):
+                    event["period_mismatch"] = scopes
+                    continue
                 chunks = windows(page, goal)
                 best = await ranker.rank(goal, chunks, 3)
                 event["result"] = [chunks[j] for j in best]
                 for j in best:
                     if not any(x["text"] == chunks[j] for x in evidence):
                         evidence.append(
-                            {"id": len(evidence) + 1, "url": url, "text": chunks[j]}
+                            {"id": len(evidence) + 1, "url": url, "text": chunks[j], "period_context": scopes}
                         )
             except (ValueError, httpx.HTTPError, OSError) as exc:
                 event["error"] = str(exc)[:180]
@@ -213,7 +219,8 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate):
                 "draft": Draft(
                     answer="skip",
                     sources=[],
-                    missing="No readable passage. Try another source.",
+                    missing=("No readable passage. Try another source." if not requested_year(q) else
+                             f"Find a dated source for {requested_year(q)} showing the requested rows."),
                 )
             }
         draft = await predict(
@@ -244,6 +251,10 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate):
                 "feedback": "Missing valid evidence IDs. " + draft.missing,
                 "accepted": False,
             }
+        issue = check_rows(q, draft.answer, sources)
+        if issue:
+            trace.append({"action": "row_check_failed", "feedback": issue})
+            return {"accepted": False, "feedback": issue}
         verdict = await predict(
             reviewer,
             "Independently verify every condition, time, identity, units and requested format. "
