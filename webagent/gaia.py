@@ -794,16 +794,23 @@ async def run(args, http):
                 if (t.get("file_name") or "").lower().endswith(".xlsx")
                 else None
             )
-            recovered = replay_sources(t, saved.get(k, {}), row["trace"]) if not t.get("file_name") else None
-            row["answer"] = total or recovered or await solve(
-                t["question"],
-                context,
-                images,
-                search,
-                row["trace"],
-                model,
-                args.steps,
-            )
+            hybrid = getattr(args, "engine", "hybrid") == "hybrid"
+            question = t["question"]
+            media = re.search(r"(?:youtube[.]com/|youtu[.]be/)", question, re.I)
+            if hybrid and not (t.get("file_name") or media):
+                from .workflow import research
+
+                row["engine"] = "hybrid"
+                row["answer"] = await research(
+                    question, search, read_text, row["trace"], model, args.steps,
+                    folder.parent / ".gaia-cache" / "vectors.sqlite",
+                )
+            else:
+                row["engine"] = "media" if hybrid else "legacy"
+                recovered = replay_sources(t, saved.get(k, {}), row["trace"]) if not t.get("file_name") else None
+                row["answer"] = total or recovered or await solve(
+                    question, context, images, search, row["trace"], model, args.steps,
+                )
             print(row["answer"], flush=True)
         except Exception as exc:  # noqa: BLE001 - isolate individual tasks
             failed += 1
@@ -827,6 +834,7 @@ async def main():
             group.add_argument("--limit", type=int)
             group.add_argument("--task")
             p.add_argument("--redo", action="store_true")
+            p.add_argument("--engine", choices=["hybrid", "legacy"], default="hybrid")
             p.add_argument("--evidence-from", help="Frühere runs.json mit gelesenen Quellen")
             p.add_argument("--steps", type=int, default=10)
         else:

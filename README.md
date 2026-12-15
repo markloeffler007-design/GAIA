@@ -16,6 +16,8 @@ ZIP in einen neuen Ordner entpacken und im Ordner mit pyproject.toml starten. Ol
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install ".[gaia]"
 ollama pull qwen3:4b
+ollama pull qwen3:14b
+ollama pull embeddinggemma
 ollama pull qwen2.5vl:3b
 .\.venv\Scripts\python.exe -m webagent.gaia run --limit 1
 .\.venv\Scripts\python.exe -m webagent.gaia run
@@ -23,11 +25,59 @@ ollama pull qwen2.5vl:3b
 
 Bereits vorhandene Modelle kannst du weiterverwenden. Vor dem Start lassen sich MODEL und VISION_MODEL über PowerShell setzen, etwa mit $env:MODEL = "qwen3:8b". Beim ersten MP3 lädt faster-whisper das Modell base.en herunter. WHISPER_MODEL überschreibt die Auswahl. Text und Bilder verarbeitet Ollama lokal. Suchanfragen gehen an externe Dienste.
 
+## Version 2.0 – hybride Recherche
+
+Für Textfragen verwendet der GAIA-Befehl standardmäßig LangGraph.
+Anhangs- und YouTube-Aufgaben behalten die bisherige Verarbeitung, einschließlich
+der CPU-Option für Bilder. Die Verarbeitung einer öffentlichen Frage mit
+`python -m webagent.workflow` funktioniert auch ohne Kurszugang.
+
+~~~powershell
+python scripts/check_embeddings.py
+python -m webagent.workflow "What is the capital of Iceland?" --steps 6 --trace
+python -m webagent.gaia run --engine hybrid --limit 20 --steps 10 --out gaia-runs-200
+python -m webagent.gaia run --engine legacy --limit 20 --steps 10 --out gaia-runs-legacy
+~~~
+
+Verwende getrennte Ausgabeordner oder `--redo`. Gespeicherte Antworten
+werden sonst auch nach einem Wechsel der Engine übersprungen.
+Die Option `--evidence-from` für spezielle Extraktionsregeln gilt nur
+im bisherigen Ablauf. Hybrid wertet neue Quellen aus.
+
+| Variable | Standard | Verwendung |
+|---|---|---|
+| PLAN_MODEL | qwen3:14b | Teilfragen, Suchvarianten und Antwort |
+| MODEL | qwen3:4b | Sortierung der Treffer und bisherige Textaufgaben |
+| REVIEW_MODEL | Wert von PLAN_MODEL | Prüfung in einem separaten Aufruf |
+| EMBED_MODEL | embeddinggemma | Semantische Ähnlichkeit |
+
+Für reinen 4B-Betrieb `$env:PLAN_MODEL = "qwen3:4b"` und
+`$env:REVIEW_MODEL = "qwen3:4b"` setzen. Bei fehlendem Embedding-Modell
+läuft die Suche mit BM25 weiter. Der Trace enthält dann `embedding_error`.
+Die anderen konfigurierten Modelle müssen lokal vorhanden sein.
+
+Der Planer entscheidet über den Recherchebedarf. Bei Webfragen zählen Suchen und
+Seitenabrufe gegen `--steps`. Je Runde werden bis zu 32 Treffer durch BM25
+und Kosinusähnlichkeit sortiert. Die Ranglisten werden mit reziproken Rängen
+kombiniert. Das Sprachmodell sortiert bis zu sechs Treffer erneut. Bis zu zwei
+Dokumente werden pro Runde gelesen. Bei langen Seiten werden 20 lexikalisch
+relevante Abschnitte und 12 über das Dokument verteilte Stichproben berücksichtigt.
+Daher können einzelne Abschnitte fehlen. Aus bis zu acht Belegen entsteht
+ein Entwurf. Die Anwendung prüft die Belegnummern. Ein separater Modellaufruf
+prüft die Zuordnung und kann eine neue Planung auslösen. Auch geprüfte Antworten
+können falsch sein.
+
+SQLite speichert bis zu 20.000 Vektoren nach Modell-Digest und Texthash unter
+`.gaia-cache/vectors.sqlite` neben dem Ausgabeordner. Der Cache vermeidet
+wiederholte Einbettungen. Das Ranking bezieht sich jeweils auf die aktuelle
+Recherche. Suchbegriffe gehen an externe Dienste. Verwende nur öffentliche
+Fragen. Die lokale runs.json enthält Belegtexte und URLs.
+
 ## Prüfen und wiederholen
 
 gaia-runs/runs.json enthält Aufgaben, Werkzeugaufrufe und Antworten. Nach einem Abbruch denselben Befehl wiederholen. Er überspringt erfolgreiche Aufgaben auch bei Modellwechsel. Für einen neuen Durchlauf --redo oder --out zweiter-lauf verwenden. Eine einzelne Aufgabe lässt sich mit run --task ID --redo --steps 15 wiederholen. Bei Fehlern gibt der Prozess Exitcode 1 zurück. Export und Einreichung verlangen zu jeder aktuellen Frage eine Antwort.
 
-Das Modell liest Python als Text, Tabellen als Zellwerte und Bilder direkt. Es gibt keine Schachengine und keine Videoauswertung. Bei YouTube-Fragen kann der Agent öffentliche Textquellen suchen. Lange Anhänge über 12500 Zeichen werden abgewiesen. Die Formatprüfung erkennt keine inhaltlichen Fehler. Ergebnisse vor der Einreichung prüfen.
+Das Modell liest Python als Text, Tabellen als Zellwerte und Bilder direkt. Für Schach und Video stehen spezialisierte Verfahren zur Verfügung. Bei YouTube-Fragen kann der Agent öffentliche Textquellen suchen. Lange Anhänge über 12500 Zeichen werden abgewiesen. Die Formatprüfung erkennt keine inhaltlichen Fehler. Ergebnisse vor der Einreichung prüfen.
 
 ## Hugging Face
 

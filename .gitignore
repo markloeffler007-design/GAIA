@@ -7,3 +7,4 @@ build/
 gaia-files/
 gaia-runs-*/
 pytest-of-*/
+.gaia-cache/
