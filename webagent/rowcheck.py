@@ -21,7 +21,9 @@ def adjacent_subject(question):
 
 def scope_lines(page):
     return [s.strip()[:240] for s in page.splitlines()
-            if len(s.strip()) <= 240 and re.search(
+            if len(s.strip()) <= 240
+            and not re.search(r"\bselect\s+(?:a\s+)?season\b|\bstatistics\s*\(through", s, re.I)
+            and re.search(
                 r"\b(?:season|roster|squad|kader|as of|update|player list)\b", s, re.I)
             and re.search(r"\b(?:19|20)\d{2}\b", s)][:12]
 
@@ -61,3 +63,23 @@ def check_rows(question, answer, sources):
                 return ""
     return (f"Find a dated {year} roster or numbered list showing {subject} and both "
             "adjacent numbers with the corresponding names and roles in readable rows.")
+
+
+def archive_priority(url, year):
+    """Reserve a read for a dated collection when the URL identifies one."""
+    from urllib.parse import unquote, urlsplit
+
+    path = unquote(urlsplit(url).path).lower()
+    return bool(year and re.search(r"(?:^|[/_-])" + year + r"(?:[/_.-]|$)", path)
+                and re.search(r"(?:^|/)(?:rosters?|squads?|kader|lineups?)(?:/|\.|$)", path))
+
+
+def historical_order(order, candidates, seeds, question):
+    if not adjacent_subject(question):
+        return order
+    year = requested_year(question)
+    archive = next((i for i in order if archive_priority(candidates[i]["url"], year)), None)
+    if archive is None:
+        return order
+    preferred = [i for i in order if candidates[i]["url"] in seeds]
+    return list(dict.fromkeys(preferred + [archive] + order))

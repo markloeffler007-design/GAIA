@@ -10,7 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import Field
 
 from .agent import Schema, generate
-from .rowcheck import adjacent_subject, check_rows, requested_year, scope_lines
+from .rowcheck import adjacent_subject, archive_priority, check_rows, historical_order, requested_year, scope_lines
 from .hybrid import Ranker, windows
 from .research import benchmark_source, canonical, usable_url
 
@@ -93,6 +93,12 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate):
                 "question": q,
                 "previous": sorted(seen),
                 "feedback": s.get("feedback", ""),
+                "read_urls": sorted(visited),
+                "source_strategy": ("Find an archived team list for the requested period. "
+                                    "Use the team name learned in evidence, try local-language "
+                                    "queries and alternate terms for shirt numbers. Player statistics "
+                                    "and individual biographies do not establish adjacent assignments."
+                                    if adjacent_subject(q) else ""),
                 "evidence": [x["text"][:300] for x in s.get("evidence", [])[:5]],
             },
             Strategy,
@@ -147,6 +153,12 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate):
             for h in candidates
         ]
         order = await ranker.rank(goal, texts, 6)
+        if adjacent_subject(q):
+            # Keep one dated roster in the shortlist even when it misses the semantic top six.
+            archive = next((i for i, hit in enumerate(candidates)
+                            if archive_priority(hit["url"], requested_year(q))), None)
+            if archive is not None and archive not in order:
+                order = (order[:5] + [archive])
         if len(order) > 1:
             try:
                 selection = await predict(
@@ -168,6 +180,8 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate):
             except (ValueError, httpx.HTTPError) as exc:
                 trace.append({"action": "rerank_error", "error": str(exc)[:160]})
         order.sort(key=lambda i: candidates[i]["url"] not in seeds)
+        order = historical_order(order, candidates, seeds, q)
+        trace.append({"action": "read_order", "urls": [candidates[i]["url"] for i in order[:min(2,budget)]]})
         for i in order[:2]:
             if budget <= 0:
                 break

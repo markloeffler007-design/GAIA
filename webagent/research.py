@@ -353,7 +353,7 @@ def html_text(html, url, entry):
         el.decompose()
     root = soup.select_one("article,main,#mw-content-text") or soup
     if re.search(
-        r"just a moment|checking your browser|dein browser wird geprüft|verify you are human",
+        r"just a moment|checking your browser|dein browser wird geprüft|verify you are human|please wait while your request is being verified",
         root.get_text(" ", strip=True)[:300],
         re.IGNORECASE,
     ):

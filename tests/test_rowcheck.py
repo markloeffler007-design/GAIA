@@ -29,3 +29,23 @@ class RowCheck(unittest.TestCase):
         q = "Find the number before and after Lia Chen's number as of June 2017"
         source = {"url":"x","text":"2017 roster\n5 | Driver | May West\n6 | Driver | Lia Chen\n7 | Driver | Ann Rose"}
         self.assertFalse(check_rows(q,"West, Rose",[source]))
+
+
+class HistoricalRetrieval(unittest.TestCase):
+    def test_selection_widget_and_statistic_are_not_roster_dates(self):
+        from webagent.rowcheck import scope_lines
+        self.assertEqual(scope_lines("Fighters Select season 2026\nNPB statistics (through 2023 season)"), [])
+        self.assertEqual(scope_lines("UPDATE:At the end of 2026 season"), ["UPDATE:At the end of 2026 season"])
+
+    def test_archive_gets_a_read_slot(self):
+        from webagent.rowcheck import historical_order
+        candidates = [{"url":u} for u in ["https://a.org/player/test","https://b.org/player/test",
+                                          "https://c.org/roster/t-nf13423/y-2023"]]
+        self.assertEqual(historical_order([0,1,2], candidates, [], Q), [2,0,1])
+        self.assertEqual(historical_order([0,1,2], candidates, [candidates[1]["url"]], Q), [1,2,0])
+
+    def test_statscrew_challenge(self):
+        from webagent.research import html_text
+        with self.assertRaisesRegex(ValueError, "Browser challenge"):
+            html_text("<main>Please wait while your request is being verified...</main>",
+                      "https://example.org/roster/", {})
