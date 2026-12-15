@@ -211,3 +211,23 @@ Für die lokale Diagnose speichert `$env:GAIA_SAVE_BOARD = "1"` das
 Schachbild als PNG im gewählten Ausgabeordner (z. B. board-4.png).
 Mit `Remove-Item Env:GAIA_SAVE_BOARD` wieder abschalten.
 Bilder aus zugangsbeschränkten Datensätzen lokal halten und nicht ins Repo aufnehmen.
+
+## 2.1.0 – Fragen mit Stichtag ("as of Juli 2023")
+
+Aktuelle Seiten beschreiben die Gegenwart. Bei "Nummer vor und nach X, Stand Juli 2023" liefern
+Wikipedia oder die NPB-Spielerliste von heute eine falsche, aber vollständig belegte Antwort, weil
+sich Rückennummern ändern. Neu in 2.1.0:
+
+- Datierung: Ein Datum im Seitenkopf (z. B. "Wednesday, July 15, 2026") gilt als Stand der Liste.
+- Archiv: Zeigt eine Live-Seite Nummernzeilen aber einen anderen Stand, fragt der Agent die
+  Availability-API des Internet Archive nach dem nächsten Abzug zum Stichtag und liest diesen.
+  Das Aufnahmedatum der Archiv-URL gilt als maßgeblicher Stand. Er darf höchstens zwei Monate
+  vom gefragten Monat abweichen.
+- Zeilenformate: Neben "Nummer / Rolle / Name" erkennt die Prüfung NPB-Listen ("18 Pitcher" mit
+  Name in der Folgezeile) und Tabellen mit Kopfzeile (No., Name, Pos). Die Kopfzeile wird mit dem
+  Beleg gespeichert, damit auch spätere Textabschnitte lesbar bleiben.
+- Ohne passenden Abzug bleibt die Antwort abgelehnt. Ein falscher Treffer von heute wird nie freigegeben.
+
+Grenzen: Die Prüfung vergleicht lateinische Namen. Quellen nur mit Kanji reichen als Beleg nicht aus.
+Das Internet Archive hat nicht für jede Seite einen Abzug zum Stichtag. Die Abfrage ist ein
+externer Dienst und erhält die URL der gelesenen Seite. Tests: `python -m pytest -q tests/test_snapshot.py`.

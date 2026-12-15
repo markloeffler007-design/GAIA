@@ -13,19 +13,130 @@ def requested_year(question):
     return match[1] if match else ""
 
 
+MONTHS = {m: i for i, m in enumerate(
+    "january february march april may june july august september october november december".split(), 1)}
+
+
+def requested_month(question):
+    """Month number from 'as of July 2023', or 0 when only a year is given."""
+    match = re.search(r"\bas of\s+([a-z]+)\s+(?:19|20)\d{2}\b", question, re.I)
+    return MONTHS.get(match[1].casefold(), 0) if match else 0
+
+
+SNAPSHOT = re.compile(r"^https?://web\.archive\.org/web/((?:19|20)\d{2})(\d{2})(\d{2})\d*[a-z_]*/", re.I)
+
+
+def snapshot_date(url):
+    """ISO date of an Internet Archive replay URL, else an empty string."""
+    match = SNAPSHOT.match(url)
+    return "-".join(match.groups()) if match else ""
+
+
+def snapshot_scope(url):
+    date = snapshot_date(url)
+    return f"Archived snapshot {date} roster" if date else ""
+
+
+def snapshot_matches(scope, year, month=0, tolerance=2):
+    """True when an 'Archived snapshot YYYY-MM-DD' line lies near the requested period."""
+    found = re.search(r"Archived snapshot (\d{4})-(\d{2})-\d{2}", scope)
+    if not found or not year:
+        return False
+    if not month:
+        return found[1] == year
+    return abs((int(found[1]) - int(year)) * 12 + int(found[2]) - month) <= tolerance
+
+
+def roster_like(url, title=""):
+    from urllib.parse import unquote, urlsplit
+
+    path = unquote(urlsplit(url).path).lower()
+    return bool(re.search(r"roster|rst_|squad|kader|player[-_ ]?list|players/active|uniform|背番号|選手", path)
+                or re.search(r"\b(?:roster|squad|player list)\b", title, re.I))
+
+
+async def lookup_snapshot(url, year, month=0, http=None):
+    """Closest Internet Archive capture of url to the requested period, or ''."""
+    import httpx
+
+    if not year or snapshot_date(url):
+        return ""
+    stamp = f"{year}{month or 6:02d}15"
+    api = "https://archive.org/wayback/available"
+    try:
+        if http is None:
+            async with httpx.AsyncClient(timeout=12, trust_env=False) as client:
+                reply = await client.get(api, params={"url": url, "timestamp": stamp})
+        else:
+            reply = await http.get(api, params={"url": url, "timestamp": stamp})
+        reply.raise_for_status()
+        closest = reply.json().get("archived_snapshots", {}).get("closest") or {}
+    except (httpx.HTTPError, ValueError):
+        return ""
+    found = closest.get("url", "")
+    if not closest.get("available") or not snapshot_date(found.replace("http://", "https://", 1)):
+        return ""
+    return found.replace("http://", "https://", 1)
+
+
 def adjacent_subject(question):
     found = re.search(r"\bnumber\s+(?:immediately\s+)?before and after\s+(.+?)['’]s number\b",
                       question, re.I)
     return found[1] if found else ""
 
 
+DATE_LINE = re.compile(
+    r"^(?:[A-Za-z]+day,?\s+)?[A-Za-z]{3,9}\.?\s+\d{1,2},?\s+(?:19|20)\d{2}$")
+
+
 def scope_lines(page):
-    return [s.strip()[:240] for s in page.splitlines()
-            if len(s.strip()) <= 240
-            and not re.search(r"\bselect\s+(?:a\s+)?season\b|\bstatistics\s*\(through", s, re.I)
-            and re.search(
-                r"\b(?:season|roster|squad|kader|as of|update|player list)\b", s, re.I)
-            and re.search(r"\b(?:19|20)\d{2}\b", s)][:12]
+    lines = [s.strip()[:240] for s in page.splitlines()
+             if len(s.strip()) <= 240
+             and not re.search(r"\bselect\s+(?:a\s+)?season\b|\bstatistics\s*\(through", s, re.I)
+             and re.search(
+                 r"\b(?:season|roster|squad|kader|as of|update|player list)\b", s, re.I)
+             and re.search(r"\b(?:19|20)\d{2}\b", s)]
+    # A bare date such as "Wednesday, July 15, 2026" in the page header dates the list.
+    head = [s.strip() for s in page.splitlines()[:15] if DATE_LINE.match(s.strip())]
+    return (head + lines)[:12]
+
+
+NUMBER_HEADERS = {"no", "no.", "#", "number", "jersey", "uniform number", "uniform no.", "背番号", "番号"}
+NAME_HEADERS = {"name", "player", "player name", "選手", "選手名", "名前"}
+ROLE_HEADERS = {"pos", "pos.", "position", "role", "ポジション"}
+
+
+def table_header(page):
+    """First pipe-delimited header row that names a number and a name column."""
+    for line in page.splitlines():
+        cells = [c.strip().casefold() for c in line.split("|")]
+        if len(cells) > 2 and set(cells) & NUMBER_HEADERS and set(cells) & NAME_HEADERS:
+            return line
+    return ""
+
+
+def table_rows(text):
+    layout = None
+    for line in text.splitlines():
+        cells = [c.strip() for c in line.split("|")]
+        folded = [c.casefold() for c in cells]
+        if len(cells) > 2 and set(folded) & NUMBER_HEADERS and set(folded) & NAME_HEADERS:
+            layout = (next(i for i, c in enumerate(folded) if c in NUMBER_HEADERS),
+                      next(i for i, c in enumerate(folded) if c in NAME_HEADERS),
+                      next((i for i, c in enumerate(folded) if c in ROLE_HEADERS), None))
+            continue
+        if layout is None:
+            continue
+        if len(cells) < 2:
+            layout = None
+            continue
+        number, name, role = layout
+        if max(number, name) >= len(cells):
+            continue
+        found = re.fullmatch(r"#?\s*(\d{1,3})", cells[number])
+        if found and cells[name]:
+            yield (int(found[1]), normalized(cells[role]) if role is not None and role < len(cells) else "",
+                   set(re.findall(r"[^\W\d_]+", normalized(cells[name]))))
 
 
 def numbered_rows(text):
@@ -34,6 +145,11 @@ def numbered_rows(text):
     row = rf"^\s*(\d{{1,3}})[ \t]*(?:\n|\|)[ \t]*({token})[ \t]*(?:\n|\|)[ \t]*({token})"
     for m in re.finditer(row, text, re.M):
         yield int(m[1]), normalized(m[2].strip()), set(re.findall(r"[^\W\d_]+", normalized(m[3])))
+    # NPB style: "18 Pitcher" followed by the name on the next line.
+    inline = rf"^[ \t]*(\d{{1,3}})[ \t]+([^\W\d_][^\n|,]{{0,30}})[ \t]*\n[ \t]*({token})[ \t]*$"
+    for m in re.finditer(inline, text, re.M):
+        yield int(m[1]), normalized(m[2].strip()), set(re.findall(r"[^\W\d_]+", normalized(m[3])))
+    yield from table_rows(text)
 
 
 def check_rows(question, answer, sources):
@@ -48,11 +164,19 @@ def check_rows(question, answer, sources):
     for url in {s["url"] for s in sources}:
         group = [s for s in sources if s["url"] == url]
         text = "\n".join(s["text"] for s in group)
-        scopes = scope_lines(text) + [line for s in group for line in s.get("period_context", [])]
-        years = set(re.findall(r"\b(?:19|20)\d{2}\b", " ".join(scopes)))
-        if year and years != {year}:
-            continue
-        rows = [r for s in group for r in numbered_rows(s["text"])]
+        context = [line for s in group for line in s.get("period_context", [])]
+        archived = [line for line in context if line.startswith("Archived snapshot")]
+        if archived:
+            # The capture date is authoritative; page text may mention later seasons.
+            if year and not any(snapshot_matches(line, year, requested_month(question)) for line in archived):
+                continue
+        else:
+            scopes = scope_lines(text) + context
+            years = set(re.findall(r"\b(?:19|20)\d{2}\b", " ".join(scopes)))
+            if year and years != {year}:
+                continue
+        rows = [r for s in group
+                for r in numbered_rows((s.get("header", "") + "\n" if s.get("header") else "") + s["text"])]
         for number, role, owner in rows:
             if not subject_words <= owner:
                 continue
@@ -69,6 +193,8 @@ def archive_priority(url, year):
     """Reserve a read for a dated collection when the URL identifies one."""
     from urllib.parse import unquote, urlsplit
 
+    if year and snapshot_date(url).startswith(year):
+        return True
     path = unquote(urlsplit(url).path).lower()
     return bool(year and re.search(r"(?:^|[/_-])" + year + r"(?:[/_.-]|$)", path)
                 and re.search(r"(?:^|/)(?:rosters?|squads?|kader|lineups?)(?:/|\.|$)", path))
