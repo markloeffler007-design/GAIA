@@ -83,3 +83,22 @@ def historical_order(order, candidates, seeds, question):
         return order
     preferred = [i for i in order if candidates[i]["url"] in seeds]
     return list(dict.fromkeys(preferred + [archive] + order))
+
+
+def missing_number_query(question, page):
+    """Use a dated roster heading to search for its missing uniform-number column."""
+    year = requested_year(question)
+    if not year or not adjacent_subject(question):
+        return ""
+    header = re.search(r"^Player\s*\|([^\n]+)$", page, re.M | re.I)
+    if not header or re.search(r"#|jersey|uniform|number|背番号|\bno\.", header[1], re.I):
+        return ""
+    if next(numbered_rows(page), None):
+        return ""
+    title = re.search(rf"^{year}\s+([^\n|]{{2,80}}?)\s+Roster\s*$", page, re.M | re.I)
+    if not title:
+        return ""
+    team = title[1].strip()
+    if "japan" in page[:1200].lower():
+        return f'{team} {year} 選手名鑑 背番号 投手'
+    return f'"{team}" {year} "uniform number" roster'

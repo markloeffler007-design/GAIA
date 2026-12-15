@@ -10,7 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import Field
 
 from .agent import Schema, generate
-from .rowcheck import adjacent_subject, archive_priority, check_rows, historical_order, requested_year, scope_lines
+from .rowcheck import adjacent_subject, archive_priority, check_rows, historical_order, missing_number_query, requested_year, scope_lines
 from .hybrid import Ranker, windows
 from .research import benchmark_source, canonical, usable_url
 
@@ -62,6 +62,7 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate):
             queue[canonical(url)] = {"url": url, "title": q}
     require_web = bool(seeds)
     alternatives = []
+    source_queries = []
 
     async def predict(name, prompt, data, schema):
         try:
@@ -113,7 +114,7 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate):
         goal = q + " " + " ".join(s["plan"].subquestions)
         pending_seed = any(u["url"] in seeds for u in queue.values())
         fresh = []
-        alternatives[:] = list(dict.fromkeys(s["plan"].queries + alternatives))[:12]
+        alternatives[:] = list(dict.fromkeys(source_queries + s["plan"].queries + alternatives))[:12]
         for query in ([] if pending_seed else alternatives):
             key = " ".join(query.casefold().split())
             if (
@@ -204,6 +205,15 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate):
                         and not benchmark_source(str(link))
                     ):
                         queue.setdefault(canonical(target), link)
+                compact_page = " ".join(page.casefold().split())
+                if re.fullmatch(r"(?:one moment(?:\.{3}|…)\s*)+", compact_page):
+                    raise ValueError("Browser challenge, choose another source")
+                targeted = missing_number_query(q, page)
+                if targeted:
+                    if targeted not in source_queries:
+                        source_queries.append(targeted)
+                    event["missing_column"] = "uniform number"
+                    event["follow_up_query"] = targeted
                 scopes = scope_lines(page)
                 year = requested_year(q)
                 if year and adjacent_subject(q) and scopes and all(year not in line for line in scopes):

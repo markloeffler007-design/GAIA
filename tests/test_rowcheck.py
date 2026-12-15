@@ -49,3 +49,9 @@ class HistoricalRetrieval(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Browser challenge"):
             html_text("<main>Please wait while your request is being verified...</main>",
                       "https://example.org/roster/", {})
+
+    def test_missing_jersey_column(self):
+        from webagent.rowcheck import missing_number_query
+        page = "2023 Example Fighters Roster\nJapan Pacific League\nPlayer | Bats | Birth Date"
+        self.assertIn("背番号", missing_number_query(Q, page))
+        self.assertFalse(missing_number_query(Q, page + " | Jersey"))
