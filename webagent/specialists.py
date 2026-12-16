@@ -295,11 +295,16 @@ async def chess_move(q, images, model, trace):
     raise ValueError("Schachbrett nicht übereinstimmend erkannt")
 
 
-def video_file(identifier, folder, visual):
-    local = Path("gaia-files") / (identifier + ".mp4")
+def video_file(identifier, folder, visual, allow_download=True):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", identifier):
+        raise ValueError("Invalid video ID")
+    root = Path(os.getenv("GAIA_DATA", "gaia-files")).resolve()
+    local = root / (identifier + ".mp4")
+    if local.is_symlink() or local.resolve().parent != root:
+        raise ValueError("Invalid video path")
     if local.is_file():
         return local.resolve()
-    if os.getenv("GAIA_VIDEO_DOWNLOAD", "1") == "0":
+    if not allow_download or os.getenv("GAIA_VIDEO_DOWNLOAD", "1") == "0":
         raise ValueError(f"Lokales Video fehlt: {local}")
     from yt_dlp import YoutubeDL
 
@@ -364,51 +369,79 @@ def extract_video(path, folder, visual):
     return np.frombuffer(raw.stdout, dtype="<f4").copy()
 
 
-async def video(q, identifier, model, trace, whisper):
-    visual = bool(
+def simultaneous_species(q):
+    return bool(
         re.search(r"species", q, re.IGNORECASE)
-        and re.search(r"simultaneously|at once", q, re.IGNORECASE)
+        and re.search(r"simultaneously|at once|at the same time", q, re.IGNORECASE)
     )
+
+
+async def sample_species(q, identifier, model, trace, llm, allow_download):
     with TemporaryDirectory() as tmp:
         folder = Path(tmp)
-        path = await asyncio.to_thread(video_file, identifier, folder, visual)
-        data = await asyncio.to_thread(extract_video, path, folder, visual)
-        if visual:
-            if not data:
-                raise ValueError("Keine Videobilder")
-            limit = max(1, min(300, int(os.getenv("GAIA_VIDEO_FRAMES", "24"))))
-            indices = sorted(
-                {
-                    round(i * (len(data) - 1) / max(1, min(limit, len(data)) - 1))
-                    for i in range(min(limit, len(data)))
-                }
-            )
-            counts = []
-            species = []
-            successful = []
-            for i in indices:
-                try:
-                    obs = await generate(
-                        os.getenv("VISION_MODEL", "qwen2.5vl:3b"),
-                        "Inspect foreground and background of this single frame. List one short common name per distinct visible species of the requested group. Omit counts, generic group labels, captions and uncertain guesses. Return an empty list if none.",
-                        {"question": q},
-                        Observation,
-                        images=[base64.b64encode(data[i].read_bytes()).decode()],
-                    )
-                except (ValueError, httpx.TimeoutException) as exc:
-                    trace.append({"action": "frame_error", "sample": i, "error": str(exc)[:250]})
-                    if i == indices[-1] and not counts:
-                        raise
-                    continue
-                successful.append(i)
-                names = sorted({x.strip().casefold() for x in obs.species if x.strip()})
-                species.append(names)
-                counts.append(len(names))
-            trace.append(
-                {"action": "sample_video", "frames": successful, "requested": indices,
-                 "counts": counts, "species": species}
-            )
-            return str(max(counts))
+        path = await asyncio.to_thread(
+            video_file, identifier, folder, True, allow_download
+        )
+        data = await asyncio.to_thread(extract_video, path, folder, True)
+        if not data:
+            raise ValueError("Keine Videobilder")
+        limit = max(1, min(300, int(os.getenv("GAIA_VIDEO_FRAMES", "24"))))
+        indices = sorted(
+            {
+                round(i * (len(data) - 1) / max(1, min(limit, len(data)) - 1))
+                for i in range(min(limit, len(data)))
+            }
+        )
+        counts = []
+        species = []
+        successful = []
+        for i in indices:
+            try:
+                obs = await llm(
+                    model,
+                    "Inspect foreground and background of this single frame. List one short common name per distinct visible species of the requested group. Omit counts, generic group labels, captions and uncertain guesses. Return an empty list if none.",
+                    {"question": q},
+                    Observation,
+                    images=[base64.b64encode(data[i].read_bytes()).decode()],
+                )
+            except (ValueError, httpx.TimeoutException) as exc:
+                trace.append(
+                    {"action": "frame_error", "sample": i, "error": type(exc).__name__}
+                )
+                if i == indices[-1] and not counts:
+                    raise
+                continue
+            successful.append(i)
+            names = sorted({x.strip().casefold() for x in obs.species if x.strip()})
+            species.append(names)
+            counts.append(len(names))
+        sample = {
+            "action": "sample_video",
+            "frames": successful,
+            "requested": indices,
+            "counts": counts,
+            "species": species,
+            "available_frames": len(data),
+        }
+        trace.append(sample)
+        return sample
+
+
+async def video(q, identifier, model, trace, whisper):
+    if simultaneous_species(q):
+        sample = await sample_species(
+            q,
+            identifier,
+            os.getenv("VISION_MODEL", "qwen2.5vl:3b"),
+            trace,
+            generate,
+            True,
+        )
+        return str(max(sample["counts"]))
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        path = await asyncio.to_thread(video_file, identifier, folder, False)
+        data = await asyncio.to_thread(extract_video, path, folder, False)
         segments, _ = whisper().transcribe(data, beam_size=5)
         text = " ".join(s.text.strip() for s in segments)
         response = await generate(

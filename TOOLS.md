@@ -15,3 +15,9 @@ Start mit `python -m gaia_agent.tools` über stdio. Der Graph verwendet FastMCP 
 | board_fen, chess_best_move | Orientierung und FEN mit chess, Varianten über lokale Stockfish-UCI-Engine |
 
 Aus dem ZIP stammen die Adapter für Untertitel, Dateien, Medien und Schach. Die parallele Webimplementierung wurde wegen des vorhandenen Quellenschutzes nicht übernommen. Lokale Dateien sind auf 25 MB und ZIP-Inhalte auf 1000 Einträge und 64 MB deklarierte Größe begrenzt. Keine freie Python-Ausführung ohne isolierte Sandbox. Scans benötigen eine noch fehlende OCR-Anbindung. Stockfish muss im PATH oder über STOCKFISH_PATH erreichbar sein.
+
+## Videoanalyse in gaia_agent
+
+Bei Fragen nach der Höchstzahl gleichzeitig sichtbarer Arten mit einem YouTube-Link verwendet der Agent das lokale Bildmodell `VISION_MODEL` (Standard `qwen2.5vl:3b`). Er liest zuerst `gaia-files/VIDEO_ID.mp4` oder die gleichnamige Datei im Ordner `GAIA_DATA`. Falls ein Download gestattet ist, erlaubt `$env:GAIA_VIDEO_DOWNLOAD = "1"` in PowerShell einen temporären Abruf per yt-dlp. Für die Verarbeitung werden die optionalen Medienabhängigkeiten aus `.[gaia]` benötigt.
+
+FFmpeg extrahiert aus den ersten fünf Minuten ein Bild pro Sekunde. Das Modell prüft standardmäßig bis zu 24 verteilte Bilder. `GAIA_VIDEO_FRAMES` erlaubt 1 bis 300. Kurze Szenen können fehlen. Der Prüfer erhält die Bildanzahl, den beobachteten Höchstwert und die dort erkannten Arten. Er kann die Antwort bei ungenügender Abdeckung ablehnen. Bei deaktivierten Untertiteln wird das Transkriptwerkzeug für die restliche Aufgabe aus der Auswahl entfernt.

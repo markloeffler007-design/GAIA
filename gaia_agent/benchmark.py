@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 
 import httpx
@@ -47,8 +48,67 @@ def records(root):
     return [json.loads(line) for line in path.read_text(encoding="utf8").splitlines()]
 
 
+def dataset_token():
+    if os.getenv("HF_TOKEN"):
+        return os.environ["HF_TOKEN"]
+    try:
+        from huggingface_hub import get_token
+    except ImportError:
+        return None
+    return get_token()
+
+
+@asynccontextmanager
+async def attachment_response(http, task_id, name):
+    """Course first. Only the authenticated dataset endpoint receives credentials."""
+    async with http.stream(
+        "GET", API + "/files/" + task_id, follow_redirects=False
+    ) as response:
+        if response.status_code != 404:
+            response.raise_for_status()
+            yield response, "course"
+            return
+        token = dataset_token()
+        if not token:
+            response.raise_for_status()
+
+    url = httpx.URL(
+        "https://huggingface.co/datasets/gaia-benchmark/GAIA/resolve/main/2023/validation/"
+        + name
+    )
+    hosts = {
+        "huggingface.co",
+        "cas-bridge.xethub.hf.co",
+        "cdn-lfs.hf.co",
+        "cdn-lfs.huggingface.co",
+        "cdn-lfs-us-1.hf.co",
+        "cdn-lfs-eu-1.hf.co",
+    }
+    for _ in range(5):
+        if (
+            url.scheme != "https"
+            or url.host not in hosts
+            or url.userinfo
+            or url.port not in (None, 443)
+        ):
+            raise ValueError("Unexpected dataset redirect")
+        headers = (
+            {"Authorization": "Bearer " + token} if url.host == "huggingface.co" else {}
+        )
+        async with http.stream(
+            "GET", url, headers=headers, follow_redirects=False
+        ) as response:
+            if response.has_redirect_location:
+                url = url.join(response.headers["location"])
+                continue
+            response.raise_for_status()
+            yield response, "huggingface"
+            return
+    raise ValueError("Too many dataset redirects")
+
+
 async def ensure_course_file(http, task):
-    """Fetch missing public attachments from the course API only."""
+    """Prefer local data and bound downloads for course tasks."""
     name, task_id = task["file_name"], task["task_id"]
     if not re.fullmatch(r"[a-zA-Z0-9_-]+[.][a-zA-Z0-9]+", name) or not re.fullmatch(
         r"[a-zA-Z0-9_-]+", task_id
@@ -78,10 +138,7 @@ async def ensure_course_file(http, task):
     }:
         raise ValueError("Unsupported attachment type")
     root.mkdir(exist_ok=True, parents=True)
-    async with http.stream(
-        "GET", API + "/files/" + task_id, follow_redirects=False
-    ) as response:
-        response.raise_for_status()
+    async with attachment_response(http, task_id, name) as (response, source):
         if "text/html" in response.headers.get("content-type", "").lower():
             raise ValueError("Unexpected HTML instead of attachment")
         with tempfile.TemporaryDirectory(dir=root) as tmp:
@@ -98,7 +155,7 @@ async def ensure_course_file(http, task):
             except FileExistsError:
                 if target.is_symlink() or not target.is_file():
                     raise
-    return "course"
+    return source
 
 
 async def prepare(a):
@@ -174,6 +231,20 @@ async def execute(root):
             except Exception as exc:
                 if isinstance(exc, httpx.HTTPStatusError):
                     row["http_status"] = exc.response.status_code
+                    row["http_host"] = exc.request.url.host
+                    if t["file_name"] and not trace:
+                        print(
+                            label,
+                            "HTTP",
+                            row["http_status"],
+                            row["http_host"],
+                            "Anhang lokal unter GAIA_DATA ablegen:",
+                            t["file_name"],
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                if trace and trace[-1]["action"] == "video_error":
+                    print(label, str(exc), file=sys.stderr, flush=True)
                 row.update(
                     status="timeout" if isinstance(exc, TimeoutError) else "error",
                     error=type(exc).__name__,
@@ -270,10 +341,8 @@ def diagnose(root):
         for k, row in latest.items()
     }
     path = root / "events.jsonl"
-    if not path.exists():
-        return list(summaries.values())
     last_plan = {}
-    with path.open(encoding="utf8") as events:
+    with path.open(encoding="utf8") if path.exists() else nullcontext(()) as events:
         for line in events:
             record = json.loads(line)
             k = record["task_id"]
@@ -303,6 +372,12 @@ def diagnose(root):
             if action == "plan":
                 last_plan[k] = e
                 item["plans"] += 1
+            elif action == "video_error":
+                item["failures"].append(
+                    {"tool": "video", "error": e["error"], "file": e["video"] + ".mp4"}
+                )
+            elif action == "sample_video":
+                item["frames"] = len(e["frames"])
             elif action == "continue_read":
                 item["continued_reads"] += 1
             elif action == "verify":
@@ -324,4 +399,6 @@ def diagnose(root):
     for k, row in latest.items():
         if "http_status" in row:
             summaries[k]["http_status"] = row["http_status"]
+            if row.get("http_host"):
+                summaries[k]["http_host"] = row["http_host"]
     return list(summaries.values())

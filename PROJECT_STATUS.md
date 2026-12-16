@@ -4,7 +4,7 @@ Der bisherige Webagent bleibt verfügbar. Die neue CLI gaia_agent ergänzt ihn. 
 
 Erledigt sind die Bestandsaufnahme, die Integration der ZIP-Adapter, ein zustandsbasierter Planungs- und Prüfzyklus, die CLI sowie ein lokaler Runner mit Wiederaufnahme und getrennter Auswertung. Dateien im Paket sind core.py für LangGraph, memory.py für Belegauswahl und Abhängigkeiten, tools.py für MCP, benchmark.py für Läufe und __main__.py für die Bedienung. webagent/agent.py erfasst Tokenzahlen aufgabenspezifisch.
 
-Geprüft unter Linux mit Python 3.12.14, vier CPU-Kernen und 32 GiB Speicher. 221 Tests bestanden. pip check erfolgreich. FastMCP erkannte 18 Werkzeuge. test-tools prüfte Rechner und Datumsdifferenz. Der synthetische Lauf smoke01 löste zwei Rechenaufgaben und übersprang beide bei resume. Keine GAIA-Wertung. Ollama meldete keine Modelle und HTTP 404 für die Sprachfrage. Stockfish fehlte. Kein Live-Test mit Whisper, YouTube, Vision, Webrecherche oder GAIA-Kursdaten. Windows nicht ausgeführt.
+Geprüft unter Linux mit Python 3.12.14, vier CPU-Kernen und 32 GiB Speicher. 232 Tests bestanden. pip check erfolgreich. FastMCP erkannte 18 Werkzeuge. test-tools prüfte Rechner und Datumsdifferenz. Der synthetische Lauf smoke01 löste zwei Rechenaufgaben und übersprang beide bei resume. Keine GAIA-Wertung. Ollama meldete keine Modelle und HTTP 404 für die Sprachfrage. Stockfish fehlte. Kein Live-Test mit Whisper, YouTube, Vision, Webrecherche oder GAIA-Kursdaten. Windows nicht ausgeführt.
 
 ## Prioritäten für die Fortsetzung
 

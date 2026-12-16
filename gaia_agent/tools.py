@@ -58,10 +58,10 @@ async def open_source(
         raise ValueError("Invalid source")
     text = await read_text(url, {})
     excerpt = text[offset : offset + 4000]
+    heading = None
     if focus and not offset:
         # Anchor short section requests at the heading so following rows
         # stay together instead of being cut off by unrelated page windows.
-        heading = None
         if 2 <= len(focus.strip()) <= 100:
             heading = re.search(
                 r"^[ \t]*" + re.escape(focus.strip()) + r"[ \t]*$", text, re.I | re.M
@@ -90,7 +90,7 @@ async def open_source(
                     break
             if matches:
                 excerpt = "\n".join(matches) + "\n[…]\n" + excerpt
-    if expression and not offset and len(text) > 2400:
+    if expression and not offset and not heading and len(text) > 2400:
         windows = measurement_windows(text, operands(expression[:250]))
         if windows:
             excerpt = windows + "\n[…]\n" + excerpt
@@ -140,9 +140,12 @@ def video_id(s):
 
 @lru_cache(12)
 def captions(vid, languages):
-    from youtube_transcript_api import YouTubeTranscriptApi
+    from youtube_transcript_api import TranscriptsDisabled, YouTubeTranscriptApi
 
-    tracks = list(YouTubeTranscriptApi().list(vid))
+    try:
+        tracks = list(YouTubeTranscriptApi().list(vid))
+    except TranscriptsDisabled:
+        return None
     for lang in languages:
         for t in sorted(tracks, key=lambda x: x.is_generated):
             if t.language_code.split("-")[0] == lang:
@@ -172,10 +175,13 @@ def youtube_transcript(
     end: float = 1e9,
 ) -> dict:
     """YouTube captions with timestamps. Language order first, then manual before automatic. Search per segment."""
-    lang, auto, rows = captions(
+    result = captions(
         video_id(video),
         tuple(x.strip().lower().split("-")[0] for x in languages.split(",")),
     )
+    if result is None:
+        return {"available": False, "reason": "transcripts_disabled", "hits": []}
+    lang, auto, rows = result
     return dict(
         language=lang,
         automatic=auto,

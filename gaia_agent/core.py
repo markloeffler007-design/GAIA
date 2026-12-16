@@ -14,6 +14,7 @@ from fastmcp import Client
 from langgraph.graph import END, START, StateGraph
 from pydantic import Field
 
+from webagent import specialists
 from webagent.agent import Schema, generate, usage_log
 from webagent.calculator import verify_result
 from webagent.gaia import clean
@@ -22,7 +23,7 @@ from webagent.workflow import SAFE, Verdict
 
 from .calculation import source_for_calculation, validate_calculation
 from .memory import recall, schedule
-from .tools import app, local
+from .tools import app, local, video_id
 
 
 class Decision(Schema):
@@ -33,6 +34,24 @@ class Decision(Schema):
     arguments_json: str
     answer: str
     citations: list[int]
+
+
+class ShortAnswer(Schema):
+    answer: str
+
+
+def repair_arguments(raw):
+    """Only strip known stray closing delimiters after one complete object."""
+    if len(raw) > 16384:
+        return raw
+    text = raw.strip()
+    try:
+        obj, end = json.JSONDecoder().raw_decode(text)
+    except (ValueError, RecursionError):
+        return raw
+    if isinstance(obj, dict) and text[end:].strip() in {"'}", '"}', "}"}:
+        return text[:end]
+    return raw
 
 
 class State(TypedDict, total=False):
@@ -147,8 +166,10 @@ async def graph(client, q, name, limit, trace, llm):
     tools = {t.name: t for t in await client.list_tools()}
     images = []
     initial = []
-    if not name and mirrored_sentence(q):
-        initial.append({"id": 1, "source": "reverse_text", "text": q[::-1]})
+    decoded = not name and mirrored_sentence(q)
+    if decoded:
+        q = q[::-1]
+        initial.append({"id": 1, "source": "reverse_text", "text": q})
         trace.append({"action": "reverse_text", "id": 1})
     if name:
         p = local(name)
@@ -165,6 +186,8 @@ async def graph(client, q, name, limit, trace, llm):
             )
         elif ext not in (".pdf", ".xlsx", ".mp3", ".wav", ".mp4", ".webm"):
             raise ValueError("Unsupported attachment")
+
+    unavailable = set()
 
     async def infer(role, prompt, data, schema):
         model = roles["vision" if images else role]
@@ -193,6 +216,62 @@ async def graph(client, q, name, limit, trace, llm):
                     raise
                 await asyncio.sleep(0.2 * (attempt + 1))
 
+    if (
+        not name
+        and specialists.simultaneous_species(q)
+        and re.search(r"how many|number of|maximum|most|count", q, re.I)
+    ):
+        identifiers = set()
+        for url in re.findall(r'https?://[^\s<>"]+', q):
+            try:
+                identifiers.add(video_id(url.rstrip(".,;:!?)")))
+            except ValueError:
+                continue
+        if len(identifiers) == 1:
+            identifier = identifiers.pop()
+            try:
+                sample = await specialists.sample_species(
+                    q,
+                    identifier,
+                    roles["vision"],
+                    trace,
+                    llm,
+                    os.getenv("GAIA_VIDEO_DOWNLOAD") == "1",
+                )
+            except Exception as exc:
+                trace.append(
+                    {
+                        "action": "video_error",
+                        "video": identifier,
+                        "error": type(exc).__name__,
+                    }
+                )
+                raise ValueError(
+                    f"Keine auswertbaren Videobilder ({type(exc).__name__}). GAIA_DATA/{identifier}.mp4 und VISION_MODEL prüfen."
+                ) from exc
+            observed = max(sample["counts"])
+            peak = sample["counts"].index(observed)
+            coverage = {
+                "sample_count": len(sample["frames"]),
+                "sampled_frames": sample["frames"],
+                "available_at_1fps": sample["available_frames"],
+                "peak_frame": sample["frames"][peak],
+                "species": sample["species"][peak],
+                "counts": sample["counts"],
+            }
+            verdict = await infer(
+                "verifier",
+                "Check the requested species count against the observations. They are samples at most once per second in the first five minutes. Reject ambiguous labels, inadequate coverage or unsupported claims. A sample maximum is a lower bound, not proof of an exact total.",
+                {"question": q, "observations": coverage, "answer": observed},
+                Verdict,
+            )
+            trace.append(
+                {"action": "verify", "video": identifier, **verdict.model_dump()}
+            )
+            if verdict.supported and verdict.complete and observed > 0:
+                return str(observed)
+            raise ValueError("No verified answer from video samples")
+
     def context(s):
         return {
             "question": q,
@@ -207,14 +286,34 @@ async def graph(client, q, name, limit, trace, llm):
             "remaining": limit - s["steps"],
         }
 
+    async def finish_draft(d, facts):
+        facts = facts[-5:]
+        # No tool field here: the planner has already seen these observations.
+        answer = await infer(
+            "reasoning",
+            "Answer the supplied question using the evidence. Return only the requested value, name or phrase. Do not copy the question or add explanations. Return an empty string if evidence is insufficient.",
+            {"question": q, "evidence": facts},
+            ShortAnswer,
+        )
+        trace.append({"action": "compose", "citations": [f["id"] for f in facts]})
+        return d.model_copy(
+            update={
+                "tool": "",
+                "arguments_json": "",
+                "answer": answer.answer,
+                "citations": [f["id"] for f in facts],
+                "missing": [],
+            }
+        )
+
     async def plan(s):
         prev = s.get("decision")
         words = (
             q + " " + name + " " + (" ".join(prev.missing) if prev else "")
         ).lower()
         choices = ["web_search", "open_source", "calculate"]
-        if initial and initial[0]["source"] == "reverse_text":
-            choices = ["reverse_text", "calculate"]
+        if decoded:
+            choices = ["calculate"]
         elif re.search(
             r"reverse|backward|rückwärts",
             words + " " + (" ".join(prev.plan).lower() if prev else ""),
@@ -249,7 +348,7 @@ async def graph(client, q, name, limit, trace, llm):
                 for k in choices
                 if k not in ("web_search", "open_source", "youtube_transcript")
             ]
-        catalog = {k: tools[k].inputSchema for k in choices[:6]}
+        catalog = {k: tools[k].inputSchema for k in choices[:6] if k not in unavailable}
         role = "planner" if not s["facts"] else "reasoning"
         if not prev and os.getenv("ANALYZER_MODEL"):
             role = "analyzer"
@@ -269,26 +368,25 @@ async def graph(client, q, name, limit, trace, llm):
             ),
             Decision,
         )
+        if d.tool:
+            repaired = repair_arguments(d.arguments_json)
+            if repaired != d.arguments_json:
+                trace.append({"action": "repair_arguments", "tool": d.tool})
+                d = d.model_copy(update={"arguments_json": repaired})
         # Accept common model-generated path prefixes only for advertised tools.
         alias = re.fullmatch(r"/(?:tools?/)?([a-z_]+)", d.tool)
         if alias and alias[1] in catalog:
             trace.append({"action": "normalize_tool", "tool": alias[1]})
             d = d.model_copy(update={"tool": alias[1]})
         trace.append(dict(action="plan", **d.model_dump()))
-        if (
-            not d.tool
-            and not d.citations
-            and initial
-            and initial[0]["source"] == "reverse_text"
+        if decoded and (
+            d.tool in {"reverse_text", "/reverse_text", "/tool/reverse_text"}
+            or d.answer == q
         ):
+            d = await finish_draft(d, initial)
+        if not d.tool and not d.citations and decoded:
             d = d.model_copy(update={"citations": [1]})
-        if (
-            d.tool == "open_source"
-            and d.tool in catalog
-            and d.answer
-            and not d.missing
-            and d.citations
-        ):
+        if d.tool == "open_source" and d.tool in catalog and d.answer and d.citations:
             try:
                 requested = json.loads(d.arguments_json)
                 if isinstance(requested, dict) and requested.get("offset") == 0:
@@ -300,7 +398,12 @@ async def graph(client, q, name, limit, trace, llm):
                 and seen.get((d.tool, json.dumps(requested, sort_keys=True)))
                 in d.citations
             ):
-                d = d.model_copy(update={"tool": "", "arguments_json": ""})
+                evidence = [
+                    f
+                    for f in s["facts"]
+                    if f["id"] in d.citations and f["source"] != "web_search"
+                ]
+                d = await finish_draft(d, evidence)
         if d.tool == "web_search" and {"web_search", "open_source"} <= catalog.keys():
             try:
                 args = json.loads(d.arguments_json)
@@ -523,6 +626,15 @@ async def graph(client, q, name, limit, trace, llm):
                     ]
             result = await asyncio.wait_for(client.call_tool(d.tool, params), 90)
             data = result.data
+            if (
+                d.tool == "youtube_transcript"
+                and isinstance(data, dict)
+                and data.get("reason") == "transcripts_disabled"
+            ):
+                unavailable.add(d.tool)
+                raise ValueError(
+                    "Subtitles disabled. Use another source. Never infer visual events from captions."
+                )
             if (
                 not isinstance(data, dict)
                 or not data
