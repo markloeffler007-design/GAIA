@@ -205,10 +205,16 @@ def historical_order(order, candidates, seeds, question):
         return order
     year = requested_year(question)
     archive = next((i for i in order if archive_priority(candidates[i]["url"], year)), None)
-    if archive is None:
-        return order
     preferred = [i for i in order if candidates[i]["url"] in seeds]
-    return list(dict.fromkeys(preferred + [archive] + order))
+    if archive is not None:
+        preferred.append(archive)
+    if year:
+        # A live roster can lead directly to a historical capture.
+        roster = next((i for i in order if i not in preferred
+                       and roster_like(candidates[i]["url"], candidates[i].get("title", ""))), None)
+        if roster is not None:
+            preferred.append(roster)
+    return list(dict.fromkeys(preferred + order))
 
 
 def missing_number_query(question, page):

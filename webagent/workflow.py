@@ -190,11 +190,13 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate, ar
         if captures:
             first = next(i for i, hit in enumerate(candidates) if canonical(hit["url"]) == captures[0])
             order = [first] + [i for i in order if i != first]
-        trace.append({"action": "read_order", "urls": [candidates[i]["url"] for i in order[:min(2,budget)]]})
-        for i in order[:2]:
-            if budget <= 0:
-                break
-            url = candidates[i]["url"]
+        planned = [candidates[i] for i in order[:2]]
+        reads = []
+        trace.append({"action": "read_order", "urls": reads})
+        while budget > 0 and planned and len(reads) < 2:
+            hit = planned.pop(0)
+            url = hit["url"]
+            reads.append(url)
             key = canonical(url)
             visited.add(key)
             queue.pop(key, None)
@@ -232,7 +234,11 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate, ar
                     # A live roster describes today. Queue the closest archived capture.
                     captured = await archive(url, year, month)
                     if captured and snapshot_matches(snapshot_scope(captured), year, month) and canonical(captured) not in visited:
-                        queue[canonical(captured)] = {"url": captured, "title": "Archived " + candidates[i].get("title", "roster"), "queued_capture": True}
+                        capture = {"url": captured, "title": "Archived " + hit.get("title", "roster"),
+                                   "queued_capture": True}
+                        queue[canonical(captured)] = capture
+                        if budget > 0 and len(reads) < 2:
+                            planned.insert(0, capture)
                         event["archive_queued"] = captured
                 if year and adjacent_subject(q) and snap and not snapshot_matches(snap, year, month):
                     event["period_mismatch"] = scopes

@@ -139,3 +139,25 @@ def test_split_rows_with_distractors_and_conflicts():
     assert adjacent_surnames(Q, [source, other]) is None
     assert adjacent_surnames(Q, [dict(source, text=text.replace("18\n", "24\n"))]) is None
     assert adjacent_surnames(Q, [dict(source, period_context=["2026 roster"])]) is None
+
+
+@pytest.mark.asyncio
+async def test_capture_replaces_profile_on_last_step(tmp_path, monkeypatch):
+    monkeypatch.setenv("EMBED_MODEL", "")
+    profile = "https://example.org/player/42"
+    trace = []
+
+    class Results(Search):
+        async def __call__(self, query):
+            return [{"url": profile, "title": "Tamai pitcher"}, {"url": LIVE, "title": "Player List"}]
+
+    async def archive(url, year, month):
+        return SNAP
+
+    async def fetch(url, event):
+        return PAGES.get(url, "Individual profile")
+
+    answer = await research(Q, Results(), fetch, trace, "local", 3, tmp_path / "db", llm, archive)
+    assert [e["value"] for e in trace if e["action"] == "read"] == [LIVE, SNAP]
+    assert answer == "Yoshida, Uehara"
+    assert any(e.get("method") == "adjacent_rows" for e in trace)
