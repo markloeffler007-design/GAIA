@@ -351,7 +351,9 @@ def html_text(html, url, entry):
     soup = BeautifulSoup(html, "html.parser")
     for el in soup.select("script,style,nav,footer,noscript,form,aside"):
         el.decompose()
-    root = soup.select_one("article,main,#mw-content-text") or soup
+    root = soup.select_one("#mw-content-text") or soup.select_one("article,main") or soup
+    for menu in root.select("#p-lang, .mw-portlet-lang, .vector-language-sidebar, .mw-editsection"):
+        menu.decompose()
     if re.search(
         r"just a moment|checking your browser|dein browser wird geprüft|verify you are human|please wait while your request is being verified",
         root.get_text(" ", strip=True)[:300],

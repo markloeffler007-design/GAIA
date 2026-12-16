@@ -204,3 +204,43 @@ async def test_search_citation_requires_open_page(supported):
         "open_source",
     ]
     assert any(e["action"] == "verify" and e["citations"] == [2] for e in trace)
+
+
+@pytest.mark.asyncio
+async def test_long_page_measurement(monkeypatch):
+    from webagent.research import html_text
+
+    url = "https://en.wikipedia.org/wiki/Example"
+    html = '<main>313 languages<div id="mw-content-text">Article</div></main>'
+    assert "languages" not in html_text(html, url, {})
+
+    async def read(url, entry):
+        return "Language\n" * 900 + "Area\nTotal\n42,123 km²\n" + "Other\n" * 900
+
+    monkeypatch.setattr(tools, "read_text", read)
+    page = await tools.open_source(url, focus="What percentage of the total area?")
+    assert "42,123" in page["text"][:2400]
+
+
+@pytest.mark.asyncio
+async def test_repeat_advances_offset(monkeypatch):
+    async def read(url, entry):
+        return "Some text " * 900
+
+    monkeypatch.setattr(tools, "read_text", read)
+
+    async def model(model, prompt, data, schema):
+        if schema is Verdict:
+            return Verdict(supported=True, complete=True, feedback="")
+        return Decision(
+            plan=[],
+            missing=[],
+            tool="open_source" if len(data["facts"]) < 2 else "",
+            arguments_json='{"url":"https://en.wikipedia.org/wiki/Example","offset":0}',
+            answer="Example",
+            citations=[2],
+        )
+
+    trace = []
+    assert await solve("Read example", trace, llm=model) == "Example"
+    assert [e["offset"] for e in trace if e["action"] == "continue_read"] == [2000]

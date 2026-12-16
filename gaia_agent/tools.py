@@ -1,6 +1,7 @@
 """Local MCP registry. Media, chess and document adapters adapted from GAIA_MCP_Tools."""
 
 import base64
+from webagent.research import passage
 import math
 import os
 import re
@@ -40,12 +41,34 @@ def local(name):
 
 
 @app.tool()
-async def open_source(url: str, offset: int = 0) -> dict:
+async def open_source(url: str, offset: int = 0, focus: str = "") -> dict:
     """Read a public HTML or PDF source, by character offset."""
     if offset < 0 or not usable_url(url):
         raise ValueError("Invalid source")
     text = await read_text(url, {})
-    return {"url": url, "text": text[offset : offset + 4000], "length": len(text)}
+    excerpt = text[offset : offset + 4000]
+    if focus and not offset:
+        excerpt = passage(text, focus)
+        # Keep labeled measurements from tables even on long, link-heavy pages.
+        terms = set(re.findall(r"\w{4,}", focus.casefold()))
+        if terms and re.search(
+            r"percent|ratio|area|distance|population|how many", focus, re.I
+        ):
+            lines = text.splitlines()
+            matches = []
+            for i, line in enumerate(lines):
+                if len(line) > 180 or not terms.intersection(
+                    re.findall(r"\w{4,}", line.casefold())
+                ):
+                    continue
+                section = " ".join(lines[i : i + 6])[:260]
+                if re.search(r"\d", section):
+                    matches.append(section)
+                if len(matches) == 3:
+                    break
+            if matches:
+                excerpt = "\n".join(matches) + "\n[…]\n" + excerpt
+    return {"url": url, "text": excerpt, "length": len(text)}
 
 
 def clip(v, a, b):

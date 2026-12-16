@@ -286,14 +286,31 @@ async def graph(client, q, name, limit, trace, llm):
                 raise ValueError("Invalid call")
             if d.tool in FILES and (not name or args.get("name") != name):
                 raise ValueError("File scope")
+            if d.tool == "open_source" and args.get("offset") == 0:
+                args.pop("offset")
             key = (d.tool, json.dumps(args, sort_keys=True))
+            if d.tool == "open_source" and seen.get(key):
+                previous = s["facts"][seen[key] - 1]
+                length = previous.get("length", 0)
+                offset = args.get("offset", 0)
+                while key in seen and offset + 2000 < length:
+                    offset += 2000
+                    args["offset"] = offset
+                    key = (d.tool, json.dumps(args, sort_keys=True))
+                if key not in seen:
+                    trace.append(dict(action="continue_read", offset=offset))
             if key in seen:
                 event.update(duplicate=True, cached=bool(seen[key]))
                 raise ValueError(
                     f"Duplicate action. Reuse fact {seen[key]} or change strategy"
                 )
             seen[key] = None
-            result = await asyncio.wait_for(client.call_tool(d.tool, args), 90)
+            params = args
+            if d.tool == "open_source" and "focus" in tools[d.tool].inputSchema.get(
+                "properties", {}
+            ):
+                params = {"focus": q, **args}
+            result = await asyncio.wait_for(client.call_tool(d.tool, params), 90)
             data = result.data
             if (
                 not isinstance(data, dict)
@@ -319,6 +336,9 @@ async def graph(client, q, name, limit, trace, llm):
                 ]
             if d.tool == "open_source" and not data.get("text", "").strip():
                 raise ValueError("Empty source")
+            if d.tool == "open_source":
+                fact["length"] = data.get("length", 0)
+                fact["text"] = data["text"][:2400]
             seen[key] = fact["id"]
             event.update(success=True, evidence=fact)
             return {"facts": s["facts"] + [fact], "feedback": "", "stalls": 0}
