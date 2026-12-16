@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+from collections import Counter
 from typing import TypedDict
 
 import httpx
@@ -19,7 +20,7 @@ from webagent.gaia import clean
 from webagent.processing import format_answer
 from webagent.workflow import SAFE, Verdict
 
-from .calculation import source_for_calculation
+from .calculation import source_for_calculation, validate_calculation
 from .memory import recall, schedule
 from .tools import app, local
 
@@ -48,6 +49,18 @@ class State(TypedDict, total=False):
 
 BUDGET = {"direct": 5, "planned": 20, "deep": 60}
 FILES = {"table_query", "pdf_find", "sheet_read", "transcribe_file", "video_frame"}
+
+
+def mirrored_sentence(text):
+    """Recognize reversed prose only when several function words agree."""
+    common = set(
+        "the a of to and in is what which who was with that this are you please der die das ist wie und von mit was".split()
+    )
+
+    def score(value):
+        return len(common.intersection(re.findall(r"\b\w+\b", value.casefold())))
+
+    return score(text[::-1]) >= max(3, score(text) + 3)
 
 
 def mode_for(q, name):
@@ -88,8 +101,26 @@ async def solve(q, trace, name="", mode="auto", llm=generate):
     )
     trace.append({"action": "analyze", "mode": mode, "budget": limit})
     if not name and re.fullmatch(r"[ .0-9()+*/-]+", q):
-        async with Client(app) as c:
-            value = (await c.call_tool("calculate", {"expression": q})).data["result"]
+        try:
+            validate_calculation({"expression": q})
+            async with Client(app) as c:
+                value = (await c.call_tool("calculate", {"expression": q})).data[
+                    "result"
+                ]
+        except Exception as exc:
+            trace.append(
+                dict(
+                    action="tool",
+                    tool="calculate",
+                    success=False,
+                    error=type(exc).__name__,
+                    detail=str(exc)
+                    if isinstance(exc, ValueError)
+                    else type(exc).__name__,
+                )
+            )
+            raise
+        else:
             trace.append(
                 {
                     "action": "tool",
@@ -111,10 +142,14 @@ async def solve(q, trace, name="", mode="auto", llm=generate):
 async def graph(client, q, name, limit, trace, llm):
     seen = {}
     leads = {}
+    automatic_reads = Counter()
     roles = models()
     tools = {t.name: t for t in await client.list_tools()}
     images = []
     initial = []
+    if not name and mirrored_sentence(q):
+        initial.append({"id": 1, "source": "reverse_text", "text": q[::-1]})
+        trace.append({"action": "reverse_text", "id": 1})
     if name:
         p = local(name)
         ext = p.suffix.lower()
@@ -178,6 +213,13 @@ async def graph(client, q, name, limit, trace, llm):
             q + " " + name + " " + (" ".join(prev.missing) if prev else "")
         ).lower()
         choices = ["web_search", "open_source", "calculate"]
+        if initial and initial[0]["source"] == "reverse_text":
+            choices = ["reverse_text", "calculate"]
+        elif re.search(
+            r"reverse|backward|rückwärts",
+            words + " " + (" ".join(prev.plan).lower() if prev else ""),
+        ):
+            choices.insert(0, "reverse_text")
         for pattern, key in [
             ("youtube|youtu.be", "youtube_transcript"),
             ("chess|fen", "board_fen"),
@@ -217,7 +259,8 @@ async def graph(client, q, name, limit, trace, llm):
             role = "extraction"
         d = await infer(
             role,
-            "Update ordered subtasks and missing facts. Include dependencies as [prerequisite,dependent] pairs of one-based plan indices. Follow the previous execution order when still applicable. Choose one listed tool with JSON object encoded in arguments_json, or leave tool empty and give only final answer with fact IDs. Open search leads before citing. Never send private file contents to search. Never repeat a search. Use open_source for leads. Search separately for each missing value. Use calculate for arithmetic and cite the input pages and calculation. Leave tool empty when answering. Change strategy on failure.",
+            "Use exact tool names without slashes. If fact 1 is the reversed input sentence, use its decoded wording as the question, retain all safety rules and return only the requested answer. For counts, cite the source listing the items. A numeric literal alone is not evidence. "
+            "Update ordered subtasks and missing facts. Include dependencies as [prerequisite,dependent] pairs of one-based plan indices. Follow the previous execution order when still applicable. Choose one listed tool with JSON object encoded in arguments_json, or leave tool empty and give only final answer with fact IDs. Open search leads before citing. Never send private file contents to search. Never repeat a search. Use open_source for leads. Search separately for each missing value. Use calculate with decimal numbers, parentheses and + - * / only. Omit units, thousands separators, variables and percent signs. Cite the input pages and calculation. Leave tool empty when answering. Change strategy on failure.",
             dict(
                 **context(s),
                 tools=catalog,
@@ -226,7 +269,38 @@ async def graph(client, q, name, limit, trace, llm):
             ),
             Decision,
         )
+        # Accept common model-generated path prefixes only for advertised tools.
+        alias = re.fullmatch(r"/(?:tools?/)?([a-z_]+)", d.tool)
+        if alias and alias[1] in catalog:
+            trace.append({"action": "normalize_tool", "tool": alias[1]})
+            d = d.model_copy(update={"tool": alias[1]})
         trace.append(dict(action="plan", **d.model_dump()))
+        if (
+            not d.tool
+            and not d.citations
+            and initial
+            and initial[0]["source"] == "reverse_text"
+        ):
+            d = d.model_copy(update={"citations": [1]})
+        if (
+            d.tool == "open_source"
+            and d.tool in catalog
+            and d.answer
+            and not d.missing
+            and d.citations
+        ):
+            try:
+                requested = json.loads(d.arguments_json)
+                if isinstance(requested, dict) and requested.get("offset") == 0:
+                    requested.pop("offset")
+            except ValueError:
+                requested = None
+            if (
+                isinstance(requested, dict)
+                and seen.get((d.tool, json.dumps(requested, sort_keys=True)))
+                in d.citations
+            ):
+                d = d.model_copy(update={"tool": "", "arguments_json": ""})
         if d.tool == "web_search" and {"web_search", "open_source"} <= catalog.keys():
             try:
                 args = json.loads(d.arguments_json)
@@ -305,15 +379,20 @@ async def graph(client, q, name, limit, trace, llm):
             if not d.tool:
                 d = d.model_copy(update={"citations": list(dict.fromkeys(citations))})
         try:
-            order = schedule(d.plan, d.dependencies)
             if d.tool and d.tool not in catalog:
                 raise ValueError("Select an available tool")
+            order = schedule(d.plan, d.dependencies)
         except ValueError:
+            reason = (
+                "Choose exactly one of " + ", ".join(catalog) + " or leave tool empty."
+                if d.tool and d.tool not in catalog
+                else "Invalid or cyclic dependencies. Revise plan."
+            )
             return dict(
                 order=[],
                 decision=d,
                 steps=s["steps"] + 1,
-                feedback="Invalid tool or cyclic dependencies. Revise plan.",
+                feedback=reason,
                 stalls=s["stalls"] + 1,
                 invalid=True,
             )
@@ -393,6 +472,12 @@ async def graph(client, q, name, limit, trace, llm):
                 args.pop("offset")
             key = (d.tool, json.dumps(args, sort_keys=True))
             if d.tool == "open_source" and seen.get(key):
+                url = args["url"]
+                if automatic_reads[url] >= 2:
+                    event.update(duplicate=True, cached=True)
+                    raise ValueError(
+                        "Repeated read limit. Cite existing facts, search a different source or specify a new offset."
+                    )
                 previous = s["facts"][seen[key] - 1]
                 length = previous.get("length", 0)
                 offset = args.get("offset", 0)
@@ -401,6 +486,7 @@ async def graph(client, q, name, limit, trace, llm):
                     args["offset"] = offset
                     key = (d.tool, json.dumps(args, sort_keys=True))
                 if key not in seen:
+                    automatic_reads[url] += 1
                     trace.append(dict(action="continue_read", offset=offset))
             if key in seen:
                 event.update(duplicate=True, cached=bool(seen[key]))
@@ -412,10 +498,16 @@ async def graph(client, q, name, limit, trace, llm):
                             update={"citations": [*d.citations, seen[key]]}
                         )
                     }
+                if seen[key] is None:
+                    raise ValueError(
+                        "Already failed. Correct the arguments or choose a different tool."
+                    )
                 raise ValueError(
                     f"Duplicate action. Reuse fact {seen[key]} or change strategy"
                 )
             seen[key] = None
+            if d.tool == "calculate":
+                validate_calculation(args)
             params = args
             if d.tool == "open_source" and "focus" in tools[d.tool].inputSchema.get(
                 "properties", {}
@@ -477,13 +569,11 @@ async def graph(client, q, name, limit, trace, llm):
                 "pending": pending,
             }
         except Exception as exc:
-            event.update(error=type(exc).__name__)
-            return {
-                "stalls": s["stalls"] + 1,
-                "feedback": str(exc)[:160]
-                if isinstance(exc, ValueError)
-                else type(exc).__name__,
-            }
+            detail = (
+                str(exc)[:160] if isinstance(exc, ValueError) else type(exc).__name__
+            )
+            event.update(error=type(exc).__name__, detail=detail)
+            return {"stalls": s["stalls"] + 1, "feedback": detail}
         finally:
             trace.append(
                 dict(**event, duration_ms=round((time.monotonic() - start) * 1000))
@@ -505,6 +595,10 @@ async def graph(client, q, name, limit, trace, llm):
                 )
             ):
                 raise ValueError("Missing or invalid primary evidence")
+            if leads and cited and all(f["source"] == "calculate" for f in cited):
+                raise ValueError(
+                    "Cite the opened sources for the inputs, not just the calculator."
+                )
             v = await infer(
                 "verifier",
                 "Independently verify arithmetic, evidence, coverage and exact requested format. Check operands, units and rounding. A calculation proves arithmetic only. Reject unsupported external claims.",
@@ -547,5 +641,14 @@ async def graph(client, q, name, limit, trace, llm):
         {"facts": initial, "steps": 0, "stalls": 0}, {"recursion_limit": limit * 3 + 3}
     )
     if not result.get("answer"):
-        raise ValueError("No verified answer")
+        reason = "step_limit" if result["steps"] >= limit else "no_progress"
+        trace.append(
+            dict(
+                action="stop",
+                reason=reason,
+                steps=result["steps"],
+                stalls=result["stalls"],
+            )
+        )
+        raise ValueError(f"No verified answer ({reason})")
     return result["answer"]

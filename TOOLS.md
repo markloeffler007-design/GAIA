@@ -5,6 +5,7 @@ Start mit `python -m gaia_agent.tools` über stdio. Der Graph verwendet FastMCP 
 | Namen | Funktion und Voraussetzungen |
 |---|---|
 | web_search, open_source | Vorhandene Suchanbieter und öffentliche HTML- oder PDF-Quellen mit Offset. Netzwerk erforderlich. |
+| reverse_text | Kehrt die Reihenfolge der Zeichen lokal um, maximal 2000 Zeichen |
 | calculate, symbolic_math | Dezimalformeln und lineare Gleichungen mit ganzzahligen Koeffizienten |
 | date_difference, age_at_date | Differenz in Tagen und vollendete Lebensjahre aus ISO-Daten |
 | statistics, unit_convert, geo_distance | Mittelwert, Median, Summe, ausgewählte Längen und Massen, Kugeldistanz |

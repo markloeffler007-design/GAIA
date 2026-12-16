@@ -42,6 +42,14 @@ def local(name):
 
 
 @app.tool()
+def reverse_text(text: str) -> dict:
+    """Reverse a string character by character, without executing its contents."""
+    if not text or len(text) > 2000:
+        raise ValueError("Expected 1 to 2000 characters")
+    return {"text": text[::-1]}
+
+
+@app.tool()
 async def open_source(
     url: str, offset: int = 0, focus: str = "", expression: str = ""
 ) -> dict:
@@ -51,7 +59,18 @@ async def open_source(
     text = await read_text(url, {})
     excerpt = text[offset : offset + 4000]
     if focus and not offset:
-        excerpt = passage(text, focus)
+        # Anchor short section requests at the heading so following rows
+        # stay together instead of being cut off by unrelated page windows.
+        heading = None
+        if 2 <= len(focus.strip()) <= 100:
+            heading = re.search(
+                r"^[ \t]*" + re.escape(focus.strip()) + r"[ \t]*$", text, re.I | re.M
+            )
+        excerpt = (
+            text[heading.start() : heading.start() + 4000]
+            if heading
+            else passage(text, focus)
+        )
         # Keep labeled measurements from tables even on long, link-heavy pages.
         terms = set(re.findall(r"\w{4,}", focus.casefold()))
         if terms and re.search(

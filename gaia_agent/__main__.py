@@ -11,7 +11,7 @@ from pathlib import Path
 import httpx
 from fastmcp import Client
 
-from .benchmark import evaluate, execute, folder, load, prepare
+from .benchmark import diagnose, evaluate, execute, folder, load, prepare
 from .core import BUDGET, models, solve
 from .tools import app
 
@@ -28,6 +28,7 @@ async def main():
         "benchmark",
         "resume",
         "evaluate",
+        "diagnose",
         "compare",
     ):
         p = sub.add_parser(cmd)
@@ -45,7 +46,7 @@ async def main():
             p.add_argument("--limit", type=int)
             p.add_argument("--jobs", type=int, choices=range(1, 9), default=1)
             p.add_argument("--run-id", default=uuid.uuid4().hex[:12])
-        if cmd in ("resume", "evaluate"):
+        if cmd in ("resume", "evaluate", "diagnose"):
             p.add_argument("--run-id", required=True)
         if cmd == "evaluate":
             p.add_argument("--gold")
@@ -69,6 +70,10 @@ async def main():
         )
         print(json.dumps(result))
         return int(result["termination"].get("ok", 0) != result["tasks"])
+    if a.cmd == "diagnose":
+        return print(
+            json.dumps(diagnose(folder(a.run_id)), indent=2, ensure_ascii=False)
+        )
     if a.cmd == "evaluate":
         return print(json.dumps(evaluate(folder(a.run_id), a.gold)))
     if a.cmd == "compare":

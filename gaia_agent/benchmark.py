@@ -1,9 +1,12 @@
 import asyncio
 import json
 import math
+import os
 import platform
 import re
 import statistics
+import sys
+import tempfile
 import time
 from collections import Counter
 from pathlib import Path
@@ -12,6 +15,7 @@ import httpx
 
 from webagent.gaia import API
 
+from .calculation import validate_calculation
 from .core import models, solve
 
 
@@ -41,6 +45,60 @@ def records(root):
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf8").splitlines()]
+
+
+async def ensure_course_file(http, task):
+    """Fetch missing public attachments from the course API only."""
+    name, task_id = task["file_name"], task["task_id"]
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+[.][a-zA-Z0-9]+", name) or not re.fullmatch(
+        r"[a-zA-Z0-9_-]+", task_id
+    ):
+        raise ValueError("Invalid course attachment name or identifier")
+    root = Path(os.getenv("GAIA_DATA", "gaia-files")).resolve()
+    target = root / name
+    if target.is_symlink() or target.resolve().parent != root:
+        raise ValueError("Invalid course attachment path")
+    if target.is_file():
+        return "local"
+    if target.suffix.lower() not in {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".txt",
+        ".csv",
+        ".py",
+        ".json",
+        ".md",
+        ".pdf",
+        ".xlsx",
+        ".mp3",
+        ".wav",
+        ".webm",
+        ".mp4",
+    }:
+        raise ValueError("Unsupported attachment type")
+    root.mkdir(exist_ok=True, parents=True)
+    async with http.stream(
+        "GET", API + "/files/" + task_id, follow_redirects=False
+    ) as response:
+        response.raise_for_status()
+        if "text/html" in response.headers.get("content-type", "").lower():
+            raise ValueError("Unexpected HTML instead of attachment")
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            part = Path(tmp) / "attachment"
+            with part.open("wb") as stream:
+                async for chunk in response.aiter_bytes(65536):
+                    if stream.tell() + len(chunk) > 25_000_000:
+                        raise ValueError("Course attachment too large")
+                    stream.write(chunk)
+                if not stream.tell():
+                    raise ValueError("Empty course attachment")
+            try:
+                os.link(part, target)
+            except FileExistsError:
+                if target.is_symlink() or not target.is_file():
+                    raise
+    return "course"
 
 
 async def prepare(a):
@@ -77,6 +135,7 @@ async def prepare(a):
         {
             "tasks": tasks,
             "mode": a.mode,
+            "course_files": not a.dataset,
             "models": models(),
             "python": platform.python_version(),
             "split": a.split or ("local" if a.dataset else "course"),
@@ -93,20 +152,28 @@ async def execute(root):
     done = {r["task_id"] for r in records(root) if r["status"] == "ok"}
     gate = asyncio.Semaphore(cfg["jobs"])
 
-    async def one(t):
+    async def one(index, t):
         k = t["task_id"]
         if k in done:
             return
         async with gate:
+            label = f"[{index}/{len(cfg['tasks'])}] {k}"
+            print(label, "start", file=sys.stderr, flush=True)
             trace = []
             row = {"task_id": k, "level": t["level"]}
             start = time.monotonic()
             try:
+                if t["file_name"] and cfg.get("course_files"):
+                    async with httpx.AsyncClient(timeout=30) as http:
+                        source = await asyncio.wait_for(ensure_course_file(http, t), 90)
+                    trace.append({"action": "attachment", "source": source})
                 answer = await asyncio.wait_for(
                     solve(t["question"], trace, t["file_name"], cfg["mode"]), 1800
                 )
                 row.update(status="ok", answer=answer)
             except Exception as exc:
+                if isinstance(exc, httpx.HTTPStatusError):
+                    row["http_status"] = exc.response.status_code
                 row.update(
                     status="timeout" if isinstance(exc, TimeoutError) else "error",
                     error=type(exc).__name__,
@@ -127,7 +194,11 @@ async def execute(root):
                 dict(**row, seconds=time.monotonic() - start, counts=counts),
             )
 
-    await asyncio.gather(*(one(t) for t in cfg["tasks"]))
+            print(
+                label, row["status"], row.get("error", ""), file=sys.stderr, flush=True
+            )
+
+    await asyncio.gather(*(one(i, t) for i, t in enumerate(cfg["tasks"], 1)))
     return evaluate(root)
 
 
@@ -187,3 +258,70 @@ def evaluate(root, gold=None):
         encoding="utf8",
     )
     return m
+
+
+def diagnose(root):
+    """Summarize the last recorded attempt without printing answers or calling models."""
+    latest = {row["task_id"]: row for row in records(root)}
+    if not latest:
+        raise ValueError("No completed tasks")
+    summaries = {
+        k: {"task_id": k, "status": row["status"], "error": row.get("error")}
+        for k, row in latest.items()
+    }
+    path = root / "events.jsonl"
+    if not path.exists():
+        return list(summaries.values())
+    last_plan = {}
+    with path.open(encoding="utf8") as events:
+        for line in events:
+            record = json.loads(line)
+            k = record["task_id"]
+            if k not in latest:
+                continue
+            e = record["event"]
+            action = e["action"]
+            if action == "analyze":
+                last_plan.pop(k, None)
+                summaries[k] = {
+                    "task_id": k,
+                    "status": latest[k]["status"],
+                    "error": latest[k].get("error"),
+                    "budget": e.get("budget"),
+                    "plans": 0,
+                    "continued_reads": 0,
+                    "checks": 0,
+                    "failures": [],
+                }
+            item = summaries[k]
+            if "plans" not in item:
+                continue
+            if action == "replan" and e.get("reason", "").startswith(
+                "Invalid tool or cyclic dependencies"
+            ):
+                item["rejected_tool"] = last_plan.get(k, {}).get("tool")
+            if action == "plan":
+                last_plan[k] = e
+                item["plans"] += 1
+            elif action == "continue_read":
+                item["continued_reads"] += 1
+            elif action == "verify":
+                item["checks"] += 1
+                item["verified"] = e.get("supported") and e.get("complete")
+            elif action == "stop":
+                item["stop"] = e["reason"]
+            elif action == "tool":
+                item["last_tool"] = e["tool"]
+                if not e["success"]:
+                    failure = {"tool": e["tool"], "error": e.get("error")}
+                    plan = last_plan.get(k, {})
+                    if e["tool"] == "calculate" and plan.get("tool") == "calculate":
+                        try:
+                            validate_calculation(json.loads(plan["arguments_json"]))
+                        except (ValueError, TypeError, KeyError) as exc:
+                            failure["validation"] = str(exc)[:160]
+                    item["failures"].append(failure)
+    for k, row in latest.items():
+        if "http_status" in row:
+            summaries[k]["http_status"] = row["http_status"]
+    return list(summaries.values())

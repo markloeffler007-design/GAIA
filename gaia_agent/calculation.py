@@ -3,7 +3,7 @@
 import re
 from decimal import Decimal, InvalidOperation
 
-from webagent.calculator import NUMBER, number
+from webagent.calculator import NUMBER, evaluate, number
 
 
 def operands(expression: str) -> set[Decimal]:
@@ -73,3 +73,20 @@ def source_for_calculation(hits, facts, expression, shared):
                 return ids, []
     ranked = sorted(hits, key=lambda url: (-len(hints[url] & missing), url in shared))
     return [], ranked
+
+
+def validate_calculation(args):
+    """Reuse the bounded local parser to diagnose a call without logging model input."""
+    if (
+        not isinstance(args, dict)
+        or set(args) != {"expression"}
+        or not isinstance(args["expression"], str)
+    ):
+        raise ValueError(
+            'Expected {"expression":"(12 / 48) * 100"}. Supply only the expression string.'
+        )
+    if not args["expression"].strip():
+        raise ValueError(
+            "Empty expression. Use reverse_text for text reversal. Only calculate numeric formulas."
+        )
+    evaluate(args["expression"])

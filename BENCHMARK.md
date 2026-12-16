@@ -6,6 +6,7 @@ PowerShell im Projektordner nach Installation laut README. Jede Kennung ist einm
 $py = ".\.venv\Scripts\python.exe"
 & $py -m gaia_agent benchmark --dataset examples/smoke.json --split synthetic --level 1 --run-id demo
 & $py -m gaia_agent resume --run-id demo
+& $py -m gaia_agent diagnose --run-id demo
 & $py -m gaia_agent evaluate --run-id demo --gold examples/smoke-gold.json
 & $py -m gaia_agent benchmark --dataset examples/smoke.json --split synthetic --run-id demo2 --mode planned
 & $py -m gaia_agent compare --runs demo demo2
@@ -20,3 +21,9 @@ $py = ".\.venv\Scripts\python.exe"
 Ohne dataset kommt die Aufgabenliste von der Kurs-API. TASK_ID ersetzen. Für lokale Daten ein JSON-Array mit task_id, Question oder question, optional Level und file_name verwenden. Anhänge unter GAIA_DATA bereitlegen. Level-Filter benötigen Metadaten. Nach der Filterung gelten nullbasierter start, exklusives end und limit. jobs erlaubt 1 bis 8 parallele Aufgaben. Für einen kontrollierten Vergleich bei 1 bleiben. Referenzen außerhalb des Datenordners halten. Einen unabhängigen Split vorab abtrennen und erst nach Festlegung der Parameter auswerten.
 
 config.json hält erlaubte Aufgabenfelder, Split, Python, Modelle und Modus fest. events.jsonl enthält die Traces, results.jsonl alle Versuche. resume wiederholt nur fehlgeschlagene oder unterbrochene Aufgaben mit identischen Modellnamen. metrics.json und summary.md beziehen Laufzeiten auf den letzten Versuch, Zähler auf alle Versuche. Nur evaluate mit gold liest das separate JSON-Objekt aus ID und Referenz. Die lokale Wertung vergleicht getrimmte Zeichenketten exakt. Fehler zählen als falsch. Pass@1 nutzt den ersten Versuch. Ohne Gold werden keine Scores berechnet. Nach resume erneut auswerten. compare zeigt gespeicherte Metriken nebeneinander. Keine offizielle GAIA-Wertung, keine automatische Einreichung.
+
+## Kursanhänge und Diagnose
+
+Neue Aufrufe ohne `--dataset` speichern `course_files=true`. Der Runner verwendet zuerst Dateien aus dem dedizierten Ordner GAIA_DATA (Standard gaia-files). Fehlende Dateien versucht er über die öffentliche Kurs-API zu laden. Er akzeptiert nur unterstützte Dateitypen bis 25 MB und folgt keinen Weiterleitungen. Bei HTTP-Fehlern die Datei aus einer autorisierten Quelle unter dem Originalnamen ablegen und resume verwenden. Lokale Datensätze sowie alte Läufe ohne course_files bleiben beim lokalen Dateizugriff.
+
+`python -m gaia_agent diagnose --run-id demo` liest vorhandene Ergebnisse und Ereignisse ohne Modellaufrufe und ohne Antworten auszugeben. Die Anzeige enthält nur den letzten Versuch je Aufgabe. Bei älteren Protokollen prüft sie abgelehnte Rechenausdrücke erneut mit dem lokalen Parser. Fehlende Ereignisse lassen sich nicht rekonstruieren. Neue Läufe melden Start und Ende jeder Aufgabe auf stderr. Das Ende wegen Schrittlimit oder Stillstand ist als stop-Ereignis erkennbar. Ein fehlgeschlagener Werkzeugaufruf kann durch Neuplanung korrigiert werden.
