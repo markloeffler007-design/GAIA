@@ -228,3 +228,38 @@ def missing_number_query(question, page):
     if "japan" in page[:1200].lower():
         return f'{team} {year} 選手名鑑 背番号 投手'
     return f'"{team}" {year} "uniform number" roster'
+
+
+def adjacent_surnames(question, evidence):
+    """Derive a draft only from unambiguous surname-first numbered lists."""
+    subject = adjacent_subject(question)
+    if not subject or not re.search(r"\b(?:last names|surnames) only\b", question, re.I):
+        return None
+    target = sorted(normalized(subject).split())
+    candidates = {}
+    pattern = re.compile(
+        r"^(\d{1,3})(?:[ \t]+|\n)([^\W\d_]+)\n([^,\n|]+),[ \t]*([^,\n|]+)$", re.M
+    )
+    for source in evidence:
+        rows = {}
+        for match in pattern.finditer(source["text"]):
+            number, role, surname, given = match.groups()
+            if role.casefold() + "s" not in question.casefold().split():
+                continue
+            rows.setdefault(int(number), set()).add((role.casefold(), surname.strip(), given.strip()))
+        for number, owners in rows.items():
+            if len(owners) != 1:
+                continue
+            role, surname, given = next(iter(owners))
+            if sorted(normalized(surname + " " + given).split()) != target:
+                continue
+            neighbors = [rows.get(n, set()) for n in (number - 1, number + 1)]
+            if any(len(group) != 1 for group in neighbors):
+                continue
+            pair = [next(iter(group)) for group in neighbors]
+            if any(row[0] != role for row in pair):
+                continue
+            answer = ", ".join(row[1] for row in pair)
+            if not check_rows(question, answer, [source]):
+                candidates[answer] = source["id"]
+    return next(iter(candidates.items())) if len(candidates) == 1 else None

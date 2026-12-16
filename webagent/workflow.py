@@ -10,7 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import Field
 
 from .agent import Schema, generate
-from .rowcheck import (adjacent_subject, archive_priority, check_rows, historical_order, lookup_snapshot,
+from .rowcheck import (adjacent_subject, adjacent_surnames, archive_priority, check_rows, historical_order, lookup_snapshot,
                        missing_number_query, numbered_rows, requested_month, requested_year, scope_lines,
                        snapshot_matches, snapshot_scope, table_header)
 from .hybrid import Ranker, windows
@@ -269,6 +269,12 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate, ar
                              f"Find a dated source for {requested_year(q)} showing the requested rows."),
                 )
             }
+        derived = adjacent_surnames(q, s.get("evidence", []))
+        if derived:
+            value, source_id = derived
+            draft = Draft(answer=value, sources=[source_id], missing="")
+            trace.append({"action": "draft", "method": "adjacent_rows", **draft.model_dump()})
+            return {"draft": draft}
         draft = await predict(
             planner,
             "Solve the original question using only supplied evidence or self-contained reasoning. "

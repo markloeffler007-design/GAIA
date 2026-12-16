@@ -127,3 +127,15 @@ async def test_pipeline_refuses_current_roster_without_capture(tmp_path, monkeyp
 
     with pytest.raises(ValueError, match="Keine bestätigte"):
         await research(Q, Search(), read, [], "local", 6, tmp_path / "db", llm, none)
+
+
+def test_split_rows_with_distractors_and_conflicts():
+    from webagent.rowcheck import adjacent_surnames
+
+    text = "13\nPitcher\nNabatame, Tsubasa\n" + PAGES[SNAP].replace(" Pitcher", "\nPitcher")
+    source = {"id": 7, "url": SNAP, "text": text, "period_context": [snapshot_scope(SNAP)]}
+    assert adjacent_surnames(Q, [source]) == ("Yoshida, Uehara", 7)
+    other = dict(source, id=8, text=text.replace("Yoshida", "Other"))
+    assert adjacent_surnames(Q, [source, other]) is None
+    assert adjacent_surnames(Q, [dict(source, text=text.replace("18\n", "24\n"))]) is None
+    assert adjacent_surnames(Q, [dict(source, period_context=["2026 roster"])]) is None
