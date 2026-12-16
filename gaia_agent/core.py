@@ -179,7 +179,7 @@ async def graph(client, q, name, limit, trace, llm):
             ("youtube|youtu.be", "youtube_transcript"),
             ("chess|fen", "board_fen"),
             ("chess|fen", "chess_best_move"),
-            ("age|born", "age_at_date"),
+            (r"\b(age|born)\b", "age_at_date"),
             ("date|days", "date_difference"),
             ("convert|miles", "unit_convert"),
             ("distance", "geo_distance"),
@@ -214,7 +214,7 @@ async def graph(client, q, name, limit, trace, llm):
             role = "extraction"
         d = await infer(
             role,
-            "Update ordered subtasks and missing facts. Include dependencies as [prerequisite,dependent] pairs of one-based plan indices. Follow the previous execution order when still applicable. Choose one listed tool with JSON object encoded in arguments_json, or leave tool empty and give only final answer with fact IDs. Open search leads before citing. Never send private file contents to search. Change strategy on failure.",
+            "Update ordered subtasks and missing facts. Include dependencies as [prerequisite,dependent] pairs of one-based plan indices. Follow the previous execution order when still applicable. Choose one listed tool with JSON object encoded in arguments_json, or leave tool empty and give only final answer with fact IDs. Open search leads before citing. Never send private file contents to search. Never repeat a search. Use open_source for leads. Search separately for each missing value. Use calculate for arithmetic and cite the input pages and calculation. Leave tool empty when answering. Change strategy on failure.",
             dict(
                 **context(s),
                 tools=catalog,
@@ -224,6 +224,50 @@ async def graph(client, q, name, limit, trace, llm):
             Decision,
         )
         trace.append(dict(action="plan", **d.model_dump()))
+        if d.tool == "web_search" and {"web_search", "open_source"} <= catalog.keys():
+            try:
+                args = json.loads(d.arguments_json)
+            except ValueError:
+                args = None
+            if isinstance(args, dict) and isinstance(args.get("query"), str):
+                query = " ".join(args["query"].split()).casefold()
+                prior = next(
+                    (
+                        f
+                        for f in reversed(s["facts"])
+                        if f["source"] == "web_search"
+                        and " ".join(f["arguments"]["query"].split()).casefold()
+                        == query
+                    ),
+                    None,
+                )
+                if prior:
+                    ref = prior["id"]
+                    # Never repeat a successful search just because the planner
+                    # emitted another tool call alongside its proposed answer.
+                    for url in leads.get(ref, []):
+                        payload = json.dumps({"url": url})
+                        if ("open_source", payload) not in seen:
+                            trace.append(
+                                dict(
+                                    action="resolve_search",
+                                    search_id=ref,
+                                    url=url,
+                                    reason="repeat",
+                                )
+                            )
+                            d = d.model_copy(
+                                update={
+                                    "tool": "open_source",
+                                    "arguments_json": payload,
+                                    "answer": "",
+                                    "citations": [],
+                                }
+                            )
+                            break
+                    else:
+                        if d.answer and d.citations:
+                            d = d.model_copy(update={"tool": "", "arguments_json": ""})
         if not d.tool and "open_source" in catalog:
             # Search snippets are leads only. Resolve stale search IDs to pages
             # actually read from that search, even if the planner repeats itself.
@@ -233,17 +277,13 @@ async def graph(client, q, name, limit, trace, llm):
                 if not urls:
                     citations.append(ref)
                     continue
-                page = next(
-                    (
-                        f
-                        for f in reversed(s["facts"])
-                        if f["source"] == "open_source"
-                        and f["arguments"]["url"] in urls
-                    ),
-                    None,
-                )
-                if page:
-                    citations.append(page["id"])
+                pages = [
+                    f["id"]
+                    for f in s["facts"]
+                    if f["source"] == "open_source" and f["arguments"]["url"] in urls
+                ]
+                if pages:
+                    citations.extend(pages[-5:])
                     continue
                 for url in urls:
                     args = json.dumps({"url": url})

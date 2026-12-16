@@ -244,3 +244,50 @@ async def test_repeat_advances_offset(monkeypatch):
     trace = []
     assert await solve("Read example", trace, llm=model) == "Example"
     assert [e["offset"] for e in trace if e["action"] == "continue_read"] == [2000]
+
+
+@pytest.mark.asyncio
+async def test_repeated_search_opens_distinct_results_before_verification():
+    from types import SimpleNamespace
+    from gaia_agent.core import graph
+
+    urls = ["https://example.org/region", "https://example.org/country"]
+    calls = []
+
+    class Client:
+        async def list_tools(self):
+            return [
+                SimpleNamespace(name=k, inputSchema={})
+                for k in ("web_search", "open_source", "calculate")
+            ]
+
+        async def call_tool(self, name, args):
+            calls.append(name)
+            if name == "web_search":
+                return SimpleNamespace(data={"hits": [{"url": u} for u in urls]})
+            return SimpleNamespace(
+                data={
+                    "text": ["Region area 20", "Country area 100"][
+                        urls.index(args["url"])
+                    ]
+                }
+            )
+
+    async def model(model, prompt, data, schema):
+        if schema is Verdict:
+            assert [e["id"] for e in data["evidence"]] == [2, 3]
+            return Verdict(supported=False, complete=False, feedback="Wrong percentage")
+        return Decision(
+            plan=[],
+            missing=[],
+            tool="web_search",
+            arguments_json='{"query":"region and country area"}',
+            answer="25%",
+            citations=[1],
+        )
+
+    trace = []
+    with pytest.raises(ValueError, match="verified"):
+        await graph(Client(), "Region percentage?", "", 5, trace, model)
+    assert calls == ["web_search", "open_source", "open_source"]
+    assert any(e["action"] == "verify" for e in trace)
