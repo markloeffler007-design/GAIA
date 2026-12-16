@@ -116,7 +116,8 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate, ar
         budget = s["remaining"]
         evidence = list(s.get("evidence", []))
         goal = q + " " + " ".join(s["plan"].subquestions)
-        pending_seed = any(u["url"] in seeds for u in queue.values())
+        captures = [key for key, hit in queue.items() if hit.get("queued_capture")]
+        pending_seed = bool(captures) or any(u["url"] in seeds for u in queue.values())
         fresh = []
         alternatives[:] = list(dict.fromkeys(source_queries + s["plan"].queries + alternatives))[:12]
         for query in ([] if pending_seed else alternatives):
@@ -152,7 +153,7 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate, ar
                     fresh.append(canonical(url))
             if fresh:
                 break
-        candidates = [queue[k] for k in dict.fromkeys(fresh + list(queue))][:32]
+        candidates = [queue[k] for k in dict.fromkeys(captures + fresh + list(queue))][:32]
         texts = [
             " ".join((h.get("title", ""), h["url"], h.get("excerpt", "")))[:650]
             for h in candidates
@@ -186,6 +187,9 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate, ar
                 trace.append({"action": "rerank_error", "error": str(exc)[:160]})
         order.sort(key=lambda i: candidates[i]["url"] not in seeds)
         order = historical_order(order, candidates, seeds, q)
+        if captures:
+            first = next(i for i, hit in enumerate(candidates) if canonical(hit["url"]) == captures[0])
+            order = [first] + [i for i in order if i != first]
         trace.append({"action": "read_order", "urls": [candidates[i]["url"] for i in order[:min(2,budget)]]})
         for i in order[:2]:
             if budget <= 0:
@@ -227,8 +231,8 @@ async def research(q, search, read, trace, model, steps, cache, llm=generate, ar
                 ) and (table_header(page) or next(numbered_rows(page), None)):
                     # A live roster describes today. Queue the closest archived capture.
                     captured = await archive(url, year, month)
-                    if captured and canonical(captured) not in visited:
-                        queue.setdefault(canonical(captured), {"url": captured, "title": "Archived " + candidates[i].get("title", "roster")})
+                    if captured and snapshot_matches(snapshot_scope(captured), year, month) and canonical(captured) not in visited:
+                        queue[canonical(captured)] = {"url": captured, "title": "Archived " + candidates[i].get("title", "roster"), "queued_capture": True}
                         event["archive_queued"] = captured
                 if year and adjacent_subject(q) and snap and not snapshot_matches(snap, year, month):
                     event["period_mismatch"] = scopes

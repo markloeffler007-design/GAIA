@@ -91,7 +91,7 @@ async def read(url, event):
 
 async def llm(model, prompt, data, schema):
     if schema is Strategy:
-        return Strategy(needs_web=True, subquestions=[], queries=["Fighters roster pitchers"])
+        return Strategy(needs_web=True, subquestions=[], queries=["Fighters roster pitchers", "alternate roster query"])
     if schema is Draft:
         text = " ".join(e["text"] for e in data["evidence"])
         answer = "Yamasaki, Uehara" if "Yamasaki" in text else "Yoshida, Uehara"
@@ -112,7 +112,10 @@ async def test_pipeline_uses_archived_capture(tmp_path, monkeypatch):
 
     answer = await research(Q, Search(), read, trace, "local", 6, tmp_path / "db", llm, archive)
     assert answer == "Yoshida, Uehara"
-    assert any(e.get("archive_queued") == SNAP for e in trace)
+    queued = next(i for i, e in enumerate(trace) if e.get("archive_queued") == SNAP)
+    following = [e for e in trace[queued + 1:] if e["action"] in {"search", "read"}]
+    assert following[0]["action"] == "read"
+    assert following[0]["value"] == SNAP
 
 
 @pytest.mark.asyncio
