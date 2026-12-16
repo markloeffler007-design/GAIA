@@ -1,7 +1,6 @@
 """Local MCP registry. Media, chess and document adapters adapted from GAIA_MCP_Tools."""
 
 import base64
-from webagent.research import passage
 import math
 import os
 import re
@@ -17,8 +16,10 @@ from urllib.parse import parse_qs, urlsplit
 from fastmcp import FastMCP
 
 from webagent.gaia import read_text
-from webagent.research import usable_url
+from webagent.research import passage, usable_url
 from webagent.server import calculate, web_search
+
+from .calculation import measurement_windows, operands
 
 app = FastMCP("GAIA")
 app.tool(calculate)
@@ -41,7 +42,9 @@ def local(name):
 
 
 @app.tool()
-async def open_source(url: str, offset: int = 0, focus: str = "") -> dict:
+async def open_source(
+    url: str, offset: int = 0, focus: str = "", expression: str = ""
+) -> dict:
     """Read a public HTML or PDF source, by character offset."""
     if offset < 0 or not usable_url(url):
         raise ValueError("Invalid source")
@@ -68,6 +71,10 @@ async def open_source(url: str, offset: int = 0, focus: str = "") -> dict:
                     break
             if matches:
                 excerpt = "\n".join(matches) + "\n[…]\n" + excerpt
+    if expression and not offset and len(text) > 2400:
+        windows = measurement_windows(text, operands(expression[:250]))
+        if windows:
+            excerpt = windows + "\n[…]\n" + excerpt
     return {"url": url, "text": excerpt, "length": len(text)}
 
 
@@ -164,6 +171,7 @@ def youtube_transcript(
 
 def decode_audio(raw):
     import subprocess
+
     import numpy as np
     from imageio_ffmpeg import get_ffmpeg_exe
 

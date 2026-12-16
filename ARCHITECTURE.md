@@ -6,8 +6,9 @@ Der neue Einstieg gaia_agent verwendet denselben lokalen Modellclient, die vorha
 
 1. plan erzeugt Teilaufgaben, offene Fakten und eine Aktion. memory.schedule prüft den Abhängigkeitsgraphen auf Zyklen. Die topologische Reihenfolge berät die nächste Planung. Die Ausführung erfolgt schrittweise.
 2. act akzeptiert nur angebotene Werkzeuge und den konkreten Anhang. Der Supervisor merkt sich normalisierte Parameter, auch nach Fehlern. Erfolgreiche Ergebnisse erhalten eine ID. Der Kontext behält das neueste Ergebnis und vier lexikalisch passende Belege. Ein Ausschnitt ist auf 2400 Zeichen begrenzt.
-3. verify prüft Format und Verweise. Suchtreffer allein sind keine zitierfähigen Belege. Ein separater Modellaufruf prüft den Entwurf. Nach vier aufeinanderfolgenden Fehlschlägen oder Budgetende bricht der Graph ohne bestätigte Antwort ab.
-4. Die Aufgabe besitzt einen eigenen Zustand. Der Benchmark schreibt Ereignisse und Ergebnisse nach der Aufgabe. Ein Neustart beginnt die unterbrochene Frage von vorn.
+3. ground übernimmt vollständige Antwortentwürfe aus calculate. Die Rechnung wird mit exakter Bruchrechnung gegengeprüft. Für zitierte Suchtreffer priorisiert calculation.py die Seiten mit den verwendeten Eingabewerten. Der Agent liest diese Seiten innerhalb des Schrittbudgets und übergibt die Ausschnitte zusammen mit dem Rechenergebnis an den Prüfer. Zahlenübereinstimmung hilft bei der Auswahl. Die Zuordnung zu Einheiten, Bezugsjahr und Fragestellung bleibt Aufgabe des Prüfers.
+4. verify prüft Format und Verweise. Suchtreffer allein sind keine zitierfähigen Belege. Ein separater Modellaufruf prüft den Entwurf. Nach vier aufeinanderfolgenden Fehlschlägen oder Budgetende bricht der Graph ohne bestätigte Antwort ab.
+5. Die Aufgabe besitzt einen eigenen Zustand. Der Benchmark schreibt Ereignisse und Ergebnisse nach der Aufgabe. Ein Neustart beginnt die unterbrochene Frage von vorn.
 
 ## Konfiguration
 

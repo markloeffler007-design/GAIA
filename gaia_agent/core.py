@@ -14,10 +14,12 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import Field
 
 from webagent.agent import Schema, generate, usage_log
+from webagent.calculator import verify_result
 from webagent.gaia import clean
 from webagent.processing import format_answer
 from webagent.workflow import SAFE, Verdict
 
+from .calculation import source_for_calculation
 from .memory import recall, schedule
 from .tools import app, local
 
@@ -33,6 +35,7 @@ class Decision(Schema):
 
 
 class State(TypedDict, total=False):
+    pending: Decision | None
     invalid: bool
     order: list[int]
     decision: Decision
@@ -316,6 +319,66 @@ async def graph(client, q, name, limit, trace, llm):
             )
         return dict(order=order, decision=d, steps=s["steps"] + 1, invalid=False)
 
+    async def ground(s):
+        """Finish a calculator draft before asking the planner for another action."""
+        draft = s["pending"]
+        calc_id = draft.citations[-1]
+        expression = s["facts"][calc_id - 1]["arguments"]["expression"]
+        citations = []
+        for ref in dict.fromkeys(draft.citations):
+            if ref not in leads:
+                citations.append(ref)
+                continue
+            shared = {
+                url
+                for other in draft.citations
+                if other != ref
+                for url in leads.get(other, {})
+            }
+            pages, urls = source_for_calculation(
+                leads[ref], s["facts"], expression, shared
+            )
+            if pages:
+                citations.extend(pages)
+                continue
+            for url in urls:
+                payload = json.dumps({"url": url})
+                if ("open_source", payload) in seen:
+                    continue
+                if s["steps"] >= limit or s["stalls"] >= 4:
+                    break
+                trace.append(
+                    dict(
+                        action="resolve_search",
+                        search_id=ref,
+                        url=url,
+                        reason="calculation",
+                    )
+                )
+                read = draft.model_copy(
+                    update={
+                        "tool": "open_source",
+                        "arguments_json": payload,
+                        "answer": "",
+                        "citations": [],
+                    }
+                )
+                return dict(decision=read, steps=s["steps"] + 1, invalid=False)
+            return dict(
+                pending=None,
+                invalid=True,
+                stalls=s["stalls"] + 1,
+                feedback=f"Could not confirm inputs for search {ref}. Find another source or revise the calculation.",
+            )
+        final = draft.model_copy(
+            update={
+                "tool": "",
+                "arguments_json": "",
+                "citations": list(dict.fromkeys(citations)),
+            }
+        )
+        return dict(decision=final, pending=None, invalid=False)
+
     async def act(s):
         d = s["decision"]
         start = time.monotonic()
@@ -341,6 +404,14 @@ async def graph(client, q, name, limit, trace, llm):
                     trace.append(dict(action="continue_read", offset=offset))
             if key in seen:
                 event.update(duplicate=True, cached=bool(seen[key]))
+                if d.tool == "calculate" and seen[key] and d.answer and not d.missing:
+                    # Some models only supply the draft on the second call.
+                    event.update(success=True, fact_id=seen[key])
+                    return {
+                        "pending": d.model_copy(
+                            update={"citations": [*d.citations, seen[key]]}
+                        )
+                    }
                 raise ValueError(
                     f"Duplicate action. Reuse fact {seen[key]} or change strategy"
                 )
@@ -350,6 +421,14 @@ async def graph(client, q, name, limit, trace, llm):
                 "properties", {}
             ):
                 params = {"focus": q, **args}
+                if (
+                    s.get("pending")
+                    and "expression" in tools[d.tool].inputSchema["properties"]
+                ):
+                    calc_id = s["pending"].citations[-1]
+                    params["expression"] = s["facts"][calc_id - 1]["arguments"][
+                        "expression"
+                    ]
             result = await asyncio.wait_for(client.call_tool(d.tool, params), 90)
             data = result.data
             if (
@@ -369,19 +448,34 @@ async def graph(client, q, name, limit, trace, llm):
                 "text": json.dumps(data, ensure_ascii=False)[:2400],
             }
             if d.tool == "web_search":
-                leads[fact["id"]] = [
-                    hit["url"]
+                leads[fact["id"]] = {
+                    hit["url"]: str(hit.get("excerpt", ""))
                     for hit in data["hits"]
                     if isinstance(hit, dict) and isinstance(hit.get("url"), str)
-                ]
+                }
             if d.tool == "open_source" and not data.get("text", "").strip():
                 raise ValueError("Empty source")
             if d.tool == "open_source":
                 fact["length"] = data.get("length", 0)
                 fact["text"] = data["text"][:2400]
+            pending = s.get("pending")
+            if d.tool == "calculate":
+                if not verify_result(args["expression"], data.get("result")):
+                    raise ValueError(
+                        "Calculator result failed independent verification"
+                    )
+                if d.answer and not d.missing:
+                    pending = d.model_copy(
+                        update={"citations": [*d.citations, fact["id"]]}
+                    )
             seen[key] = fact["id"]
             event.update(success=True, evidence=fact)
-            return {"facts": s["facts"] + [fact], "feedback": "", "stalls": 0}
+            return {
+                "facts": s["facts"] + [fact],
+                "feedback": "",
+                "stalls": 0,
+                "pending": pending,
+            }
         except Exception as exc:
             event.update(error=type(exc).__name__)
             return {
@@ -413,7 +507,7 @@ async def graph(client, q, name, limit, trace, llm):
                 raise ValueError("Missing or invalid primary evidence")
             v = await infer(
                 "verifier",
-                "Independently verify arithmetic, evidence, coverage and exact requested format. Reject unsupported external claims.",
+                "Independently verify arithmetic, evidence, coverage and exact requested format. Check operands, units and rounding. A calculation proves arithmetic only. Reject unsupported external claims.",
                 {"question": q, "answer": answer, "evidence": cited[-6:]},
                 Verdict,
             )
@@ -433,19 +527,24 @@ async def graph(client, q, name, limit, trace, llm):
         return "plan"
 
     g = StateGraph(State)
-    for fn in (plan, act, verify):
+    for fn in (plan, act, ground, verify):
         g.add_node(fn.__name__, fn)
     g.add_edge(START, "plan")
-    g.add_conditional_edges(
-        "plan",
-        lambda s: (
-            route(s) if s.get("invalid") else "act" if s["decision"].tool else "verify"
-        ),
-    )
-    for node in ("act", "verify"):
-        g.add_conditional_edges(node, route)
+    for node in ("plan", "ground"):
+        g.add_conditional_edges(
+            node,
+            lambda s: (
+                route(s)
+                if s.get("invalid")
+                else "act"
+                if s["decision"].tool
+                else "verify"
+            ),
+        )
+    g.add_conditional_edges("act", lambda s: "ground" if s.get("pending") else route(s))
+    g.add_conditional_edges("verify", route)
     result = await g.compile().ainvoke(
-        {"facts": initial, "steps": 0, "stalls": 0}, {"recursion_limit": limit * 2 + 3}
+        {"facts": initial, "steps": 0, "stalls": 0}, {"recursion_limit": limit * 3 + 3}
     )
     if not result.get("answer"):
         raise ValueError("No verified answer")
