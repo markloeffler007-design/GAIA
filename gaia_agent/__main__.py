@@ -1,0 +1,154 @@
+import argparse
+import asyncio
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import uuid
+from pathlib import Path
+
+import httpx
+from fastmcp import Client
+
+from .benchmark import evaluate, execute, folder, load, prepare
+from .core import BUDGET, models, solve
+from .tools import app
+
+
+async def main():
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for cmd in (
+        "doctor",
+        "models",
+        "tools",
+        "test-tools",
+        "ask",
+        "benchmark",
+        "resume",
+        "evaluate",
+        "compare",
+    ):
+        p = sub.add_parser(cmd)
+        if cmd in ("ask", "benchmark"):
+            p.add_argument("--mode", choices=["auto", *BUDGET], default="auto")
+        if cmd == "ask":
+            p.add_argument("question")
+            p.add_argument("--file", default="")
+            p.add_argument("--trace", action="store_true")
+        if cmd == "benchmark":
+            for key in ("level", "task-id", "dataset", "split"):
+                p.add_argument("--" + key)
+            p.add_argument("--start", type=int, default=0)
+            p.add_argument("--end", type=int)
+            p.add_argument("--limit", type=int)
+            p.add_argument("--jobs", type=int, choices=range(1, 9), default=1)
+            p.add_argument("--run-id", default=uuid.uuid4().hex[:12])
+        if cmd in ("resume", "evaluate"):
+            p.add_argument("--run-id", required=True)
+        if cmd == "evaluate":
+            p.add_argument("--gold")
+        if cmd == "compare":
+            p.add_argument("--runs", nargs="+", required=True)
+    a = parser.parse_args()
+    if a.cmd == "ask":
+        trace = []
+        try:
+            print(await solve(a.question, trace, a.file, a.mode))
+        finally:
+            if a.trace:
+                print(json.dumps(trace, ensure_ascii=False), file=sys.stderr)
+        return
+    if a.cmd in ("benchmark", "resume"):
+        print(a.run_id, flush=True)
+        result = (
+            await prepare(a)
+            if a.cmd == "benchmark"
+            else await execute(folder(a.run_id))
+        )
+        print(json.dumps(result))
+        return int(result["termination"].get("ok", 0) != result["tasks"])
+    if a.cmd == "evaluate":
+        return print(json.dumps(evaluate(folder(a.run_id), a.gold)))
+    if a.cmd == "compare":
+        return print(
+            json.dumps({k: load(folder(k) / "metrics.json") for k in a.runs}, indent=2)
+        )
+    async with Client(app) as c:
+        tools = await c.list_tools()
+        if a.cmd == "tools":
+            return print(json.dumps({t.name: t.inputSchema for t in tools}, indent=2))
+        if a.cmd == "test-tools":
+            for key, args, expected in [
+                ("calculate", {"expression": "17*23"}, {"result": "391"}),
+                (
+                    "date_difference",
+                    {"start": "2024-02-28", "end": "2024-03-01"},
+                    {"days": 2},
+                ),
+            ]:
+                if (await c.call_tool(key, args)).data != expected:
+                    raise RuntimeError(key)
+                print(key, "OK")
+            return
+    status = {"roles": models()}
+    try:
+        async with httpx.AsyncClient(
+            trust_env=False, timeout=4, base_url="http://127.0.0.1:11434"
+        ) as client:
+            status["installed"] = [
+                m["name"]
+                for m in (await client.get("/api/tags"))
+                .raise_for_status()
+                .json()["models"]
+            ]
+            status["vision"] = False
+            if models()["vision"] in status["installed"]:
+                status["vision"] = "vision" in (
+                    await client.post("/api/show", json={"model": models()["vision"]})
+                ).json().get("capabilities", [])
+    except (httpx.HTTPError, ValueError, KeyError):
+        status["ollama"] = "unavailable"
+    if a.cmd == "doctor":
+        data = Path(os.getenv("GAIA_DATA", "gaia-files"))
+        status.update(
+            python=sys.version,
+            mcp=len(tools),
+            data=str(data),
+            data_exists=data.is_dir(),
+            writable=os.access("runs" if Path("runs").exists() else ".", os.W_OK),
+            search="SearXNG" if os.getenv("SEARXNG_URL") else "DuckDuckGo/Wikipedia",
+            dependencies={
+                x: bool(importlib.util.find_spec(x))
+                for x in (
+                    "faster_whisper",
+                    "pypdf",
+                    "openpyxl",
+                    "chess",
+                    "youtube_transcript_api",
+                )
+            },
+            executables={
+                x: bool(
+                    shutil.which(
+                        os.getenv("STOCKFISH_PATH", x) if x == "stockfish" else x
+                    )
+                )
+                for x in ("stockfish", "ffmpeg", "tesseract")
+            },
+        )
+    print(json.dumps(status, indent=2))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(asyncio.run(main()))
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404 and exc.request.url.host == "127.0.0.1":
+            sys.exit(
+                "Ollama HTTP 404. Modellnamen mit ollama list und gaia_agent models prüfen."
+            )
+        sys.exit(f"HTTP {exc.response.status_code} ({exc.request.url.host})")
+    except Exception as exc:
+        sys.exit(f"{type(exc).__name__}: {str(exc)[:180]}")

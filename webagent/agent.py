@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from contextlib import AsyncExitStack
+from contextvars import ContextVar
 from datetime import date
 from typing import Literal, TypedDict
 from urllib.parse import urlsplit
@@ -133,6 +134,7 @@ class Output(TypedDict):
     result: str
 
 
+usage_log = ContextVar("usage_log", default=None)
 NUM_CTX = 8192
 
 
@@ -213,6 +215,8 @@ async def generate(model: str, prompt: str, data: dict, schema: type[Schema], *,
             raise ValueError(f"Ollama {model} HTTP {r.status_code} – {str(detail)[:500]}")
         r.raise_for_status()
         body = r.json()
+        if usage_log.get() is not None:
+            usage_log.get().append(dict(action="usage", model=model, prompt=body.get("prompt_eval_count"), completion=body.get("eval_count")))
         if body.get("done_reason") == "length":
             raise ValueError("Unvollständige Modellantwort")
         return schema.model_validate_json(body["message"]["content"])

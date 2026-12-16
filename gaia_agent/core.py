@@ -1,0 +1,346 @@
+"""Bounded action graph. One client, memory and supervisor per question."""
+
+import asyncio
+import base64
+import json
+import os
+import re
+import time
+from typing import TypedDict
+
+import httpx
+from fastmcp import Client
+from langgraph.graph import END, START, StateGraph
+from pydantic import Field
+
+from webagent.agent import Schema, generate, usage_log
+from webagent.gaia import clean
+from webagent.processing import format_answer
+from webagent.workflow import SAFE, Verdict
+
+from .memory import recall, schedule
+from .tools import app, local
+
+
+class Decision(Schema):
+    dependencies: list[list[int]] = Field(default_factory=list, max_length=28)
+    plan: list[str] = Field(max_length=8)
+    missing: list[str] = Field(max_length=8)
+    tool: str
+    arguments_json: str
+    answer: str
+    citations: list[int]
+
+
+class State(TypedDict, total=False):
+    invalid: bool
+    order: list[int]
+    decision: Decision
+    facts: list[dict]
+    feedback: str
+    answer: str
+    stalls: int
+    steps: int
+
+
+BUDGET = {"direct": 5, "planned": 20, "deep": 60}
+FILES = {"table_query", "pdf_find", "sheet_read", "transcribe_file", "video_frame"}
+
+
+def mode_for(q, name):
+    if len(q) > 400 or q.count("?") > 2:
+        return "deep"
+    if (
+        name
+        or len(q) > 100
+        or re.search("https?://|compare|before|after", q, re.IGNORECASE)
+    ):
+        return "planned"
+    return "direct"
+
+
+def models():
+    main = os.getenv("MODEL", "qwen3:4b")
+    return {
+        role: os.getenv(key, main)
+        for role, key in {
+            "planner": "PLAN_MODEL",
+            "reasoning": "REASONING_MODEL",
+            "verifier": "REVIEW_MODEL",
+            "research": "RESEARCH_MODEL",
+            "extraction": "EXTRACTION_MODEL",
+            "analyzer": "ANALYZER_MODEL",
+        }.items()
+    } | {
+        "vision": os.getenv("VISION_MODEL", "qwen2.5vl:3b"),
+        "embedding": os.getenv("EMBED_MODEL", "embeddinggemma"),
+    }
+
+
+async def solve(q, trace, name="", mode="auto", llm=generate):
+    if mode == "auto":
+        mode = mode_for(q, name)
+    limit = max(
+        1, min(100, int(os.getenv("GAIA_" + mode.upper() + "_STEPS", BUDGET[mode])))
+    )
+    trace.append({"action": "analyze", "mode": mode, "budget": limit})
+    if not name and re.fullmatch(r"[ .0-9()+*/-]+", q):
+        async with Client(app) as c:
+            value = (await c.call_tool("calculate", {"expression": q})).data["result"]
+            trace.append(
+                {
+                    "action": "tool",
+                    "tool": "calculate",
+                    "expression": q,
+                    "value": value,
+                    "success": True,
+                }
+            )
+            return format_answer(q, clean(value))
+    token = usage_log.set(trace)
+    try:
+        async with Client(app) as client:
+            return await graph(client, q, name, limit, trace, llm)
+    finally:
+        usage_log.reset(token)
+
+
+async def graph(client, q, name, limit, trace, llm):
+    seen = {}
+    roles = models()
+    tools = {t.name: t for t in await client.list_tools()}
+    images = []
+    initial = []
+    if name:
+        p = local(name)
+        ext = p.suffix.lower()
+        if ext in (".png", ".jpg", ".jpeg"):
+            images.append(base64.b64encode(p.read_bytes()).decode())
+        elif ext in (".txt", ".csv", ".py", ".json", ".md"):
+            initial.append(
+                {
+                    "id": 1,
+                    "source": name,
+                    "text": p.read_text(encoding="utf-8-sig")[:8000],
+                }
+            )
+        elif ext not in (".pdf", ".xlsx", ".mp3", ".wav", ".mp4", ".webm"):
+            raise ValueError("Unsupported attachment")
+
+    async def infer(role, prompt, data, schema):
+        model = roles["vision" if images else role]
+        for attempt in range(3):
+            try:
+                return await llm(
+                    model,
+                    prompt + SAFE,
+                    data,
+                    schema,
+                    **({"images": images} if images else {}),
+                )
+            except (httpx.HTTPError, ValueError, KeyError) as exc:
+                trace.append(
+                    {
+                        "action": "ollama_error",
+                        "error": type(exc).__name__,
+                        "model": model,
+                    }
+                )
+                if (
+                    attempt == 2
+                    or isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code == 404
+                ):
+                    raise
+                await asyncio.sleep(0.2 * (attempt + 1))
+
+    def context(s):
+        return {
+            "question": q,
+            "file": name,
+            "facts": recall(
+                s["facts"],
+                q
+                + " "
+                + (" ".join(s["decision"].missing) if s.get("decision") else ""),
+            ),
+            "feedback": s.get("feedback", ""),
+            "remaining": limit - s["steps"],
+        }
+
+    async def plan(s):
+        prev = s.get("decision")
+        words = (
+            q + " " + name + " " + (" ".join(prev.missing) if prev else "")
+        ).lower()
+        choices = ["web_search", "open_source", "calculate"]
+        for pattern, key in [
+            ("youtube|youtu.be", "youtube_transcript"),
+            ("chess|fen", "board_fen"),
+            ("chess|fen", "chess_best_move"),
+            ("age|born", "age_at_date"),
+            ("date|days", "date_difference"),
+            ("convert|miles", "unit_convert"),
+            ("distance", "geo_distance"),
+            ("median|mean", "statistics"),
+            ("equation|solve", "symbolic_math"),
+        ]:
+            if re.search(pattern, words):
+                choices.insert(0, key)
+        if name:
+            for ext, key in [
+                (".pdf", "pdf_find"),
+                (".csv", "table_query"),
+                (".xlsx", "sheet_read"),
+                ((".mp3", ".wav", ".mp4", ".webm"), "transcribe_file"),
+                ((".mp4", ".webm"), "video_frame"),
+            ]:
+                if name.lower().endswith(ext):
+                    choices.insert(0, key)
+        if name and os.getenv("GAIA_FILE_WEB") != "1":
+            choices = [
+                k
+                for k in choices
+                if k not in ("web_search", "open_source", "youtube_transcript")
+            ]
+        catalog = {k: tools[k].inputSchema for k in choices[:6]}
+        role = "planner" if not s["facts"] else "reasoning"
+        if not prev and os.getenv("ANALYZER_MODEL"):
+            role = "analyzer"
+        elif prev and prev.tool == "web_search":
+            role = "research"
+        elif prev and prev.tool in FILES | {"open_source", "youtube_transcript"}:
+            role = "extraction"
+        d = await infer(
+            role,
+            "Update ordered subtasks and missing facts. Include dependencies as [prerequisite,dependent] pairs of one-based plan indices. Follow the previous execution order when still applicable. Choose one listed tool with JSON object encoded in arguments_json, or leave tool empty and give only final answer with fact IDs. Open search leads before citing. Never send private file contents to search. Change strategy on failure.",
+            dict(
+                **context(s),
+                tools=catalog,
+                execution_order=s.get("order", []),
+                previous=prev.model_dump() if prev else None,
+            ),
+            Decision,
+        )
+        trace.append(dict(action="plan", **d.model_dump()))
+        try:
+            order = schedule(d.plan, d.dependencies)
+            if d.tool and d.tool not in catalog:
+                raise ValueError("Select an available tool")
+        except ValueError:
+            return dict(
+                order=[],
+                decision=d,
+                steps=s["steps"] + 1,
+                feedback="Invalid tool or cyclic dependencies. Revise plan.",
+                stalls=s["stalls"] + 1,
+                invalid=True,
+            )
+        return dict(order=order, decision=d, steps=s["steps"] + 1, invalid=False)
+
+    async def act(s):
+        d = s["decision"]
+        start = time.monotonic()
+        event = {"action": "tool", "tool": d.tool, "success": False, "cached": False}
+        try:
+            args = json.loads(d.arguments_json)
+            if not isinstance(args, dict) or d.tool not in tools:
+                raise ValueError("Invalid call")
+            if d.tool in FILES and (not name or args.get("name") != name):
+                raise ValueError("File scope")
+            key = (d.tool, json.dumps(args, sort_keys=True))
+            if key in seen:
+                event.update(duplicate=True, cached=bool(seen[key]))
+                raise ValueError(
+                    f"Duplicate action. Reuse fact {seen[key]} or change strategy"
+                )
+            seen[key] = None
+            result = await asyncio.wait_for(client.call_tool(d.tool, args), 90)
+            data = result.data
+            if (
+                not isinstance(data, dict)
+                or not data
+                or data.get("hits") == []
+                or data.get("valid") is False
+            ):
+                raise ValueError("No usable evidence")
+            if "jpeg" in data:
+                images[:] = [data.pop("jpeg")]
+                data["frame"] = args
+            fact = {
+                "id": len(s["facts"]) + 1,
+                "source": d.tool,
+                "arguments": args,
+                "text": json.dumps(data, ensure_ascii=False)[:2400],
+            }
+            seen[key] = fact["id"]
+            event.update(success=True, evidence=fact)
+            return {"facts": s["facts"] + [fact], "feedback": "", "stalls": 0}
+        except Exception as exc:
+            event.update(error=type(exc).__name__)
+            return {
+                "stalls": s["stalls"] + 1,
+                "feedback": str(exc)[:160]
+                if isinstance(exc, ValueError)
+                else type(exc).__name__,
+            }
+        finally:
+            trace.append(
+                dict(**event, duration_ms=round((time.monotonic() - start) * 1000))
+            )
+
+    async def verify(s):
+        d = s["decision"]
+        cited = [f for f in s["facts"] if f["id"] in d.citations]
+        try:
+            answer = format_answer(q, clean(d.answer))
+            if (
+                len(cited) != len(set(d.citations))
+                or (s["facts"] and not cited)
+                or any(f["source"] == "web_search" for f in cited)
+                or (
+                    name
+                    and not images
+                    and not any(f["source"] in FILES | {name} for f in cited)
+                )
+            ):
+                raise ValueError("Missing or invalid primary evidence")
+            v = await infer(
+                "verifier",
+                "Independently verify arithmetic, evidence, coverage and exact requested format. Reject unsupported external claims.",
+                {"question": q, "answer": answer, "evidence": cited[-6:]},
+                Verdict,
+            )
+            trace.append(dict(action="verify", **v.model_dump()))
+            if v.supported and v.complete:
+                return {"answer": answer}
+            feedback = v.feedback
+        except ValueError as exc:
+            feedback = str(exc)[:180]
+        return {"feedback": feedback, "stalls": s["stalls"] + 1}
+
+    def route(s):
+        if s.get("answer") or s["steps"] >= limit or s["stalls"] >= 4:
+            return END
+        if s["stalls"]:
+            trace.append({"action": "replan", "reason": s["feedback"]})
+        return "plan"
+
+    g = StateGraph(State)
+    for fn in (plan, act, verify):
+        g.add_node(fn.__name__, fn)
+    g.add_edge(START, "plan")
+    g.add_conditional_edges(
+        "plan",
+        lambda s: (
+            route(s) if s.get("invalid") else "act" if s["decision"].tool else "verify"
+        ),
+    )
+    for node in ("act", "verify"):
+        g.add_conditional_edges(node, route)
+    result = await g.compile().ainvoke(
+        {"facts": initial, "steps": 0, "stalls": 0}, {"recursion_limit": limit * 2 + 3}
+    )
+    if not result.get("answer"):
+        raise ValueError("No verified answer")
+    return result["answer"]

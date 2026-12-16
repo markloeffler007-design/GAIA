@@ -1,0 +1,15 @@
+# Projektstand
+
+Der bisherige Webagent bleibt verfügbar. Die neue CLI gaia_agent ergänzt ihn. Architektur, Sicherheit und Variablen stehen in ARCHITECTURE.md, Werkzeuge in TOOLS.md, Ausführung in README.md und BENCHMARK.md.
+
+Erledigt sind die Bestandsaufnahme, die Integration der ZIP-Adapter, ein zustandsbasierter Planungs- und Prüfzyklus, die CLI sowie ein lokaler Runner mit Wiederaufnahme und getrennter Auswertung. Dateien im Paket sind core.py für LangGraph, memory.py für Belegauswahl und Abhängigkeiten, tools.py für MCP, benchmark.py für Läufe und __main__.py für die Bedienung. webagent/agent.py erfasst Tokenzahlen aufgabenspezifisch.
+
+Geprüft unter Linux mit Python 3.12.14, vier CPU-Kernen und 32 GiB Speicher. 201 Tests bestanden. pip check erfolgreich. doctor erkannte 17 Werkzeuge. test-tools prüfte Rechner und Datumsdifferenz. Der synthetische Lauf smoke01 löste zwei Rechenaufgaben und übersprang beide bei resume. Keine GAIA-Wertung. Ollama meldete keine Modelle und HTTP 404 für die Sprachfrage. Stockfish fehlte. Kein Live-Test mit Whisper, YouTube, Vision, Webrecherche oder GAIA-Kursdaten. Windows nicht ausgeführt.
+
+## Prioritäten für die Fortsetzung
+
+1. Mit einem vorhandenen Modell `python -m gaia_agent doctor` und `python -m gaia_agent ask "What is the capital of Iceland?" --trace` ausführen. Modellrouting, Kontextüberlauf und Quellenbezüge an öffentlichen Fragen prüfen. Aktuell gibt es begrenzte Retries, keine automatische Kontextverkleinerung bei Überlauf.
+2. Einen autorisierten, nach Split getrennten Datensatz und versionspassenden offiziellen Scorer anbinden. Vorher nur lokalen Exact Match berichten. Der neue Runner setzt lokale Anhänge voraus. Fingerprints, Quantisierung, CSV-Export, Verification Gain/Loss, Recovery Rate und kontrollierte V0–V9-Ablationen fehlen.
+3. Belege in atomare Fakten mit Widerspruchsstatus überführen. Aktuell gibt es begrenzte Textausschnitte und lexikalische Auswahl. Hybridranking und paralleles Laden sind im alten Recherchepfad. Dynamische Budgeterweiterung, unabhängige Alternativlösung und vollständige rollenbasierte Modellverfügbarkeit fehlen.
+4. OCR und Vision mit lokalen Modellen testen, Stockfish installieren und Schachvarianten gegenprüfen. Audio benötigt bereits gecachte Gewichte. Erweiterte Videoanalyse und vollständig isolierte Codeausführung fehlen. Vor Einsatz mit nicht vertrauenswürdigen Dateien harte Prozessgrenzen und zusätzliche Sicherheitstests ergänzen.
+5. Tests mit `python -m pytest -q` und den synthetischen Beispielen wiederholen. Keine geheimen Daten in Logs oder Versionskontrolle übernehmen.

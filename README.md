@@ -5,6 +5,38 @@ app_file: index.html
 ---
 
 # GAIA mit lokalem Ollama
+## Neuer Einstieg über gaia_agent
+
+Im Projektordner unter Windows mit Python 3.12 und PowerShell ausführen.
+
+~~~powershell
+py -3.12 -m venv .venv
+$py = ".\.venv\Scripts\python.exe"
+& $py -m pip install -e ".[gaia,captions]" -r requirements-test.txt
+& $py -m pip check
+New-Item -ItemType Directory -Force gaia-files
+. .\examples\small.ps1
+& $py -m gaia_agent doctor
+& $py -m gaia_agent models
+& $py -m gaia_agent tools
+& $py -m gaia_agent test-tools
+& $py -m gaia_agent ask "17*23"
+& $py -m pytest -q tests/test_autonomous.py
+& $py -m pytest -q
+~~~
+
+Für freie Fragen Ollama lokal starten (bei fehlendem Dienst in einem separaten Terminal mit `ollama serve`). Mit `ollama list` ein bereits installiertes Modell auswählen. Das kleine Profil erwartet qwen3:4b. Downloads nur bei eigener Entscheidung. Für das größere Profil in einer frischen Shell `. .\examples\large.ps1` verwenden. Eingaben für --file liegen unter gaia-files.
+
+~~~powershell
+& $py -m gaia_agent ask "What is the capital of Iceland?" --mode planned --trace
+& $py -m gaia_agent ask "Summarize this document" --file example.pdf
+& $py -m pytest -q tests/test_autonomous.py::test_recovery
+~~~
+
+[Architektur und Variablen](ARCHITECTURE.md) · [Werkzeuge](TOOLS.md) · [Benchmark](BENCHMARK.md) · [Stand und Grenzen](PROJECT_STATUS.md)
+
+Die folgenden Abschnitte beschreiben den bisherigen Webagenten mit eigenem Modellrouting und eigenen Downloadregeln.
+
 
 Der Wettbewerb läuft auf deinem Rechner. Der öffentliche statische Space zeigt den Quellcode zur Überprüfung. Der normale Webagent bleibt verfügbar, siehe Webagent.md.
 

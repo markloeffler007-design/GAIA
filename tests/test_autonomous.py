@@ -1,0 +1,158 @@
+import json
+from argparse import Namespace
+
+import httpx
+import pytest
+
+from gaia_agent import benchmark as b
+from gaia_agent import tools
+from gaia_agent.core import Decision, Verdict, solve
+
+
+@pytest.mark.asyncio
+async def test_recovery():
+    call = Decision(
+        plan=["multiply"],
+        missing=["product"],
+        tool="calculate",
+        arguments_json='{"expression":"17*23"}',
+        answer="",
+        citations=[],
+    )
+    draft = Decision(
+        plan=[], missing=[], tool="", arguments_json="{}", answer="391", citations=[1]
+    )
+    replies = iter(
+        [
+            httpx.ReadTimeout("timeout"),
+            call,
+            call,
+            draft.model_copy(update={"citations": [2]}),
+            draft,
+            Verdict(supported=True, complete=True, feedback=""),
+        ]
+    )
+
+    async def fake(model, prompt, data, schema):
+        response = next(replies)
+        if isinstance(response, Exception):
+            raise response
+        if schema is Verdict:
+            assert "391" in data["evidence"][0]["text"]
+        return response
+
+    trace = []
+    assert await solve("Multiply 17 by 23", trace, llm=fake) == "391"
+    assert sum(e["action"] == "replan" for e in trace) == 2
+    assert any(e.get("duplicate") for e in trace)
+    assert json.loads(json.dumps(trace)) == trace
+
+
+@pytest.mark.asyncio
+async def test_resume(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    b.save(
+        tmp_path / "data.json",
+        [
+            {"task_id": str(i), "Level": 1, "Question": q, "Final answer": "hidden"}
+            for i, q in enumerate(["1+2", "3/0"])
+        ],
+    )
+    args = Namespace(
+        dataset="data.json",
+        task_id=None,
+        level="1",
+        start=0,
+        end=None,
+        limit=None,
+        run_id="trial",
+        mode="auto",
+        jobs=1,
+        split="synthetic",
+    )
+    assert (await b.prepare(args))["termination"] == {"ok": 1, "error": 1}
+    root = b.folder("trial")
+    assert "hidden" not in (root / "config.json").read_text()
+    assert (await b.execute(root))["attempts"] == 3
+    b.save(tmp_path / "refs.json", {"0": "3", "1": "no"})
+    assert b.evaluate(root, "refs.json")["accuracy"] == 0.5
+
+
+def test_local(tmp_path, monkeypatch):
+    monkeypatch.setenv("GAIA_DATA", str(tmp_path))
+    with pytest.raises(ValueError):
+        tools.local(str(__file__))
+    assert tools.age_at_date("2000-02-29", "2023-02-28") == {"years": 22}
+    assert tools.video_id("https://youtu.be/0123456789a?t=5") == "0123456789a"
+    assert tools.select([{"text": "ABC"}], "a", 0, 1)["total"] == 1
+    assert tools.unit_convert(1, "km", "m")["value"] == "1000"
+    assert tools.geo_distance(0, 0, 0, 0)["km"] == 0
+
+
+def test_board():
+    rows = ["rnbqkbnr", "pppppppp"] + ["........"] * 4 + ["PPPPPPPP", "RNBQKBNR"]
+    assert tools.board_fen(rows, "w", "white", "KQkq", "-")["valid"]
+    assert tools.board_fen([r[::-1] for r in rows[::-1]], "w", "black", "KQkq", "-")[
+        "valid"
+    ]
+
+
+def test_schedule_recall():
+    from gaia_agent.memory import schedule, recall
+
+    assert schedule(["end", "start"], [[2, 1]]) == [2, 1]
+    with pytest.raises(ValueError):
+        schedule(["a", "b"], [[1, 2], [2, 1]])
+    facts = [dict(id=i, text="Venus" if i == 1 else "Mars") for i in range(10)]
+    assert [f["id"] for f in recall(facts, "Venus", 2)] == [1, 9]
+
+
+@pytest.mark.asyncio
+async def test_file_guard(tmp_path, monkeypatch):
+    monkeypatch.setenv("GAIA_DATA", str(tmp_path))
+    monkeypatch.delenv("GAIA_FILE_WEB", raising=False)
+    (tmp_path / "a.txt").write_text("private")
+
+    async def fake(model, prompt, data, schema):
+        assert "web_search" not in data["tools"]
+        return Decision(
+            plan=[],
+            missing=[],
+            tool="web_search",
+            arguments_json="{}",
+            answer="",
+            citations=[],
+        )
+
+    trace = []
+    with pytest.raises(ValueError, match="verified"):
+        await solve("read", trace, "a.txt", llm=fake)
+    assert not any(e["action"] == "tool" for e in trace)
+    assert len([e for e in trace if e["action"] == "plan"]) == 4
+
+
+def test_sheet(tmp_path, monkeypatch):
+    x = pytest.importorskip("openpyxl")
+    monkeypatch.setenv("GAIA_DATA", str(tmp_path))
+    book = x.Workbook()
+    book.active["A1"] = 42
+    book.save(tmp_path / "data.xlsx")
+    assert tools.sheet_read("data.xlsx", "Sheet", "A1")["cells"] == {"A1": "42"}
+
+
+def test_audio_decode():
+    import io, wave
+
+    pytest.importorskip("imageio_ffmpeg")
+    data = io.BytesIO()
+    with wave.open(data, "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", ""))
+        stream.writeframes(bytes(32000))
+    assert len(tools.decode_audio(data.getvalue())) == 16000
+
+
+def test_table_query(tmp_path, monkeypatch):
+    monkeypatch.setenv("GAIA_DATA", str(tmp_path))
+    (tmp_path / "a.csv").write_text("k,v\na,1\nb,2\n")
+    assert tools.table_query("a.csv", "k", "b")["hits"][0]["row"] == 3
+    assert tools.symbolic_math(3, 1, 2)["x"] == "1/3"

@@ -1,0 +1,455 @@
+"""Local MCP registry. Media, chess and document adapters adapted from GAIA_MCP_Tools."""
+
+import base64
+import math
+import os
+import re
+import shutil
+import statistics
+import zipfile
+from datetime import date
+from decimal import Decimal
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from fastmcp import FastMCP
+
+from webagent.gaia import read_text
+from webagent.research import usable_url
+from webagent.server import calculate, web_search
+
+app = FastMCP("GAIA")
+app.tool(calculate)
+app.tool(web_search)
+
+
+def local(name):
+    root = Path(os.getenv("GAIA_DATA", "gaia-files")).resolve()
+    p = (root / name).resolve(strict=True)
+    if not p.is_relative_to(root) or not p.is_file() or p.stat().st_size > 25_000_000:
+        raise ValueError("Invalid input file")
+    if zipfile.is_zipfile(p):
+        with zipfile.ZipFile(p) as z:
+            if (
+                len(z.infolist()) > 1000
+                or sum(i.file_size for i in z.infolist()) > 64_000_000
+            ):
+                raise ValueError("Archive limit")
+    return p
+
+
+@app.tool()
+async def open_source(url: str, offset: int = 0) -> dict:
+    """Read a public HTML or PDF source, by character offset."""
+    if offset < 0 or not usable_url(url):
+        raise ValueError("Invalid source")
+    text = await read_text(url, {})
+    return {"url": url, "text": text[offset : offset + 4000], "length": len(text)}
+
+
+def clip(v, a, b):
+    return min(b, max(a, v))
+
+
+def select(rows, needle, offset, limit):
+    if offset < 0:
+        raise ValueError("negative offset")
+    n = clip(limit, 1, 30)
+    key = needle.strip().casefold()
+    hits = [r for r in rows if key in r["text"].casefold()]
+    return {
+        "total": len(hits),
+        "next_offset": offset + n if len(hits) > offset + n else None,
+        "hits": hits[offset : offset + n],
+    }
+
+
+def video_id(s):
+    if re.fullmatch(r"[\w-]{11}", s, re.ASCII):
+        return s
+    u = urlsplit(s)
+    host = u.hostname
+    if host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"):
+        v = (
+            parse_qs(u.query).get("v", [""])[0]
+            if u.path == "/watch"
+            else (
+                u.path.split("/")[2]
+                if u.path.startswith(("/embed/", "/shorts/", "/live/"))
+                else ""
+            )
+        )
+    elif host == "youtu.be":
+        v = u.path.strip("/")
+    else:
+        v = ""
+    if not re.fullmatch(r"[\w-]{11}", v, re.ASCII):
+        raise ValueError("Invalid YouTube ID")
+    return v
+
+
+@lru_cache(12)
+def captions(vid, languages):
+    from youtube_transcript_api import YouTubeTranscriptApi
+
+    tracks = list(YouTubeTranscriptApi().list(vid))
+    for lang in languages:
+        for t in sorted(tracks, key=lambda x: x.is_generated):
+            if t.language_code.split("-")[0] == lang:
+                return (
+                    t.language_code,
+                    t.is_generated,
+                    [
+                        {
+                            "start": s.start,
+                            "end": round(s.start + s.duration, 3),
+                            "text": s.text,
+                            "url": f"https://youtu.be/{vid}?t={int(s.start)}",
+                        }
+                        for s in t.fetch()
+                    ],
+                )
+    raise ValueError(f"Available languages: {[t.language_code for t in tracks]}")
+
+
+@app.tool()
+def youtube_transcript(
+    video: str,
+    languages: str = "en,de",
+    needle: str = "",
+    offset: int = 0,
+    start: float = 0,
+    end: float = 1e9,
+) -> dict:
+    """YouTube captions with timestamps. Language order first, then manual before automatic. Search per segment."""
+    lang, auto, rows = captions(
+        video_id(video),
+        tuple(x.strip().lower().split("-")[0] for x in languages.split(",")),
+    )
+    return dict(
+        language=lang,
+        automatic=auto,
+        **select(
+            [r for r in rows if r["start"] < end and r["end"] > start],
+            needle,
+            offset,
+            25,
+        ),
+    )
+
+
+def decode_audio(raw):
+    import subprocess
+    import numpy as np
+    from imageio_ffmpeg import get_ffmpeg_exe
+
+    data = subprocess.run(
+        [
+            get_ffmpeg_exe(),
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "pipe",
+            "-i",
+            "pipe:0",
+            "-t",
+            "1801",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ],
+        input=raw,
+        capture_output=True,
+        timeout=60,
+        check=True,
+    ).stdout
+    if not data or len(data) > 1800 * 16000 * 4:
+        raise ValueError("Invalid audio or longer than 30 minutes")
+    return np.frombuffer(data, dtype="<f4").copy()
+
+
+@lru_cache(4)
+def speech(path, mtime):
+    segments, info = whisper().transcribe(
+        decode_audio(path.read_bytes()), vad_filter=True, beam_size=5
+    )
+    return info.language, [
+        {"start": s.start, "end": s.end, "text": s.text} for s in segments
+    ]
+
+
+@app.tool()
+def transcribe_file(name: str, needle: str = "", offset: int = 0) -> dict:
+    """Local audio/video fallback. Requires cached Whisper weights."""
+    p = local(name)
+    lang, rows = speech(p, p.stat().st_mtime_ns)
+    return dict(language=lang, **select(rows, needle, offset, 25))
+
+
+@app.tool()
+def video_frame(name: str, seconds: float) -> dict:
+    """Read one local video frame near the requested second for a vision model."""
+    import subprocess
+
+    data = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-protocol_whitelist",
+            "pipe",
+            "-i",
+            "pipe:0",
+            "-ss",
+            str(max(0, seconds)),
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=1440:1080:force_original_aspect_ratio=decrease",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "mjpeg",
+            "-",
+        ],
+        input=local(name).read_bytes(),
+        capture_output=True,
+        timeout=30,
+        check=True,
+    ).stdout
+    if not data:
+        raise ValueError("No frame")
+    return {"jpeg": base64.b64encode(data).decode()}
+
+
+@app.tool()
+def board_fen(
+    ranks: list[str], turn: str, orientation: str, castling: str, ep: str
+) -> dict:
+    """Convert 8 visual rows top-down, left-right, dots for empty, uppercase white. orientation=white/black at bottom. turn=w/b. Supply castling and en passant explicitly, '-' if excluded."""
+    import chess
+
+    if len(ranks) != 8 or any(
+        not re.fullmatch(r"[prnbqkPRNBQK.]{8}", s) for s in ranks
+    ):
+        raise ValueError("Need 8 rows of 8 squares")
+    if orientation not in ("white", "black"):
+        raise ValueError("Specify orientation")
+    rows = ranks if orientation == "white" else [s[::-1] for s in ranks[::-1]]
+    placement = "/".join(re.sub(r"\.+", lambda m: str(len(m[0])), s) for s in rows)
+    b = chess.Board(f"{placement} {turn} {castling} {ep} 0 1")
+    return {
+        "valid": b.is_valid(),
+        "status": int(b.status()),
+        "fen": b.fen(en_passant="fen") if b.is_valid() else None,
+        "board": str(b),
+    }
+
+
+@app.tool()
+def chess_best_move(fen: str, nodes: int = 250000, lines: int = 2) -> dict:
+    """Standard chess only. Rank moves, SAN and UCI, scores from side to move. Repeat with more nodes if close."""
+    import chess
+    import chess.engine
+
+    b = chess.Board(fen)
+    if not b.is_valid():
+        raise ValueError(f"Invalid position {b.status()}")
+    if b.is_game_over():
+        return {"result": b.result(), "moves": []}
+    exe = os.getenv("STOCKFISH_PATH") or shutil.which("stockfish")
+    if not exe:
+        raise ValueError("Set STOCKFISH_PATH")
+    moves = []
+    with chess.engine.SimpleEngine.popen_uci(exe, timeout=60) as eng:
+        eng.configure({"Threads": 1, "Hash": 64})
+        info = eng.analyse(
+            b,
+            chess.engine.Limit(nodes=clip(nodes, 1000, 5000000)),
+            multipv=clip(lines, 1, 5),
+        )
+        for line in info:
+            pv = line["pv"]
+            score = line["score"].pov(b.turn)
+            moves.append(
+                {
+                    "san": b.san(pv[0]),
+                    "uci": pv[0].uci(),
+                    "cp": score.score(),
+                    "mate": score.mate(),
+                    "depth": line.get("depth"),
+                    "pv": b.variation_san(pv[:8]),
+                }
+            )
+        return {"engine": eng.id["name"], "moves": moves}
+
+
+def blocks(text, page):
+    return [
+        {"page": page, "offset": i, "text": text[i : i + 900]}
+        for i in range(0, len(text), 800)
+    ]
+
+
+def pdf_rows(stream):
+    from pypdf import PdfReader
+
+    return [
+        r
+        for i, page in enumerate(PdfReader(stream).pages, 1)
+        for r in blocks(page.extract_text() or "", i)
+    ]
+
+
+@app.tool()
+def pdf_find(name: str, needle: str = "", offset: int = 0) -> dict:
+    """Local PDF text with 1-based page. Scans require external OCR."""
+    return select(pdf_rows(str(local(name))), needle, offset, 5)
+
+
+@app.tool()
+def sheet_read(
+    name: str, sheet: str = "", cells: str = "A1:J20", formulas: bool = False
+) -> dict:
+    """List XLSX sheets when sheet is empty, otherwise read an explicit range with cell addresses."""
+    import openpyxl
+    from openpyxl.utils import get_column_letter, range_boundaries
+
+    book = openpyxl.load_workbook(
+        local(name), read_only=True, data_only=not formulas, keep_links=False
+    )
+    try:
+        if not sheet:
+            return {"sheets": book.sheetnames}
+        a, b, c, d = range_boundaries(cells)
+        if not (
+            1 <= a <= c <= 16384
+            and 1 <= b <= d <= 1048576
+            and (c - a + 1) * (d - b + 1) <= 400
+        ):
+            raise ValueError("Use 1 to 400 cells")
+        rows = book[sheet].iter_rows(
+            min_row=b, max_row=d, min_col=a, max_col=c, values_only=True
+        )
+        return {
+            "sheet": sheet,
+            "cells": {
+                f"{get_column_letter(j)}{i}": str(v)[:300]
+                for i, row in enumerate(rows, b)
+                for j, v in enumerate(row, a)
+                if v is not None
+            },
+        }
+    finally:
+        book.close()
+
+
+@lru_cache(1)
+def whisper():
+    from faster_whisper import WhisperModel
+
+    return WhisperModel(
+        os.getenv("WHISPER_MODEL", "base.en"),
+        device="cpu",
+        compute_type="int8",
+        local_files_only=True,
+    )
+
+
+@app.tool()
+def date_difference(start: str, end: str) -> dict:
+    """Signed days between two ISO dates."""
+    return {"days": (date.fromisoformat(end) - date.fromisoformat(start)).days}
+
+
+@app.tool()
+def age_at_date(birth: str, on: str) -> dict:
+    """Completed years on an ISO date."""
+    b, d = map(date.fromisoformat, (birth, on))
+    if d < b:
+        raise ValueError("Negative age")
+    return {"years": d.year - b.year - ((d.month, d.day) < (b.month, b.day))}
+
+
+@app.tool()
+def unit_convert(value: float, source: str, target: str) -> dict:
+    """Convert lengths (m, km, mi, ft) or masses (g, kg, lb)."""
+    for units in (
+        {"m": 1, "km": 1000, "mi": 1609.344, "ft": 0.3048},
+        {"g": 1, "kg": 1000, "lb": 453.59237},
+    ):
+        if source in units and target in units:
+            return {
+                "value": str(
+                    Decimal(str(value))
+                    * Decimal(str(units[source]))
+                    / Decimal(str(units[target]))
+                ),
+                "unit": target,
+            }
+    raise ValueError("Incompatible units")
+
+
+@app.tool(name="statistics")
+def describe(values: list[float]) -> dict:
+    """Compute mean, median and sum."""
+    return {
+        "mean": statistics.mean(values),
+        "median": statistics.median(values),
+        "total": math.fsum(values),
+    }
+
+
+@app.tool()
+def geo_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> dict:
+    """Great-circle distance in kilometers, decimal degrees."""
+    a, b, c, d = map(math.radians, (lat1, lon1, lat2, lon2))
+    h = (
+        math.sin((a - c) / 2) ** 2
+        + math.cos(a) * math.cos(c) * math.sin((b - d) / 2) ** 2
+    )
+    return {"km": 12742 * math.asin(min(1, math.sqrt(h)))}
+
+
+@app.tool()
+def table_query(name: str, column: str, value: str, offset: int = 0) -> dict:
+    """Filter a UTF-8 CSV by exact column value. Return matching row numbers."""
+    import csv
+
+    if offset < 0:
+        raise ValueError("negative offset")
+    with local(name).open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if column not in (reader.fieldnames or []):
+            raise ValueError("Unknown column")
+        hits = []
+        for i, row in enumerate(reader, 2):
+            if row[column] == value:
+                if offset:
+                    offset -= 1
+                else:
+                    hits.append({"row": i, "text": str(row)[:1200]})
+                if len(hits) == 20:
+                    break
+        return {"hits": hits}
+
+
+@app.tool()
+def symbolic_math(a: int, b: int, c: int) -> dict:
+    """Solve a*x + b = c exactly over rationals."""
+    from fractions import Fraction
+
+    if not a:
+        return {"solutions": "all" if b == c else "none"}
+    return {"x": str(Fraction(c - b, a))}
+
+
+if __name__ == "__main__":
+    app.run(transport="stdio")
