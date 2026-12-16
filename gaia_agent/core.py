@@ -107,6 +107,7 @@ async def solve(q, trace, name="", mode="auto", llm=generate):
 
 async def graph(client, q, name, limit, trace, llm):
     seen = {}
+    leads = {}
     roles = models()
     tools = {t.name: t for t in await client.list_tools()}
     images = []
@@ -223,6 +224,43 @@ async def graph(client, q, name, limit, trace, llm):
             Decision,
         )
         trace.append(dict(action="plan", **d.model_dump()))
+        if not d.tool and "open_source" in catalog:
+            # Search snippets are leads only. Resolve stale search IDs to pages
+            # actually read from that search, even if the planner repeats itself.
+            citations = []
+            for ref in dict.fromkeys(d.citations):
+                urls = leads.get(ref)
+                if not urls:
+                    citations.append(ref)
+                    continue
+                page = next(
+                    (
+                        f
+                        for f in reversed(s["facts"])
+                        if f["source"] == "open_source"
+                        and f["arguments"]["url"] in urls
+                    ),
+                    None,
+                )
+                if page:
+                    citations.append(page["id"])
+                    continue
+                for url in urls:
+                    args = json.dumps({"url": url})
+                    if ("open_source", args) not in seen:
+                        trace.append(
+                            dict(action="resolve_search", search_id=ref, url=url)
+                        )
+                        d = d.model_copy(
+                            update={"tool": "open_source", "arguments_json": args}
+                        )
+                        break
+                else:
+                    citations.append(ref)
+                    continue
+                break
+            if not d.tool:
+                d = d.model_copy(update={"citations": list(dict.fromkeys(citations))})
         try:
             order = schedule(d.plan, d.dependencies)
             if d.tool and d.tool not in catalog:
@@ -273,6 +311,14 @@ async def graph(client, q, name, limit, trace, llm):
                 "arguments": args,
                 "text": json.dumps(data, ensure_ascii=False)[:2400],
             }
+            if d.tool == "web_search":
+                leads[fact["id"]] = [
+                    hit["url"]
+                    for hit in data["hits"]
+                    if isinstance(hit, dict) and isinstance(hit.get("url"), str)
+                ]
+            if d.tool == "open_source" and not data.get("text", "").strip():
+                raise ValueError("Empty source")
             seen[key] = fact["id"]
             event.update(success=True, evidence=fact)
             return {"facts": s["facts"] + [fact], "feedback": "", "stalls": 0}
@@ -311,7 +357,7 @@ async def graph(client, q, name, limit, trace, llm):
                 {"question": q, "answer": answer, "evidence": cited[-6:]},
                 Verdict,
             )
-            trace.append(dict(action="verify", **v.model_dump()))
+            trace.append(dict(action="verify", citations=d.citations, **v.model_dump()))
             if v.supported and v.complete:
                 return {"answer": answer}
             feedback = v.feedback

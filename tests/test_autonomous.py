@@ -156,3 +156,51 @@ def test_table_query(tmp_path, monkeypatch):
     (tmp_path / "a.csv").write_text("k,v\na,1\nb,2\n")
     assert tools.table_query("a.csv", "k", "b")["hits"][0]["row"] == 3
     assert tools.symbolic_math(3, 1, 2)["x"] == "1/3"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supported", [True, False])
+async def test_search_citation_requires_open_page(supported):
+    from types import SimpleNamespace
+    from gaia_agent.core import graph
+
+    class FakeClient:
+        async def list_tools(self):
+            return [
+                SimpleNamespace(name=k, inputSchema={})
+                for k in ("web_search", "open_source", "calculate")
+            ]
+
+        async def call_tool(self, name, args):
+            if name == "web_search":
+                return SimpleNamespace(
+                    data={"hits": [{"url": "https://example.org/capital"}]}
+                )
+            assert name == "open_source"
+            return SimpleNamespace(data={"text": "Paris is the capital of France."})
+
+    async def model(model, prompt, data, schema):
+        if schema is Verdict:
+            assert [f["source"] for f in data["evidence"]] == ["open_source"]
+            return Verdict(supported=supported, complete=True, feedback="check")
+        return Decision(
+            plan=[],
+            missing=[],
+            tool="" if data["facts"] else "web_search",
+            arguments_json='{"query":"capital"}',
+            answer="Paris",
+            citations=[1],
+        )
+
+    trace = []
+    run = graph(FakeClient(), "Capital of France?", "", 5, trace, model)
+    if supported:
+        assert await run == "Paris"
+    else:
+        with pytest.raises(ValueError, match="verified"):
+            await run
+    assert [e["tool"] for e in trace if e["action"] == "tool"] == [
+        "web_search",
+        "open_source",
+    ]
+    assert any(e["action"] == "verify" and e["citations"] == [2] for e in trace)
