@@ -1,0 +1,332 @@
+"""Evidence spans: sentences, entries, tables, relevant windows and quote checks.
+
+Everything here works on the text that a tool actually returned. A span carries
+its absolute position in that text, so a citation can be checked in code.
+"""
+
+import re
+import unicodedata
+from dataclasses import dataclass
+
+STOP = set(
+    """a an and are as at be been by did do does for from had has have how in is it its
+    of on or that the their there this to was were what when where which who whom whose
+    why with would you your give provide only just please answer name first last
+    surname using use version english latest same""".split()
+)
+METADATA = re.compile(
+    r"[{}]|\bproperty get\b|\bAnonymous User\b|\"[\w:-]+\"\s*:|\bshowtoc\b"
+    r"|^\s*(?:by|author|authors|contributors?|edited by|posted by|written by)\s*[:\-]",
+    re.I,
+)
+NUMBER_WORDS = {
+    w: i
+    for i, w in enumerate(
+        "zero one two three four five six seven eight nine ten eleven twelve thirteen "
+        "fourteen fifteen sixteen seventeen eighteen nineteen".split()
+    )
+} | {
+    w: 10 * i
+    for i, w in enumerate(
+        "twenty thirty forty fifty sixty seventy eighty ninety".split(), 2
+    )
+}
+
+
+def norm(text):
+    """Case, accent and whitespace folding for comparisons, positions not kept."""
+    text = unicodedata.normalize("NFKD", str(text).casefold())
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    text = re.sub(r"[\u2018\u2019\u201a\u201b`´]", "'", text)
+    text = re.sub(r"[\u201c\u201d\u201e\u00ab\u00bb]", '"', text)
+    text = re.sub(r"[\u2010-\u2015]", "-", text)
+    return " ".join(text.split())
+
+
+def tokens(text):
+    return re.findall(r"\d+(?:\.\d+)?|[^\W\d_]+", norm(text))
+
+
+def terms(text):
+    """Content words of a question, with a crude plural fold."""
+    out = set()
+    for t in tokens(text):
+        if t in STOP or (len(t) < 3 and not t.isdigit()):
+            continue
+        out.add(t)
+        if len(t) > 4 and t.endswith("s") and not t.endswith("ss"):
+            out.add(t[:-1])
+    return out
+
+
+def spoken_numbers(text):
+    """Rewrite spelled-out English numbers ("one hundred thirty two") as digits.
+
+    "and" joins only after hundred or thousand, so "thirty two and five" stays two numbers.
+    """
+    scale = {"hundred": 100, "thousand": 1000}
+    words = list(re.finditer(r"[A-Za-z]+", text))
+    out = []
+    last = 0
+    i = 0
+    while i < len(words):
+        w = words[i][0].lower()
+        if w not in NUMBER_WORDS:
+            i += 1
+            continue
+        total = current = 0
+        prev = None
+        j = i
+        end = words[i].end()
+        while j < len(words):
+            word = words[j][0].lower()
+            gap = text[end:words[j].start()] if j > i else ""
+            if j > i and not re.fullmatch(r"[\s-]*", gap):
+                break
+            if word == "and" and prev in scale and j + 1 < len(words) \
+                    and words[j + 1][0].lower() in NUMBER_WORDS:
+                end = words[j].end()
+                j += 1
+                continue
+            if word in NUMBER_WORDS:
+                value = NUMBER_WORDS[word]
+                if prev is not None and prev not in scale and (
+                    value >= 10 or NUMBER_WORDS.get(prev, 0) < 20
+                ):
+                    break
+                current += value
+            elif word in scale and prev is not None:
+                if word == "hundred":
+                    current = max(1, current) * 100
+                else:
+                    total += max(1, current) * 1000
+                    current = 0
+            else:
+                break
+            prev = word
+            end = words[j].end()
+            j += 1
+        out.append(text[last:words[i].start()])
+        out.append(str(total + current))
+        last = end
+        i = j
+    out.append(text[last:])
+    return "".join(out)
+
+
+@dataclass
+class Unit:
+    start: int
+    end: int
+    text: str
+    kind: str  # "sentence", "row", "header", "heading", "marker"
+    table: int = -1  # index of the table for rows and headers
+
+
+def units(text):
+    """Split rendered text into sentences, table rows, headings and page markers."""
+    out = []
+    table = -1
+    previous_row = False
+    pos = 0
+    for line in text.split("\n"):
+        start, end = pos, pos + len(line)
+        pos = end + 1
+        stripped = line.strip()
+        if not stripped:
+            previous_row = False
+            continue
+        if stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 3:
+            if re.fullmatch(r"\|(?:\s*:?-{2,}:?\s*\|)+", stripped):
+                previous_row = True
+                continue
+            if not previous_row:
+                table += 1
+                out.append(Unit(start, end, line, "header", table))
+            else:
+                out.append(Unit(start, end, line, "row", table))
+            previous_row = True
+            continue
+        previous_row = False
+        if re.match(r"#{1,6} ", stripped):
+            out.append(Unit(start, end, line, "heading"))
+            continue
+        marker = re.match(r"\[PDF page \d+\]", stripped)
+        if marker:
+            out.append(Unit(start, start + marker.end(), marker[0], "marker"))
+            start += marker.end()
+            line = line[marker.end():]
+        # Sentence boundaries: end punctuation followed by space and a capital or quote.
+        cut = 0
+        bounds = [
+            (m.start() + len(m[0].rstrip()), m.end())
+            for m in re.finditer(r"(?<=[.!?])[\"')\]]?\s+(?=[\"'(\[]?[A-Z0-9À-Þ])", line)
+        ]
+        for stop, resume in bounds + [(len(line), len(line))]:
+            seg = line[cut:stop]
+            lead = len(seg) - len(seg.lstrip())
+            seg = seg.strip()
+            if seg:
+                s = start + cut + lead
+                out.append(Unit(s, s + len(seg), seg, "sentence"))
+            cut = resume
+    return out
+
+
+def cells(line):
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def tables(text):
+    """Markdown tables as dicts with header, rows and the absolute row positions."""
+    found = {}
+    for u in units(text):
+        if u.kind == "header":
+            found[u.table] = {"header": cells(u.text), "rows": [], "positions": [],
+                              "start": u.start, "heading": ""}
+        elif u.kind == "row" and u.table in found:
+            t = found[u.table]
+            row = cells(u.text)
+            key = tuple(row)
+            # Overlapping reads repeat rows. Keep the first copy only.
+            if key in {tuple(r) for r in t["rows"]}:
+                continue
+            t["rows"].append(row)
+            t["positions"].append(u.start)
+    heading = ""
+    marks = [(m.start(), m[1]) for m in re.finditer(r"^#{1,6} (.+)$", text, re.M)]
+    out = []
+    for t in found.values():
+        heading = ""
+        for pos, title in marks:
+            if pos < t["start"]:
+                heading = title.strip()
+        t["heading"] = heading
+        out.append(t)
+    return out
+
+
+def entries(text):
+    """Blocks between headings. A block is one entry of a log, list or article."""
+    marks = [m.start() for m in re.finditer(r"^#{1,6} ", text, re.M)]
+    bounds = [0] + marks + [len(text)]
+    out = []
+    for a, b in zip(bounds, bounds[1:]):
+        if b > a and text[a:b].strip():
+            out.append((a, b))
+    return out or [(0, len(text))]
+
+
+def is_metadata(segment):
+    """Page metadata, navigation and bylines are no evidence for a role in prose."""
+    s = segment.strip()
+    if METADATA.search(s):
+        return True
+    letters = sum(c.isalpha() for c in s)
+    return len(s) > 40 and letters / len(s) < 0.45
+
+
+def locate(quote, text):
+    """Absolute position of a quote in text, tolerant of case, accents, spaces and '...'.
+
+    Returns -1 when the quote is not in the text. Each elided part must occur in order.
+    """
+    q = norm(quote).strip(" .\"'")
+    if len(q) < 3:
+        return -1
+    folded, index = _folded(text)
+    parts = [p.strip(" .\"'") for p in re.split(r"\.\.\.|…|\[…\]", q) if p.strip(" .\"'")]
+    pos = 0
+    first = -1
+    for p in parts:
+        at = folded.find(p, pos)
+        if at < 0:
+            return -1
+        if first < 0:
+            first = at
+        pos = at + len(p)
+    return index[first] if first >= 0 else -1
+
+
+def _folded(text):
+    """Folded text with a map back to the original positions."""
+    out = []
+    index = []
+    space = False
+    for i, ch in enumerate(text):
+        piece = norm(ch) if not ch.isspace() else " "
+        if piece == " " or piece == "":
+            if ch.isspace() and not space and out:
+                out.append(" ")
+                index.append(i)
+                space = True
+            continue
+        space = False
+        for c in piece:
+            out.append(c)
+            index.append(i)
+    return "".join(out), index
+
+
+def unit_at(text, pos):
+    for u in units(text):
+        if u.start <= pos < max(u.end, u.start + 1):
+            return u
+    return None
+
+
+def windows(text, wanted, budget, keep=()):
+    """Relevant, overlapping sentence windows with positions, best first.
+
+    wanted: weighted terms {term: weight}. keep: positions that must stay visible.
+    Table rows bring their header. Each window shows the unit before and after.
+    """
+    if len(text) <= budget:
+        return text
+    us = units(text)
+    if not us:
+        return text[:budget]
+    headers = {u.table: u for u in us if u.kind == "header"}
+
+    def score(u):
+        found = terms(u.text)
+        value = sum(w for t, w in wanted.items() if t in found)
+        if u.kind in ("sentence", "row") and is_metadata(u.text):
+            value *= 0.2
+        return value
+
+    ranked = sorted(range(len(us)), key=lambda i: (-score(us[i]), i))
+    forced = [i for i, u in enumerate(us) if any(u.start <= p < u.end + 1 for p in keep)]
+    chosen = list(dict.fromkeys(forced + [i for i in ranked if score(us[i]) > 0]))
+    if not chosen:
+        chosen = [0]
+    spans = []
+    shown = set()
+    used = 0
+    for i in chosen:
+        lo, hi = max(0, i - 1), min(len(us) - 1, i + 1)
+        group = list(range(lo, hi + 1))
+        u = us[i]
+        if u.kind == "row" and u.table in headers:
+            group = [us.index(headers[u.table])] + [g for g in group if us[g].kind != "header"]
+        # Skip what an earlier window already shows, also repeated copies of a passage.
+        group = [
+            g for g in group
+            if not any(a <= us[g].start < b for a, b, _ in spans)
+            and (us[g].kind == "header" or norm(us[g].text) not in shown)
+        ]
+        if not group:
+            continue
+        piece = "\n".join(us[g].text.strip() for g in group)
+        cost = len(piece) + 12
+        if used + cost > budget:
+            if spans:
+                continue
+            piece = u.text.strip()[: budget - 12]
+            cost = len(piece) + 12
+        spans.append((us[group[0]].start, us[group[-1]].end, piece))
+        shown.update(norm(us[g].text) for g in group)
+        used += cost
+        if used >= budget - 40:
+            break
+    return "\n[…]\n".join(f"[@{a}] {piece}" for a, _, piece in spans)

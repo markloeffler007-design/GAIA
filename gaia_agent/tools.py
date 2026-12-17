@@ -361,9 +361,18 @@ def decode_audio(raw):
 
 @lru_cache(4)
 def speech(path, mtime):
-    segments, info = whisper().transcribe(
-        decode_audio(path.read_bytes()), vad_filter=True, beam_size=5
-    )
+    try:
+        model = whisper()
+    except Exception as exc:  # noqa: BLE001 - report the missing model, not a stack
+        raise ToolError(
+            "missing_model: local speech model unavailable (install faster-whisper and cache "
+            f"WHISPER_MODEL weights): {type(exc).__name__}"
+        ) from exc
+    try:
+        audio = decode_audio(path.read_bytes())
+    except Exception as exc:  # noqa: BLE001
+        raise ToolError(f"broken_file: audio could not be decoded ({type(exc).__name__})") from exc
+    segments, info = model.transcribe(audio, vad_filter=True, beam_size=5)
     return info.language, [
         {"start": s.start, "end": s.end, "text": s.text} for s in segments
     ]
@@ -371,10 +380,25 @@ def speech(path, mtime):
 
 @app.tool()
 def transcribe_file(name: str, needle: str = "", offset: int = 0) -> dict:
-    """Local audio/video fallback. Requires cached Whisper weights."""
+    """Local audio/video transcript. Start without needle; read more with next_offset."""
+    from .spans import spoken_numbers
+
     p = local(name)
     lang, rows = speech(p, p.stat().st_mtime_ns)
-    return dict(language=lang, **select(rows, needle, offset, 25))
+    if not rows or not any(r["text"].strip() for r in rows):
+        raise ToolError("empty_transcript: no speech was recognized")
+    result = select(rows, needle, offset, 25)
+    if needle and not result["hits"]:
+        # A phrase filter that matches nothing falls back to the plain transcript once.
+        result = select(rows, "", offset, 25)
+        result["fallback"] = f"no segment matched {needle[:60]!r}; unfiltered transcript"
+    joined = " ".join(r["text"].strip() for r in result["hits"])
+    result["transcript"] = joined
+    digits = spoken_numbers(joined)
+    if digits != joined:
+        result["transcript_digits"] = digits
+    result["segments"] = len(rows)
+    return dict(language=lang, **result)
 
 
 @app.tool()
@@ -542,6 +566,109 @@ def sheet_read(
         }
     finally:
         book.close()
+
+
+def sheet_grid(name, sheet="", limit=20000):
+    """Read the used range of one sheet in blocks of at most 400 cells."""
+    import openpyxl
+    from openpyxl.utils import get_column_letter
+
+    book = openpyxl.load_workbook(local(name), read_only=True, data_only=True, keep_links=False)
+    try:
+        ws = book[sheet] if sheet else book[book.sheetnames[0]]
+        width = max(1, min(ws.max_column or 1, 200))
+        height = ws.max_row or 1
+        step = max(1, 400 // width)
+        grid = {}
+        blocks = 0
+        for top in range(1, height + 1, step):
+            blocks += 1
+            for i, row in enumerate(ws.iter_rows(min_row=top, max_row=min(height, top + step - 1),
+                                                 min_col=1, max_col=width, values_only=True), top):
+                for j, v in enumerate(row, 1):
+                    if v is not None and str(v).strip() != "":
+                        grid[(i, j)] = v
+            if len(grid) > limit:
+                raise ValueError("Sheet larger than the cell limit")
+        return ws.title, book.sheetnames, grid, blocks, get_column_letter
+    finally:
+        book.close()
+
+
+def sheet_layout(grid):
+    """Header row, label column and data rows of a simple list-shaped sheet."""
+    rows = sorted({i for i, _ in grid})
+    header_row = next(
+        (i for i in rows if sum(isinstance(v, str) for (r, _), v in grid.items() if r == i) >= 2), None
+    )
+    if header_row is None:
+        raise ValueError("No header row with at least two names")
+    header = {j: str(v).strip() for (i, j), v in grid.items() if i == header_row}
+    data = [i for i in rows if i > header_row]
+    label = min(header)
+    totals = [i for i in data if re.search(r"\b(?:total|sum|subtotal|gesamt|summe)\b",
+                                            str(grid.get((i, label), "")), re.I)]
+    return header_row, header, label, [i for i in data if i not in totals], totals
+
+
+def as_decimal(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float, Decimal)):
+        return Decimal(str(v))
+    text = re.sub(r"[\s$€£,]", "", str(v))
+    return Decimal(text) if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", text) else None
+
+
+def sheet_profile(name, sheet=""):
+    title, names, grid, blocks, letter = sheet_grid(name, sheet)
+    header_row, header, label, data, totals = sheet_layout(grid)
+    columns = []
+    for j, h in sorted(header.items()):
+        values = [grid.get((i, j)) for i in data]
+        numbers = [as_decimal(v) for v in values if v is not None]
+        numeric = [n for n in numbers if n is not None]
+        columns.append(dict(column=letter(j), name=h, numeric=bool(numeric) and len(numeric) == len(numbers),
+                            filled=len(numbers), missing=len(data) - len(numbers),
+                            **({"sum": str(sum(numeric))} if numeric and len(numeric) == len(numbers) else {})))
+    duplicate = sorted({c["name"] for c in columns if [d["name"].casefold() for d in columns].count(c["name"].casefold()) > 1})
+    return dict(sheet=title, sheets=names, header_row=header_row, label_column=letter(label),
+                data_rows=[data[0], data[-1]] if data else [], row_count=len(data),
+                total_rows=totals, duplicate_headers=duplicate, blocks=blocks, columns=columns)
+
+
+@app.tool()
+def sheet_total(name: str, sheet: str = "", columns: list[str] | None = None,
+                exclude: list[str] | None = None) -> dict:
+    """Sum whole XLSX columns by header name with exact decimals. Total rows are skipped."""
+    title, _, grid, blocks, letter = sheet_grid(name, sheet)
+    header_row, header, label, data, totals = sheet_layout(grid)
+    by_name = {}
+    for j, h in header.items():
+        by_name.setdefault(h.casefold(), []).append(j)
+    unknown = [c for c in (columns or []) + (exclude or []) if c.casefold() not in by_name]
+    if unknown:
+        raise ValueError("Unknown column " + ", ".join(unknown) + "; headers: " + ", ".join(header.values()))
+    if columns:
+        chosen = [j for c in columns for j in by_name[c.casefold()]]
+    else:
+        skip = {j for c in exclude or [] for j in by_name[c.casefold()]} | {label}
+        chosen = [j for j in sorted(header) if j not in skip]
+    parts = []
+    total = Decimal(0)
+    for j in dict.fromkeys(chosen):
+        values = [(i, as_decimal(grid[(i, j)])) for i in data if (i, j) in grid]
+        if any(v is None for _, v in values):
+            raise ValueError(f"Column {header[j]} has non-numeric cells")
+        subtotal = sum((v for _, v in values), Decimal(0))
+        total += subtotal
+        parts.append(dict(column=letter(j), name=header[j], summands=len(values),
+                          missing=len(data) - len(values),
+                          cells=f"{letter(j)}{data[0]}:{letter(j)}{data[-1]}" if data else "",
+                          subtotal=str(subtotal)))
+    return dict(sheet=title, columns=parts, excluded=[header[j] for j in sorted(header) if j not in chosen],
+                skipped_total_rows=totals, rows=len(data), blocks=blocks, total=str(total),
+                total_2dp=str(total.quantize(Decimal("0.01"))))
 
 
 @lru_cache(1)

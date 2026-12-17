@@ -69,8 +69,10 @@ async def test_repeated_source_with_missing_fields(monkeypatch, accept):
     if accept:
         assert await attempt == "Jules"
     else:
-        assert await attempt == "Jules"
+        # A rejected draft is kept in the trace but never returned as the solution.
+        assert await attempt == ""
         assert trace[-1]["action"] == "partial"
+        assert any(e["action"] == "draft" and e["answer"] == "Jules" for e in trace)
     assert reads == [url]
     assert [e["action"] for e in trace].count("repair_arguments") == 1
     assert any(e["action"] == "verify" for e in trace)
@@ -135,10 +137,12 @@ async def test_species_uses_local_frames_and_verifier(monkeypatch, tmp_path):
             trace,
             llm=model,
         )
-        == "2"
+        == ""
     )
-    assert trace[-3]["counts"] == [1, 1, 1, 2]
-    assert trace[-2]["complete"] is False
+    # The sampled maximum is a lower bound: kept as a draft, not released.
+    assert trace[-4]["counts"] == [1, 1, 1, 2]
+    assert trace[-3]["complete"] is False
+    assert trace[-2] == dict(action="draft", answer="2", reason="lower bound from sampled frames")
     assert trace[-1]["action"] == "partial"
 
 

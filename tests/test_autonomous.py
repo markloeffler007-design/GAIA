@@ -200,8 +200,9 @@ async def test_search_citation_requires_open_page(supported):
     if supported:
         assert await run == "Paris"
     else:
-        assert await run == "Paris"
+        assert await run == ""
         assert trace[-1]["action"] == "partial"
+        assert any(e["action"] == "draft" and e["answer"] == "Paris" for e in trace)
     assert [e["tool"] for e in trace if e["action"] == "tool"] == [
         "web_search",
         "open_source",

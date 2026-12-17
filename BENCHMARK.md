@@ -50,3 +50,15 @@ Bei HTTP 404 der Kurs-API versucht der Runner mit vorhandenem `HF_TOKEN` oder ei
 Für visuelle Artenzählungen eine erlaubte MP4 unter `GAIA_DATA/VIDEO_ID.mp4` bereitlegen. In `gaia_agent` ist der automatische Videoabruf standardmäßig ausgeschaltet. Einstellungen und Grenzen der Stichprobe stehen in [TOOLS.md](TOOLS.md).
 
 `python -m gaia_agent diagnose --run-id demo` liest vorhandene Ergebnisse und Ereignisse ohne Modellaufrufe und ohne Antworten auszugeben. Die Anzeige enthält nur den letzten Versuch je Aufgabe. Bei älteren Protokollen prüft sie abgelehnte Rechenausdrücke erneut mit dem lokalen Parser. Fehlende Ereignisse lassen sich nicht rekonstruieren. Neue Läufe melden Start und Ende jeder Aufgabe auf stderr. Das Ende wegen Schrittlimit oder Stillstand ist als stop-Ereignis erkennbar. Ein fehlgeschlagener Werkzeugaufruf kann durch Neuplanung korrigiert werden.
+
+## Vergleich nach Lauf 4
+
+Jeder Vergleich bekommt eine neue Run-ID, denn `resume` überspringt frühere `ok`-Aufgaben und mischt alte Erfolge mit neuen Versuchen. Modelle (`qwen3:8b` für Text, `qwen2.5vl:3b` für Vision), Aufgaben-IDs, Anhänge, Modus und Budgets bleiben gleich.
+
+```powershell
+python -m gaia_agent benchmark --start 0 --limit 20 --run-id lauf5
+python -m gaia_agent report --run-id lauf5 --baseline lauf4
+python -m gaia_agent report --run-id lauf5 --baseline lauf4 --gold referenzen.json
+```
+
+`report` schreibt `report.json` mit Status, Antwort, Antwortänderung gegenüber der Ausgangsversion, Entwurf, Zeit, Modellaufrufen, Tokens, Werkzeugfehlern und Wiederholungen je Aufgabe. Mit einer autorisierten Referenzdatei zählt es richtige Freigaben, falsche Freigaben, abgelehnte richtige Entwürfe, leere Antworten und den Anteil korrekter Antworten an allen Freigaben, per lokalem Exact Match. Das ist keine offizielle Accuracy. Ohne Referenz bleibt die Bewertung `unknown`. Referenzdateien gehören nicht ins Repository.
