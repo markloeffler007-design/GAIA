@@ -157,6 +157,34 @@ async def ensure_course_file(http, task):
     return source
 
 
+def run_metadata():
+    """Commit, model digests and limits of this run, so that runs can be compared fairly."""
+    import subprocess
+
+    from webagent.agent import NUM_PREDICT, context_size
+
+    def git(*args):
+        try:
+            return subprocess.run(["git", *args], cwd=Path(__file__).resolve().parent.parent, capture_output=True,
+                                  text=True, timeout=10).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    digests = {}
+    try:
+        with httpx.Client(trust_env=False, timeout=5) as c:
+            tags = c.get("http://127.0.0.1:11434/api/tags").json().get("models", [])
+        wanted = set(models().values())
+        digests = {m["name"]: m.get("digest", "")[:16] for m in tags if m.get("name") in wanted}
+    except (httpx.HTTPError, ValueError):
+        digests = {"error": "ollama unavailable"}
+    knobs = ("GAIA_FACT_CHARS", "GAIA_VIDEO_FRAMES", "GAIA_VIDEO_VOTES", "GAIA_VIDEO_ADAPTIVE",
+             "GAIA_VIDEO_DOWNLOAD", "GAIA_FILE_WEB", "GAIA_HEURISTICS", "OLLAMA_NUM_CTX")
+    return {"commit": git("rev-parse", "HEAD"), "dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
+            "model_digests": digests, "num_ctx": context_size(), "num_predict": NUM_PREDICT,
+            "settings": {k: os.environ[k] for k in knobs if k in os.environ}}
+
+
 async def prepare(a):
     if a.dataset:
         raw = load(a.dataset)
@@ -197,6 +225,7 @@ async def prepare(a):
             "python": platform.python_version(),
             "split": a.split or ("local" if a.dataset else "course"),
             "jobs": a.jobs,
+            "metadata": run_metadata(),
         },
     )
     return await execute(root)
@@ -403,7 +432,13 @@ def report(root, baseline=None, gold=None):
             code_rejections=c.get("verify_override", 0),
         )
         if k in before:
-            row["previous_answer"] = before[k].get("answer", "")
+            b = before[k]
+            bc = b.get("counts", {})
+            row["previous_answer"] = b.get("answer", "")
+            row["previous_status"] = b.get("status", "")
+            row["previous_seconds"] = round(b.get("seconds", 0), 1)
+            row["previous_model_calls"] = bc.get("usage", 0)
+            row["previous_tokens"] = bc.get("prompt", 0) + bc.get("completion", 0)
             row["answer_changed"] = row["previous_answer"].strip() != row["answer"].strip()
         released = r["status"] == "ok" and row["answer"].strip() != ""
         if k in refs:
@@ -430,6 +465,7 @@ def report(root, baseline=None, gold=None):
         precision=summary["correct_release"] / graded if refs and graded else None,
         seconds=round(sum(r["seconds"] for r in rows), 1),
         model_calls=sum(r["model_calls"] for r in rows), tokens=sum(r["tokens"] for r in rows),
+        metadata=load(root / "config.json").get("metadata", {}) if (root / "config.json").exists() else {},
         rows=rows,
     )
     save(root / "report.json", result)

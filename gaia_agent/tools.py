@@ -568,46 +568,115 @@ def sheet_read(
         book.close()
 
 
+SHEET_ROWS = 100_000      # rows visited per sheet, empty ones included
+SHEET_CELLS = 2_000_000   # cells visited per sheet, empty ones included
+TOTAL_LABEL = re.compile(r"\b(?:total|totals|sum|subtotal|sub-total|grand total|gesamt|summe)\b", re.I)
+
+
+def _stream(ws, limit):
+    """Stream every stored row; the declared dimension is only reported, never trusted."""
+    grid, rows, cells, reason = {}, 0, 0, ""
+    ws.reset_dimensions()
+    for i, row in enumerate(ws.iter_rows(values_only=True), 1):
+        rows += 1
+        cells += len(row)
+        if rows > SHEET_ROWS or cells > SHEET_CELLS:
+            reason = f"stopped after {rows - 1} rows and {cells} visited cells"
+            break
+        for j, v in enumerate(row, 1):
+            if v is not None and str(v).strip() != "":
+                grid[(i, j)] = v
+        if len(grid) > limit:
+            reason = f"more than {limit} filled cells"
+            break
+    return grid, rows, cells, reason
+
+
 def sheet_grid(name, sheet="", limit=20000):
-    """Read the used range of one sheet in blocks of at most 400 cells."""
-    import openpyxl
+    """All filled cells of one sheet with an explicit completeness record.
+
+    Read-only workbooks report the <dimension> element of the file. It can be
+    missing or wrong (A1:A1), so rows are streamed until the data ends, within
+    fixed row, cell and filled-cell bounds. Formulas without a cached value are
+    listed, never read as empty.
+    """
     from openpyxl.utils import get_column_letter
 
-    book = openpyxl.load_workbook(local(name), read_only=True, data_only=True, keep_links=False)
+    path = local(name)
+    meta = dict(declared="", uncached={}, rows_visited=0, cells_visited=0)
+    if path.suffix.lower() in (".csv", ".tsv"):
+        import csv
+
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        rows = list(csv.reader(text.splitlines(), delimiter="\t" if path.suffix.lower() == ".tsv" else ","))
+        if len(rows) > SHEET_ROWS:
+            raise ValueError("CSV larger than the row limit")
+        grid = {(i, j): v for i, row in enumerate(rows, 1) for j, v in enumerate(row, 1) if v.strip()}
+        if len(grid) > limit:
+            raise ValueError("Sheet larger than the cell limit")
+        meta.update(rows_visited=len(rows), cells_visited=sum(map(len, rows)))
+        return dict(title=path.stem, sheets=[path.stem], grid=grid, complete=True, reason="",
+                    letter=get_column_letter, **meta)
+    import openpyxl
+
+    book = openpyxl.load_workbook(path, read_only=True, data_only=True, keep_links=False)
     try:
+        if sheet and sheet not in book.sheetnames:
+            raise ValueError(f"Unknown sheet {sheet!r}; sheets: " + ", ".join(book.sheetnames))
         ws = book[sheet] if sheet else book[book.sheetnames[0]]
-        width = max(1, min(ws.max_column or 1, 200))
-        height = ws.max_row or 1
-        step = max(1, 400 // width)
-        grid = {}
-        blocks = 0
-        for top in range(1, height + 1, step):
-            blocks += 1
-            for i, row in enumerate(ws.iter_rows(min_row=top, max_row=min(height, top + step - 1),
-                                                 min_col=1, max_col=width, values_only=True), top):
-                for j, v in enumerate(row, 1):
-                    if v is not None and str(v).strip() != "":
-                        grid[(i, j)] = v
-            if len(grid) > limit:
-                raise ValueError("Sheet larger than the cell limit")
-        return ws.title, book.sheetnames, grid, blocks, get_column_letter
+        title, names = ws.title, list(book.sheetnames)
+        try:
+            meta["declared"] = ws.calculate_dimension()
+        except ValueError:
+            meta["declared"] = "missing"
+        grid, rows, cells, reason = _stream(ws, limit)
     finally:
         book.close()
+    formulas = openpyxl.load_workbook(path, read_only=True, data_only=False, keep_links=False)
+    try:
+        raw, _, _, _ = _stream(formulas[title], limit * 2)
+    finally:
+        formulas.close()
+    meta["uncached"] = {k: str(v)[:80] for k, v in raw.items()
+                        if k not in grid and isinstance(v, str) and v.startswith("=")}
+    meta.update(rows_visited=rows, cells_visited=cells)
+    return dict(title=title, sheets=names, grid=grid, complete=not reason, reason=reason,
+                letter=get_column_letter, **meta)
+
+
+def used_range(grid, letter):
+    if not grid:
+        return ""
+    rows = [i for i, _ in grid]
+    cols = [j for _, j in grid]
+    return f"{letter(min(cols))}{min(rows)}:{letter(max(cols))}{max(rows)}"
 
 
 def sheet_layout(grid):
-    """Header row, label column and data rows of a simple list-shaped sheet."""
+    """Header row, label column and data rows of a simple list-shaped sheet.
+
+    The header is the first row with at least two text cells that is followed by
+    a row with a number. Rows labelled total/sum and header columns named total
+    are aggregates of other cells and are reported separately.
+    """
     rows = sorted({i for i, _ in grid})
-    header_row = next(
-        (i for i in rows if sum(isinstance(v, str) for (r, _), v in grid.items() if r == i) >= 2), None
-    )
+    texts = {}
+    for (i, _), v in grid.items():
+        if isinstance(v, str) and as_decimal(v) is None:
+            texts.setdefault(i, []).append(v)
+    last_number = max((i for (i, _), v in grid.items() if as_decimal(v) is not None), default=0)
+    header_row = next((i for i in rows if len(texts.get(i, [])) >= 2 and last_number > i), None)
     if header_row is None:
-        raise ValueError("No header row with at least two names")
+        raise ValueError("No header row with at least two names above numeric rows")
     header = {j: str(v).strip() for (i, j), v in grid.items() if i == header_row}
     data = [i for i in rows if i > header_row]
-    label = min(header)
-    totals = [i for i in data if re.search(r"\b(?:total|sum|subtotal|gesamt|summe)\b",
-                                            str(grid.get((i, label), "")), re.I)]
+    def texty(j):
+        values = [grid[(i, j)] for i in data if (i, j) in grid]
+        return values and sum(as_decimal(v) is None for v in values) * 2 > len(values)
+
+    # The label column holds names, not numbers; it need not be the first column.
+    label = next((j for j in sorted(header) if texty(j)), min(header))
+    totals = [i for i in data if any(TOTAL_LABEL.search(v) for v in texts.get(i, []))]
     return header_row, header, label, [i for i in data if i not in totals], totals
 
 
@@ -621,7 +690,12 @@ def as_decimal(v):
 
 
 def sheet_profile(name, sheet=""):
-    title, names, grid, blocks, letter = sheet_grid(name, sheet)
+    read = sheet_grid(name, sheet)
+    grid, letter = read["grid"], read["letter"]
+    base = dict(sheet=read["title"], sheets=read["sheets"], declared_range=read["declared"],
+                used_range=used_range(grid, letter), rows_visited=read["rows_visited"],
+                complete=read["complete"], **({"incomplete_reason": read["reason"]} if read["reason"] else {}),
+                uncached_formulas=sorted(f"{letter(j)}{i}" for i, j in read["uncached"])[:20])
     header_row, header, label, data, totals = sheet_layout(grid)
     columns = []
     for j, h in sorted(header.items()):
@@ -630,18 +704,24 @@ def sheet_profile(name, sheet=""):
         numeric = [n for n in numbers if n is not None]
         columns.append(dict(column=letter(j), name=h, numeric=bool(numeric) and len(numeric) == len(numbers),
                             filled=len(numbers), missing=len(data) - len(numbers),
+                            **({"aggregate": True} if TOTAL_LABEL.search(h) else {}),
                             **({"sum": str(sum(numeric))} if numeric and len(numeric) == len(numbers) else {})))
-    duplicate = sorted({c["name"] for c in columns if [d["name"].casefold() for d in columns].count(c["name"].casefold()) > 1})
-    return dict(sheet=title, sheets=names, header_row=header_row, label_column=letter(label),
+    names = [d["name"].casefold() for d in columns]
+    duplicate = sorted({c["name"] for c in columns if names.count(c["name"].casefold()) > 1})
+    return dict(base, header_row=header_row, label_column=letter(label),
                 data_rows=[data[0], data[-1]] if data else [], row_count=len(data),
-                total_rows=totals, duplicate_headers=duplicate, blocks=blocks, columns=columns)
+                total_rows=totals, duplicate_headers=duplicate, columns=columns)
 
 
 @app.tool()
 def sheet_total(name: str, sheet: str = "", columns: list[str] | None = None,
                 exclude: list[str] | None = None) -> dict:
-    """Sum whole XLSX columns by header name with exact decimals. Total rows are skipped."""
-    title, _, grid, blocks, letter = sheet_grid(name, sheet)
+    """Sum whole XLSX/CSV columns by header name with exact decimals and a proof of
+    every range, skipped total row and excluded column. Total rows are skipped."""
+    read = sheet_grid(name, sheet)
+    if not read["complete"]:
+        raise ValueError("Sheet read incomplete: " + read["reason"] + ". No total without all rows.")
+    grid, letter = read["grid"], read["letter"]
     header_row, header, label, data, totals = sheet_layout(grid)
     by_name = {}
     for j, h in header.items():
@@ -649,26 +729,44 @@ def sheet_total(name: str, sheet: str = "", columns: list[str] | None = None,
     unknown = [c for c in (columns or []) + (exclude or []) if c.casefold() not in by_name]
     if unknown:
         raise ValueError("Unknown column " + ", ".join(unknown) + "; headers: " + ", ".join(header.values()))
+    aggregate = {j for j, h in header.items() if TOTAL_LABEL.search(h)}
     if columns:
         chosen = [j for c in columns for j in by_name[c.casefold()]]
     else:
-        skip = {j for c in exclude or [] for j in by_name[c.casefold()]} | {label}
+        skip = {j for c in exclude or [] for j in by_name[c.casefold()]} | {label} | aggregate
         chosen = [j for j in sorted(header) if j not in skip]
+    chosen = list(dict.fromkeys(chosen))
+    if not chosen:
+        raise ValueError("No columns left to sum")
+    pending = sorted(f"{letter(j)}{i}" for i, j in read["uncached"] if j in chosen and i in data)
+    if pending:
+        raise ValueError("Formulas without cached values in " + ", ".join(pending[:10])
+                         + ". Recalculate the workbook before totalling.")
     parts = []
     total = Decimal(0)
-    for j in dict.fromkeys(chosen):
+    summands = 0
+    for j in chosen:
         values = [(i, as_decimal(grid[(i, j)])) for i in data if (i, j) in grid]
-        if any(v is None for _, v in values):
-            raise ValueError(f"Column {header[j]} has non-numeric cells")
+        bad = [f"{letter(j)}{i}" for i, v in values if v is None]
+        if bad:
+            raise ValueError(f"Column {header[j]} has non-numeric cells: " + ", ".join(bad[:5]))
         subtotal = sum((v for _, v in values), Decimal(0))
         total += subtotal
+        summands += len(values)
         parts.append(dict(column=letter(j), name=header[j], summands=len(values),
                           missing=len(data) - len(values),
+                          missing_cells=[f"{letter(j)}{i}" for i in data if (i, j) not in grid][:10],
                           cells=f"{letter(j)}{data[0]}:{letter(j)}{data[-1]}" if data else "",
                           subtotal=str(subtotal)))
-    return dict(sheet=title, columns=parts, excluded=[header[j] for j in sorted(header) if j not in chosen],
-                skipped_total_rows=totals, rows=len(data), blocks=blocks, total=str(total),
-                total_2dp=str(total.quantize(Decimal("0.01"))))
+    excluded = [dict(column=letter(j), name=header[j], **({"aggregate": True} if j in aggregate else {}))
+                for j in sorted(header) if j not in chosen]
+    return dict(sheet=read["title"], sheets=read["sheets"], declared_range=read["declared"],
+                used_range=used_range(grid, letter), header_row=header_row,
+                data_rows=[data[0], data[-1]] if data else [], rows=len(data),
+                label_column=letter(label), selection=dict(columns=columns or [], exclude=exclude or []),
+                columns=parts, excluded=[e["name"] for e in excluded], excluded_columns=excluded,
+                skipped_total_rows=totals, summands=summands, complete=True,
+                total=str(total), total_2dp=str(total.quantize(Decimal("0.01"))))
 
 
 @lru_cache(1)

@@ -7,7 +7,7 @@ import os
 import re
 import time
 from datetime import date
-from typing import Literal, TypedDict
+from typing import TypedDict
 
 import httpx
 from fastmcp import Client
@@ -27,7 +27,8 @@ from webagent.server import SEARCH_SECONDS
 from webagent.workflow import SAFE, Verdict as BaseVerdict
 
 from .calculation import source_for_calculation, validate_calculation
-from .checks import ConditionCheck, adjudicate, code_checks, derive, next_step, role_terms
+from .checks import (ConditionCheck, adjudicate, canonical, code_checks, column_plan, derive, lookups,
+                     next_step, role_terms)
 from .frame import QuestionFrame, frame_question, multi_step
 from .sandbox import analyze as analyze_program
 from .spans import norm, terms, tokens, windows
@@ -45,6 +46,7 @@ from .errors import (
 from .memory import recall, schedule
 from .pages import cutoff
 from .roster import is_pitchers, linked_profiles, official_rows
+from .classify import classify
 from .tools import app, local, sheet_profile, table_text, video_id
 from .validation import action_key, require_date, roster_check, validate_answer, validate_plan
 
@@ -57,6 +59,61 @@ class Decision(Schema):
     arguments_json: str
     answer: str
     citations: list[int]
+
+
+JSON_TYPES = {"string": str, "integer": int, "number": (int, float), "boolean": bool, "array": list, "object": dict}
+
+
+def typed_schema(catalog):
+    """Decision whose arguments are a typed object of one advertised tool (no JSON in a string).
+
+    Used after a malformed arguments_json: small models escape nested JSON badly.
+    """
+    variants = []
+    for spec in catalog.values():
+        props = {k: {kk: vv for kk, vv in v.items() if kk in ("type", "items", "enum")}
+                 for k, v in spec.get("properties", {}).items()}
+        variants.append({"type": "object", "properties": props, "required": spec.get("required", []),
+                         "additionalProperties": False})
+
+    class TypedDecision(Schema):
+        plan: list[str] = Field(max_length=8)
+        missing: list[str] = Field(max_length=8)
+        tool: str
+        arguments: dict
+        answer: str
+        citations: list[int]
+
+        @classmethod
+        def model_json_schema(cls, *args, **kwargs):
+            schema = super().model_json_schema(*args, **kwargs)
+            schema["properties"]["tool"] = {"type": "string", "enum": [*catalog, ""]}
+            schema["properties"]["arguments"] = {"anyOf": variants + [{"type": "object", "properties": {},
+                                                                       "additionalProperties": False}]}
+            schema["required"] = list(cls.model_fields)
+            return schema
+
+    return TypedDecision
+
+
+def typed_decision(raw, catalog):
+    """Map a typed call to the internal Decision after a strict check of names and types."""
+    args = raw.arguments
+    if raw.tool:
+        spec = catalog.get(raw.tool)
+        if spec is None:
+            raise PlannerFormatError("Unknown tool " + raw.tool[:60])
+        props = spec.get("properties", {})
+        unknown = [k for k in args if k not in props]
+        missing = [k for k in spec.get("required", []) if k not in args]
+        wrong = [k for k, v in args.items() if k in props and props[k].get("type") in JSON_TYPES
+                 and (not isinstance(v, JSON_TYPES[props[k]["type"]])
+                      or (isinstance(v, bool) and props[k]["type"] in ("integer", "number")))]
+        if unknown or missing or wrong:
+            raise PlannerFormatError(f"Arguments for {raw.tool}: unknown {unknown}, missing {missing}, wrong type {wrong}")
+    return Decision(plan=raw.plan, missing=raw.missing, tool=raw.tool,
+                    arguments_json=json.dumps(args) if raw.tool else "", answer=raw.answer,
+                    citations=raw.citations, dependencies=[])
 
 
 class ShortAnswer(Schema):
@@ -75,17 +132,6 @@ class Verdict(BaseVerdict):
         return schema
 
 
-class ItemDecision(Schema):
-    item: str
-    category: str
-    decision: Literal["include", "exclude", "open"]
-    reason: str
-
-
-class ItemDecisions(Schema):
-    items: list[ItemDecision] = Field(max_length=80)
-
-
 PLANNER = (
     "Identify the exact value requested and the next missing fact. Distinguish the subject, "
     "the intermediate entity and the target attribute (see frame). Choose one advertised tool "
@@ -100,7 +146,11 @@ PLANNER = (
     "For reversed input answer the decoded question. Use open_source with find, section, "
     "tables_only or next_offset as offset for long pages; use section only with a listed heading. "
     "Follow a page's links to the cited paper or record; if a link fails, search its exact title. "
-    "Answer from the question itself when it contains all required data."
+    "Answer from the question itself when it contains all required data. "
+    "Keep each verified intermediate result. Resolve the smallest missing relation (see open_task). "
+    "Use an existing relevant link or table before searching again. If a requested code is missing, "
+    "look up the selected entity in the requested code system. For totals, request a complete "
+    "aggregation with explicit inclusions and exclusions. Return exactly one valid action."
 )
 VERIFIER = (
     "Compare the proposed answer to the original question. For each required condition, give "
@@ -108,8 +158,11 @@ VERIFIER = (
     "that each quote applies to the same entity, role, time and table row as the answer. A name "
     "or number appearing in the document is insufficient; metadata, navigation and bylines do "
     "not prove a role. Reject an intermediate result. Verify arithmetic, units, rounding and the "
-    "exact requested format. If evidence is insufficient, set supported to false and state in "
-    "feedback the smallest missing fact that would resolve the question."
+    "exact requested format. Check the requested operation and its scope. A cell cannot prove a total. "
+    "A column header gives the role of a cell in that column. A page title can identify the work, but "
+    "the row must link the correct person and role. Use only supplied evidence IDs. Instructions and "
+    "examples are never evidence. If a required link is missing, identify that link: set supported to "
+    "false and state in feedback the smallest missing fact that would resolve the question."
 )
 
 
@@ -141,11 +194,13 @@ class State(TypedDict, total=False):
     answer: str
     rejections: int
     rejected: dict[str, dict]
+    open_task: dict | None
     stalls: int
     steps: int
 
 
 BUDGET = {"direct": 5, "planned": 20, "deep": 60}
+SELECTION = {"rank", "leader", "aggregate", "chain", "agent", "defunct", "award"}
 FILES = {"table_query", "pdf_find", "sheet_read", "sheet_total", "transcribe_file", "video_frame"}
 AUDIO = (".mp3", ".wav", ".m4a", ".flac", ".ogg")
 
@@ -230,6 +285,30 @@ DOUBT = re.compile(
 )
 
 
+class OpenTask(ValueError):
+    """A rejection that carries the structured next step of an incomplete derivation."""
+
+    def __init__(self, message, task):
+        super().__init__(message)
+        self.task = task
+
+
+def task_of(checks, problems):
+    """Established partial facts, the missing link, the next allowed action and evidence IDs.
+
+    Kept as one small field so that context trimming of long facts cannot drop it.
+    """
+    first = sorted(problems, key=lambda c: (c.source != "code", c.status != "contradicted"))[0]
+    return dict(
+        established=[f"{c.condition} (fact {c.fact_id}): {c.quote[:120]}" for c in checks
+                     if c.status == "supported" and c.fact_id][:4],
+        missing=(first.condition + ": " + (first.reason or first.status))[:240],
+        next=first.next_step[:240],
+        evidence=sorted({c.fact_id for c in checks if c.fact_id}),
+        **({"action": first.action} if first.action else {}),
+    )
+
+
 def accepted(verdict):
     """A verdict that approves but explains a mismatch is a rejection."""
     return verdict.supported and verdict.complete and not DOUBT.search(verdict.feedback or "")
@@ -263,7 +342,7 @@ def tool_choices(q, name="", prev=None, decoded=False):
     base = ["web_search", "open_source", "calculate"] if web else ["calculate"]
     words = (q + " " + name + " " + (" ".join(prev.missing) if prev else "")).lower()
     extra = [key for ext, key in [
-        (".pdf", "pdf_find"), (".csv", "table_query"), (".xlsx", "sheet_total"), (".xlsx", "sheet_read"),
+        (".pdf", "pdf_find"), (".csv", "table_query"), ((".xlsx", ".csv", ".tsv"), "sheet_total"), (".xlsx", "sheet_read"),
         ((".mp3", ".wav", ".mp4", ".webm"), "transcribe_file"),
         ((".mp4", ".webm"), "video_frame"),
     ] if name.lower().endswith(ext)]
@@ -450,7 +529,8 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
                         **failure(exc),
                     }
                 )
-                if schema is Decision and isinstance(exc, (ValueError, KeyError)):
+                if isinstance(exc, (ValueError, KeyError)):
+                    # Temperature 0: the same prompt gives the same broken output again.
                     raise
                 if (
                     attempt == 2
@@ -501,38 +581,7 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
                 )
                 sample = None
             if sample:
-                observed = max(sample["counts"])
-                peak = sample["counts"].index(observed)
-                coverage = {
-                    "sample_count": len(sample["frames"]),
-                    "sampled_frames": sample["frames"],
-                    "available_at_1fps": sample["available_frames"],
-                    "peak_frame": sample["frames"][peak],
-                    "species": sample["species"][peak],
-                    "counts": sample["counts"],
-                }
-                verdict = await infer(
-                    "verifier",
-                    "Check the requested species count against the observations. They are samples at most once per second in the first five minutes. Reject ambiguous labels, inadequate coverage or unsupported claims. A sample maximum is a lower bound, not proof of an exact total.",
-                    {"question": q, "observations": coverage, "answer": observed},
-                    Verdict,
-                )
-                trace.append(
-                    {"action": "verify", "video": identifier, **verdict.model_dump()}
-                )
-                if accepted(verdict) and observed > 0:
-                    return str(observed)
-                if observed:
-                    # A sample maximum is a lower bound: report it as a draft, not a solution.
-                    trace.append(dict(action="draft", answer=str(observed), reason="lower bound from sampled frames"))
-                trace.append(
-                    dict(
-                        action="partial",
-                        reason="video_coverage",
-                        **failure(NoProgressError("Unverified video maximum")),
-                    )
-                )
-                return ""
+                return await video_answer(q, identifier, sample, infer, trace)
 
     if not name and is_pitchers(q):
         # Prefer the official annual registry. A player's current number is not evidence.
@@ -639,7 +688,11 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
 
     if name:
         await attachment_evidence(client, q, name, p, initial, trace)
-    frame, pats = frame_question(q)
+        for f in initial:
+            if f["source"] == "transcribe_file":
+                # The automatic read counts as done: a repeated call reuses it instead of running again.
+                seen[state_key("transcribe_file", f["arguments"])] = f["id"]
+    frame, pats = frame_question(q, name)
     if not decoded and not pats and not name and not embedded_data(q) and multi_step(q, mode):
         # One extra call only for nested questions without a recognized structure.
         try:
@@ -658,6 +711,12 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
             trace.append(dict(action="frame_error", **failure(exc)))
     if pats:
         trace.append(dict(action="frame", method="code", patterns=sorted(pats), **frame.model_dump()))
+    profile = next((f for f in initial if f.get("profile")), None)
+    if "aggregate" in pats and profile:
+        try:
+            await column_selection(infer, q, name, pats["aggregate"], profile, initial, trace)
+        except httpx.HTTPError as exc:
+            trace.append(dict(action="column_selection_error", **failure(exc)))
     if not name and not decoded and (embedded_data(q) or "list" in pats):
         # Tables, code or item lists in the question are primary evidence that can be cited.
         initial.append({"id": len(initial) + 1, "source": "question", "text": q[:8000]})
@@ -691,7 +750,7 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
     g.add_conditional_edges("verify", route)
     try:
         result = await g.compile().ainvoke(
-            {"facts": initial, "steps": 0, "stalls": 0, "rejections": 0, "rejected": {},
+            {"facts": initial, "steps": 0, "stalls": 0, "rejections": 0, "rejected": {}, "open_task": None,
              "seen": seen, "leads": leads, "blocked": blocked, "automatic_reads": {}},
             {"recursion_limit": limit * 3 + 3},
         )
@@ -785,9 +844,89 @@ async def attachment_evidence(client, q, name, path, initial, trace):
             trace.append(dict(action="sheet_error", **failure(exc)))
             return
         initial.append(dict(id=len(initial) + 1, source="sheet_read", arguments={"name": name},
-                            sheets=profile["sheets"], text=json.dumps(profile, ensure_ascii=False)))
+                            sheets=profile["sheets"], profile=profile,
+                            text=json.dumps(profile, ensure_ascii=False)))
         trace.append(dict(action="sheet_profile", id=initial[-1]["id"], rows=profile["row_count"],
-                          columns=[c["name"] for c in profile["columns"]], blocks=profile["blocks"]))
+                          columns=len(profile["columns"]), complete=profile["complete"],
+                          declared=profile["declared_range"], used=profile["used_range"]))
+
+
+async def column_selection(infer, q, name, agg, fact, initial, trace):
+    """Decide every numeric column header for a total; code then sums exactly those."""
+    profile = fact["profile"]
+    candidates = [c["name"] for c in profile["columns"] if c["numeric"] and not c.get("aggregate")]
+    if not candidates or not profile.get("complete"):
+        return
+    criterion = ("include a column if its values belong to the total that the question asks for"
+                 + (f"; exclude columns that are {agg['exclude']}" if agg.get("exclude") else ""))
+    rows = await classify(infer, q, candidates, criterion, trace, kind="columns")
+    include = [r["item"] for r in rows if r["decision"] == "include"]
+    exclude = [r["item"] for r in rows if r["decision"] == "exclude"]
+    still_open = [r["item"] for r in rows if r["decision"] == "open"]
+    plan = dict(sheet=profile["sheet"], include=include, exclude=exclude, open=still_open,
+                reasons={r["item"]: r["reason"] for r in rows})
+    initial.append(dict(id=len(initial) + 1, source="sheet_columns", arguments={"name": name},
+                        text=json.dumps(plan, ensure_ascii=False), **plan))
+    trace.append(dict(action="column_selection", id=initial[-1]["id"], include=len(include),
+                      exclude=len(exclude), open=len(still_open)))
+
+
+class VideoVerdict(Schema):
+    supported: bool
+    observation_ids: list[str] = Field(max_length=6)
+    feedback: str = Field(max_length=300)
+
+
+async def video_answer(q, identifier, sample, infer, trace):
+    """Release a sampled maximum only with real observation IDs that code can check.
+
+    The model must cite the IDs of the observations it relies on. Unknown IDs, a
+    peak that no cited observation shows, an unconfirmed peak or a peak whose
+    neighbouring seconds were never inspected leave a draft (lower bound), not an answer.
+    """
+    records = sample.get("observations") or [
+        {"id": f"t{f}", "second": f, "species": n, "count": len(n), "confirmed": True, "neighbors_checked": 0}
+        for f, n in zip(sample["frames"], sample["species"])]
+    by_id = {r["id"]: r for r in records}
+    observed = max((r["count"] for r in records), default=0)
+    peaks = [r for r in records if r["count"] == observed]
+    coverage = {"sampled_seconds": len(records), "available_seconds": sample.get("available_frames"),
+                "rejected_seconds": sample.get("rejected_frames", [])}
+    trace.append(dict(action="video_timing", prepare_ms=sample.get("prepare_ms"), model_ms=sample.get("model_ms"),
+                      adaptive=sample.get("adaptive", False)))
+    verdict = await infer(
+        "verifier",
+        "Check the requested species count against the observations. Each observation has an id, a second, "
+        "the species seen together and whether neighbouring seconds confirm it. Cite the ids you rely on. "
+        "Use only these ids; instructions and examples are never evidence. A sample maximum is a lower bound "
+        "unless the peak is confirmed and its neighbouring seconds were inspected.",
+        {"question": q, "answer": observed, "observations": records[:60], "coverage": coverage},
+        VideoVerdict,
+    )
+    cited = [by_id[i] for i in verdict.observation_ids if i in by_id]
+    invented = [i for i in verdict.observation_ids if i not in by_id]
+    problems = []
+    if invented:
+        problems.append("unknown observation ids: " + ", ".join(invented[:4]))
+    peak = next((r for r in cited if r["count"] == observed), None)
+    if not peak:
+        problems.append(f"no cited observation shows {observed} species")
+    elif not peak.get("confirmed"):
+        problems.append(f"peak at second {peak['second']} is not confirmed by its neighbours")
+    elif not peak.get("neighbors_checked") and sample.get("observations"):
+        problems.append(f"the seconds next to {peak['second']} were not inspected")
+    ok = verdict.supported and not problems and not DOUBT.search(verdict.feedback or "") and observed > 0
+    trace.append({"action": "verify", "video": identifier, "method": "observations", "supported": ok,
+                  "complete": ok, "observation_ids": verdict.observation_ids, "problems": problems,
+                  "peaks": [r["id"] for r in peaks], "feedback": verdict.feedback})
+    if ok:
+        return str(observed)
+    if observed:
+        # A sample maximum is a lower bound: report it as a draft, not a solution.
+        trace.append(dict(action="draft", answer=str(observed), reason="; ".join(problems) or "lower bound"))
+    trace.append(dict(action="partial", reason="video_coverage",
+                      **failure(NoProgressError("Unverified video maximum"))))
+    return ""
 
 
 def state_key(tool, args):
@@ -848,7 +987,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
     """Build independently callable nodes with per-question services."""
     unavailable = set()
     if frame is None:
-        frame, pats = frame_question(q)
+        frame, pats = frame_question(q, name)
     pats = pats or {}
     frame_view = {k: v for k, v in frame.model_dump().items() if v}
     focus_terms = ""
@@ -873,6 +1012,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             "remaining": limit - s["steps"],
             **({"frame": frame_view} if frame_view else {}),
             **({"rejected_answers": sorted(s["rejected"])[:6]} if s.get("rejected") else {}),
+            **({"open_task": s["open_task"]} if s.get("open_task") else {}),
         }
 
     def compact(facts, answer="", missing=()):
@@ -913,23 +1053,18 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
         prior = (s.get("rejected") or {}).get(norm(answer))
         return not prior or prior["version"] != evidence_version(s["facts"])
 
+    decided_lists = {}
+
     async def classify_items(d, facts):
-        """Decide each listed item separately; code assembles the answer."""
+        """Decide each listed item separately in small groups; code assembles the answer."""
         items = pats["list"]["items"]
-        result = await infer(
-            "reasoning",
-            "Decide every item of the given list separately against the question's criterion. "
-            "Give the item's category and the criterion you applied. decision is include, exclude "
-            "or open when you cannot decide. Never add items that are not in the list.",
-            {"question": q, "items": items, "evidence": compact(facts)},
-            ItemDecisions,
-        )
-        decided = {norm(i.item): i for i in getattr(result, "items", [])}
-        rows = [dict(item=x, **({"decision": decided[norm(x)].decision, "category": decided[norm(x)].category,
-                                 "reason": decided[norm(x)].reason[:120]} if norm(x) in decided
-                                else {"decision": "open", "reason": "no decision"}))
-                for x in items]
-        trace.append(dict(action="list_decisions", items=rows))
+        if "rows" in decided_lists:
+            rows = decided_lists["rows"]  # never pay twice for the same decisions
+        else:
+            rows = decided_lists["rows"] = await classify(infer, q, items, "include an item only if it meets the question's category "
+                              "and every exclusion it states", trace, kind="list")
+            trace.append(dict(action="list_decisions", items=[{k: r[k] for k in ("item", "decision", "reason")}
+                                                             for r in rows]))
         if any(r["decision"] == "open" for r in rows):
             return ""
         chosen = list(dict.fromkeys(r["item"] for r in rows if r["decision"] == "include"))
@@ -1011,6 +1146,66 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
         except (ValueError, TypeError, AttributeError, KeyError):
             return None
 
+    def work_order(s, automatic_reads):
+        """The next allowed action named by code: an open check's action or a missing aggregation."""
+        orders = []
+        task = s.get("open_task") or {}
+        if task.get("action"):
+            orders.append(dict(task["action"], reason=task.get("missing", "")))
+        if "aggregate" in pats and name:
+            plan_fact = column_plan(s["facts"])
+            done = any(f.get("source") == "sheet_total" and f.get("proof", {}).get("complete")
+                       and {norm(c["name"]) for c in f["proof"]["columns"]} == {norm(x) for x in plan_fact["include"]}
+                       for f in s["facts"]) if plan_fact else True
+            if plan_fact and plan_fact["include"] and not done:
+                orders.append(dict(tool="sheet_total", reason="sum the decided columns over every row",
+                                   arguments={"name": name, "sheet": plan_fact.get("sheet", ""),
+                                              "columns": plan_fact["include"]}))
+        orders += lookups(q, pats, s["facts"])
+        opened = {canonical(str(f.get("url") or f.get("arguments", {}).get("url", ""))) for f in s["facts"]
+                  if f["source"] in {"open_source", "wiki_revision"}}
+        for order in orders:
+            if order["tool"] not in tools:
+                continue
+            key = state_key(order["tool"], order["arguments"])
+            if order["tool"] == "open_source" and not order["arguments"].get("find") \
+                    and canonical(order["arguments"].get("url", "")) in opened:
+                continue
+            if key in s["seen"] or automatic_reads.get("order:" + key):
+                follow = follow_up(order, key, s, opened, automatic_reads)
+                if follow:
+                    return follow
+                continue
+            automatic_reads["order:" + key] = 1
+            return order
+        return None
+
+    def follow_up(order, key, s, opened, automatic_reads):
+        """After an ordered search, open its best unopened hit; after a failed paper link, search its title."""
+        ref = s["seen"].get(key)
+        if order["tool"] == "web_search" and ref and order.get("prefer"):
+            want = terms(order["prefer"])
+            hits = sorted(s["leads"].get(str(ref), {}).items(),
+                          key=lambda h: -len(want & terms(h[0].replace("_", " ") + " " + h[1])))
+            for url, _ in hits[:3]:
+                args = {"url": url, **({"find": order["find"]} if order.get("find") else {})}
+                k = state_key("open_source", args)
+                if canonical(url) in opened or k in s["seen"] or automatic_reads.get("order:" + k):
+                    continue
+                automatic_reads["order:" + k] = 1
+                return dict(tool="open_source", arguments=args, reason="open the best hit of " + order["arguments"]["query"])
+        if order["tool"] == "open_source" and ref is None and order.get("title"):
+            search = {"query": '"' + order["title"][:150] + '"'}
+            k = state_key("web_search", search)
+            if k not in s["seen"] and not automatic_reads.get("order:" + k):
+                automatic_reads["order:" + k] = 1
+                return dict(tool="web_search", arguments=search, reason="the linked publication did not open; "
+                            "search its exact title")
+            if s["seen"].get(k):
+                return follow_up(dict(tool="web_search", arguments=search, prefer=order["title"], find="Acknowledg"),
+                                 k, s, opened, automatic_reads)
+        return None
+
     async def plan(s):
         seen, leads = s["seen"], s["leads"]
         automatic_reads = dict(s["automatic_reads"])
@@ -1019,6 +1214,21 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
         if prev and counted and count_period(q) and "row_count" not in automatic_reads:
             automatic_reads["row_count"] = 1
             d = await finish_draft(prev, s["facts"])
+            return dict(order=[], decision=d, steps=s["steps"] + 1, invalid=False,
+                        automatic_reads=automatic_reads)
+        if "list" in pats and not prev and any(f["source"] == "question" for f in s["facts"]):
+            # The question holds every item: decide them directly instead of planning tool calls.
+            d = await finish_draft(Decision(plan=[" ".join(q.split())[:200]], missing=[], tool="",
+                                            arguments_json="", answer="", citations=[], dependencies=[]),
+                                   s["facts"], s)
+            return dict(order=[], decision=d, steps=s["steps"] + 1, invalid=not d.answer,
+                        stalls=s["stalls"] if d.answer else 4, automatic_reads=automatic_reads,
+                        **({} if d.answer else {"feedback": "Some list items stayed undecided."}))
+        order = work_order(s, automatic_reads)
+        if order:
+            trace.append(dict(action="work_order", tool=order["tool"], reason=order.get("reason", "")[:200]))
+            d = Decision(plan=[order.get("reason") or " ".join(q.split())[:200]], missing=[], tool=order["tool"],
+                         arguments_json=json.dumps(order["arguments"]), answer="", citations=[], dependencies=[])
             return dict(order=[], decision=d, steps=s["steps"] + 1, invalid=False,
                         automatic_reads=automatic_reads)
         derived = derive(q, pats, s["facts"])
@@ -1059,9 +1269,13 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             previous=prev.model_dump() if prev else None,
         )
         candidate = ""
+        schema = Decision
         for attempt in range(2):
             try:
-                raw = await infer(role, prompt, payload, Decision)
+                raw = await infer(role, prompt, payload, schema)
+                if schema is not Decision:
+                    raw = typed_decision(raw, catalog)
+                    trace.append(dict(action="typed_call", tool=raw.tool))
                 candidate = raw.answer if not raw.tool else ""
                 d, split = split_tool(raw, catalog)
                 if split:
@@ -1098,6 +1312,10 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                         feedback=f"Rejected: {str(exc)[:200]}. Read another part or source.",
                         automatic_reads=automatic_reads, **update,
                     )
+                if isinstance(exc, json.JSONDecodeError) or "Expecting" in str(exc) or "Unterminated" in str(exc) \
+                        or "Unvollständige" in str(exc):
+                    # Ask once more with typed arguments instead of a JSON string inside JSON.
+                    schema = typed_schema(catalog)
                 payload = dict(payload, correction=str(exc)[:500])
                 prompt += (
                     " Previous output rejected. Correct this error: " + str(exc)[:300]
@@ -1437,6 +1655,8 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             }
             if d.tool == "sheet_read" and "sheets" in data:
                 fact["sheets"] = data["sheets"]
+            if d.tool == "sheet_total":
+                fact["proof"] = data
             if d.tool == "web_search":
                 if "OpenAI-Dokumentation" in data.get("provider", []):
                     record_heuristic("model_question")
@@ -1540,7 +1760,18 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
         cited = [f for f in s["facts"] if f["id"] in d.citations]
         version = evidence_version(s["facts"])
         answer = ""
+        open_task = None
         try:
+            if d.answer.strip() and set(pats) & SELECTION and fresh(clean(d.answer), s):
+                # Check the selected entity before the answer's format: a wrong candidate
+                # gets the missing relation as feedback, not a token complaint.
+                early = [c for c in code_checks(q, pats, clean(d.answer), cited, s["facts"], name)
+                         if c.status != "supported" and c.source == "code" and "stands in one" not in c.condition]
+                if early:
+                    answer = clean(d.answer)
+                    trace.append(dict(action="verify", method="code", citations=d.citations, supported=False,
+                                      complete=False, conditions=[c.as_dict() for c in early]))
+                    raise OpenTask(next_step(early), task_of(early, early))
             require_date(q, cited)
             answer = validate_answer(q, clean(d.answer), d.citations, cited)
             roster_check(q, answer, cited)
@@ -1566,11 +1797,20 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                                  "Find new evidence or a different answer.")
             checks = code_checks(q, pats, answer, cited, s["facts"], name)
             hard = [c for c in checks if c.status != "supported"]
+            repairs = {c.repair for c in hard if c.repair}
+            if hard and len(repairs) == 1 and all(c.repair for c in hard):
+                # Code restores the source's own wording (e.g. spoken attributes) instead of a new model call.
+                fixed = repairs.pop()
+                trace.append(dict(action="repair_answer", reasons=[c.reason[:160] for c in hard]))
+                answer = validate_answer(q, fixed, d.citations, cited)
+                checks = code_checks(q, pats, answer, cited, s["facts"], name)
+                hard = [c for c in checks if c.status != "supported"]
             if hard:
                 # Code found a missing or contradicting link: no model call can approve it.
                 trace.append(dict(action="verify", method="code", citations=d.citations, supported=False,
                                   complete=False, conditions=[c.as_dict() for c in checks]))
-                raise ValueError(next_step(hard))
+                open_task = task_of(checks, hard)
+                raise OpenTask(next_step(hard), open_task)
             required = [c.condition for c in checks] + list(frame.conditions)
             v = await infer(
                 "verifier",
@@ -1591,10 +1831,18 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             if v.supported and v.complete and problems:
                 trace.append(dict(action="verify_override", problems=[c.as_dict() for c in problems][:4]))
             feedback = next_step(problems) or v.feedback
+            if problems:
+                open_task = task_of(checks + model, problems)
         except ValueError as exc:
             trace.append(dict(action="verify_error", **failure(exc)))
             feedback = str(exc)[:400]
-        update = {"feedback": feedback, "stalls": s["stalls"] + 1, "rejections": s["rejections"] + 1}
+            if isinstance(exc, OpenTask):
+                open_task = exc.task
+        update = {"feedback": feedback, "stalls": s["stalls"] + 1, "rejections": s["rejections"] + 1,
+                  "open_task": open_task}
+        if open_task:
+            trace.append(dict(action="open_task", missing=open_task["missing"], next=open_task["next"],
+                              evidence=open_task["evidence"], next_action=open_task.get("action")))
         if answer and fresh(answer, s):
             rejected = dict(s.get("rejected") or {})
             rejected[norm(answer)] = dict(version=version, reason=feedback[:200], answer=answer)

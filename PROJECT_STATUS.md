@@ -20,6 +20,25 @@ Erledigt sind die Bestandsaufnahme, die Integration der ZIP-Adapter, ein zustand
 
 - Lauf course5b: alle 5 ohne Fehler, aber zwei falsch. Vogelvideo „10“ (richtig 3): Das Bildmodell zählte ganze Pinguinfamilien auf und las Vorschaubilder am Videoende. Aufzählungen (mehr als drei Arten einer Familie) und Sprünge um mehr als eine Art gegenüber allen Nachbarbildern werden jetzt verworfen, Akzente vereinheitlicht. Dinosaurier „ATS“: Der Prüfer schrieb „not about a dinosaur“ und gab trotzdem frei. Zustimmende Urteile mit solchen Einwänden gelten jetzt als Ablehnung, und Prüfer sowie Antwortschritt müssen jede Bedingung der Frage prüfen.
 
+## Auswertung von Lauf 5 (17.12.2026)
+
+Basis `e7b58fb`, 20 Aufgaben, `qwen3:8b` und `qwen2.5vl:3b`: 13 `ok`, 7 leere Antworten (`partial`), mindestens eine Freigabe fachlich falsch, zwei unklar. 225 Modellaufrufe (124 Text, 101 Vision), 492.752 Tokens, 1.653 s, davon 999 s in den sieben ungelösten Aufgaben. Die fünf falschen Freigaben aus Lauf 4 kamen nicht wieder.
+
+Befunde und Korrekturen (generisch, ohne Aufgaben-IDs, Eigennamen oder erwartete Antworten):
+
+- Excel (P0): Das Profil scheiterte, weil die Datei eine falsche Bereichsangabe hatte und nur Zelle A1 gelesen wurde. Danach gab der Prüfer eine einzelne Zelle als Gesamtsumme frei. Jetzt Datenstrom-Lesen mit festen Grenzen und Vollständigkeitsangabe, Spaltenentscheidung je Kopf, Summe durch Code mit Nachweis und eine Code-Prüfung, nach der eine Zelle keine Summe belegt. Mit den protokollierten Zellen und falscher Bereichsangabe nachgebaut, werden alle Datenzeilen und Speisenspalten vollständig erfasst.
+- Rolle im Spaltenkopf, zwei Relationen über eine Kurzform des Namens, „St.“ als Satzende: siehe ARCHITECTURE.md, Abschnitt Arbeitsaufträge.
+- Teilbelege: Rangfolge ohne Code, nie geöffnete Publikationslinks und Listen mit heutigen Ländernamen enden jetzt in einem konkreten Arbeitsauftrag statt in neuer allgemeiner Suche.
+- Kleine Modelle: Die Liste mit 19 Elementen scheiterte an abgeschnittenem JSON ohne einen einzigen Werkzeugaufruf. Jetzt Gruppen zu sechs mit IDs. Bei der Zutatenliste fehlten gesprochene Beschreibungen. Das Video wurde mit Zitaten aus der Anweisung freigegeben; jetzt zählen nur echte Beobachtungs-IDs.
+
+Offline-Nachprüfung mit den Belegen aus Lauf 5 (nur lokal): Der Kandidat aus der falschen Tabellenzeile wird widersprochen, der richtige Kandidat bleibt offen und nennt den zu öffnenden Artikel als nächste Aktion. Die Rolle in der zweiten Serie ist mit allen geöffneten Belegen belegt. Der Ortsname mit „St.“ steht in einem Satz. Die Zutatenliste würde mit den gesprochenen Beschreibungen ausgegeben. Bei Rangfolge, Publikation und historischer Staatszugehörigkeit fehlten im Lauf die nötigen Quellen; ob die neuen Arbeitsaufträge sie finden, zeigt erst ein Live-Lauf.
+
+## Prüfung vom 17.12.2026 (nach Lauf 5)
+
+Unter Python 3.12.3 bestanden 417 Tests (zuvor 356). Neu sind `tests/test_sheets.py`, `tests/test_relations.py`, `tests/test_work_orders.py` und `tests/test_model_boundary.py`, jeweils mit gültigem und widersprechendem Fall, stets zustimmendem Modellprüfer und vollem Pfad bis `results.jsonl` für die Tabellensumme. Simulierte Modellantworten belegen nur die Prüf- und Ablauflogik. `doctor` meldete 21 Werkzeuge und keinen erreichbaren Ollama-Dienst, `test-tools` bestand, `test-tools --web` war durch die Netzwerkrichtlinie der Cloud-Umgebung blockiert.
+
+Offen: Live-Lauf 6 mit gleichen Modellen und neuer Run-ID, Wirkung der typisierten Werkzeugaufrufe mit echtem Ollama-Schema, Vergleich `GAIA_VIDEO_ADAPTIVE=1` gegen Standard, Spaltenentscheidung mit echtem Modell, Windows-Prüfung. Die Artennamen-Sonderregeln in `webagent/specialists.py` (Pinguin- und Gänsefilter) sind ältere Eigennamen-Regeln und sollten durch eine allgemeine Plausibilitätsprüfung ersetzt werden.
+
 ## Auswertung von Lauf 4 (17.12.2026)
 
 20 Aufgaben mit `qwen3:8b` (Text) und `qwen2.5vl:3b` (Vision): 11 `ok`, 9 `partial`, davon 6 ohne Antworttext. Mindestens 5 der 11 Freigaben waren fachlich falsch. 233 Modellaufrufe, 572.336 gemeldete Tokens, 1.544 s Aufgabenzeit, davon 883 s für drei Aufgaben. Der exakte Commit des Laufs ist in den Protokollen nicht belegt; Referenz der Analyse ist `73b2189`.

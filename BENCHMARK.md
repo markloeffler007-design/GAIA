@@ -62,3 +62,17 @@ python -m gaia_agent report --run-id lauf5 --baseline lauf4 --gold referenzen.js
 ```
 
 `report` schreibt `report.json` mit Status, Antwort, Antwortänderung gegenüber der Ausgangsversion, Entwurf, Zeit, Modellaufrufen, Tokens, Werkzeugfehlern und Wiederholungen je Aufgabe. Mit einer autorisierten Referenzdatei zählt es richtige Freigaben, falsche Freigaben, abgelehnte richtige Entwürfe, leere Antworten und den Anteil korrekter Antworten an allen Freigaben, per lokalem Exact Match. Das ist keine offizielle Accuracy. Ohne Referenz bleibt die Bewertung `unknown`. Referenzdateien gehören nicht ins Repository.
+
+## Vergleich nach Lauf 5
+
+Neue Run-ID, gleiche 20 Aufgaben, Anhänge, Modelle, Modus und Budgets. `config.json` enthält jetzt `metadata`: Commit, ob der Arbeitsstand verändert war, Modell-Digests aus Ollama, `num_ctx`, `num_predict` und die gesetzten Lauf-Variablen. `report` übernimmt diese Angaben und stellt je Aufgabe Status, Zeit, Modellaufrufe und Tokens neben die Werte der Ausgangs-Run-ID.
+
+```powershell
+git pull
+python -m pytest -q
+python -m gaia_agent doctor
+python -m gaia_agent benchmark --start 0 --limit 20 --run-id lauf6
+python -m gaia_agent report --run-id lauf6 --baseline lauf5
+```
+
+Planer-, Prüfer- und Modelländerungen getrennt vergleichen: zuerst dieser Lauf mit unveränderten Modellen, Modellwechsel nur in einem eigenen Lauf. Die adaptive Videoauswertung (`GAIA_VIDEO_ADAPTIVE=1`) ebenfalls nur in einem eigenen Lauf gegen denselben Stand testen.

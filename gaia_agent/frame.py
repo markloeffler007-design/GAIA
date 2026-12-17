@@ -82,10 +82,38 @@ def input_list(q):
     return best
 
 
-def patterns(q):
+SHEETS = (".xlsx", ".xlsm", ".csv", ".tsv")
+EXCLUDE = re.compile(r"\b(?:not including|not counting|excluding|except(?: for)?|other than|apart from|without)\s+"
+                     r"(?:the\s+|any\s+)?([\w -]{2,40}?)\s*(?=[).,;:?]|$)", re.I)
+
+
+def aggregate(text, name=""):
+    """A total over a sheet attachment, with the excluded category if one is named."""
+    if not name.lower().endswith(SHEETS):
+        return None
+    if not re.search(r"\b(?:total|sum|combined|overall|altogether|in all|aggregate)\b", text, re.I):
+        return None
+    if re.search(r"\bhow many\b|\bnumber of (?!sales|dollars|euros)|\bcount\b", text, re.I):
+        return None  # counting rows is not a sum of values
+    if re.search(r"\bcells?\s+\$?[A-Z]{1,3}\$?\d{1,7}\b", text):
+        return None  # an explicitly requested cell is read, not recomputed
+    excluded = EXCLUDE.search(text)
+    return {"exclude": excluded[1].strip() if excluded else "",
+            "only": bool(re.search(r"\bonly\b", text, re.I)),
+            "decimals": 2 if re.search(r"\btwo decimal|\b2 decimal|\bcents?\b", text, re.I) else None}
+
+
+def patterns(q, name=""):
     """Structural patterns with their parameters. Empty for plain questions."""
     found = {}
     text = " ".join(q.split())
+    total = aggregate(text, name)
+    if total:
+        found["aggregate"] = total
+    where = re.match(r"\s*where\s+(?:was|were|is|are|had|has|have)\s+.+\b(\w{4,}ed)\b[^?]*\?", text, re.I)
+    if where:
+        word = where[1].lower()
+        found["place"] = {"verb": word, "stem": word[:max(4, len(word) - 3)]}
     who = re.match(r"\s*who\s+(\w+?)(?:ed|d)\s+(?:the\s+)?(.+?)\?", text, re.I)
     if who and len(who[1]) >= 3:
         obj = who[2]
@@ -138,8 +166,25 @@ def patterns(q):
         text, re.I,
     )
     if status:
+        subject = re.search(r"\b(?:only|the|which|a)\s+((?:[A-Z][\w'’.-]*\s+){1,5}?)(?:recipient|winner|laureate|champion|"
+                            r"medalist|awardee|prize ?winner)s?\b", text)
         found["defunct"] = {"attribute": status[1].lower(), "period": period_of(text),
-                            "only": bool(re.search(r"\bonly\b", text, re.I))}
+                            "only": bool(re.search(r"\bonly\b", text, re.I)),
+                            "subject": subject[1].strip() if subject else ""}
+    award = re.search(r"\b(?:under\s+)?(?:what|which)\s+(?:([A-Z][\w&-]*)\s+)?(award|grant|contract)\s+number\b", text)
+    if award:
+        person = re.search(r"\b(?:performed|done|conducted|carried out|work)\s+(?:of\s+|by\s+)"
+                           r"((?:[A-Z]\.\s*){0,3}[A-Z][\w'’-]+(?:\s+[A-Z][\w'’-]+)?)", text)
+        found["award"] = {"funder": award[1] or "", "kind": award[2].lower(),
+                          "person": person[1] if person else ""}
+    if re.search(r"\b(?:find|open|locate|read)\s+(?:this|that|the)\s+(?:paper|article|study|publication|preprint)\b"
+                 r"|\blinked (?:at|in|from)\b", text, re.I):
+        found["follow"] = {"kind": "publication"}
+    if re.search(r"\bingredients\b", text, re.I) and re.search(r"\b(?:list|comma[- ]separated)\b", text, re.I):
+        found["ingredients"] = {
+            "alphabetical": bool(re.search(r"alphabeti", text, re.I)),
+            "simplify": bool(re.search(r"\b(?:just|only) the (?:base |basic )?(?:names?|ingredient names?)\b|"
+                                       r"without (?:adjectives|descriptions|attributes)", text, re.I))}
     items = input_list(q)
     if items and re.search(r"\b(?:list|which|only|just|alphabeti[sz]e|categor)", text, re.I):
         found["list"] = {"items": items,
@@ -147,9 +192,9 @@ def patterns(q):
     return found
 
 
-def frame_question(q):
+def frame_question(q, name=""):
     """Deterministic frame. Fields stay empty when the sentence gives no clear value."""
-    p = patterns(q)
+    p = patterns(q, name)
     text = " ".join(q.split())
     f = {"conditions": [], "steps": []}
     fmt = re.search(r"\b(?:give|provide|express|return|answer with|use)\b[^.?!]*[.?!]?", text, re.I)
@@ -196,8 +241,18 @@ def frame_question(q):
         f.update(target="recipient", selection="only row whose " + d["attribute"] + " is a defunct state")
         f["conditions"] += ["the row lies in the requested period",
                             f"the {d['attribute']} was a state at that time that no longer exists"]
+    if "place" in p:
+        f.update(target="place where it was " + p["place"]["verb"])
+        f["conditions"].append(f"the place stands in the sentence that says where it was {p['place']['verb']}")
     if "list" in p:
         f["conditions"].append("every item comes from the given list and is decided separately")
+    if "aggregate" in p:
+        a = p["aggregate"]
+        f.update(target="complete total over the selected columns",
+                 selection="include every matching column" + (f"; exclude {a['exclude']}" if a["exclude"] else ""))
+        f["steps"] += ["classify every column header against the question's category",
+                       "sum every data row of the included columns; skip total rows"]
+        f["conditions"].append("the total covers every data row of every included column")
     return QuestionFrame(**{k: v[:8] if isinstance(v, list) else v for k, v in f.items()}), p
 
 

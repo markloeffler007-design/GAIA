@@ -1,6 +1,7 @@
 """Local processing for closed sets, transcripts, board diagrams and video."""
 
 import asyncio
+import time
 import base64
 import os
 import re
@@ -479,10 +480,14 @@ def species_names(labels, question):
 async def sample_species(q, identifier, model, trace, llm, allow_download):
     with TemporaryDirectory() as tmp:
         folder = Path(tmp)
+        started = time.monotonic()
         path = await asyncio.to_thread(
             video_file, identifier, folder, True, allow_download
         )
         data = await asyncio.to_thread(extract_video, path, folder, True)
+        prepare_ms = round((time.monotonic() - started) * 1000)
+        model_ms = [0]
+        adaptive = os.getenv("GAIA_VIDEO_ADAPTIVE") == "1"
         if not data:
             raise ValueError("Keine Videobilder")
         limit = max(1, min(300, int(os.getenv("GAIA_VIDEO_FRAMES", "24"))))
@@ -500,6 +505,15 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
             votes = Counter()
             valid = 0
             for view in range(passes):
+                if adaptive and view == 1 and valid == 1:
+                    # One pass decides a plain frame. Frames that could raise the maximum,
+                    # recite a family or disagree with the best so far get every pass.
+                    first = set(votes)
+                    best = max((len(n) for n in observations.values()), default=0)
+                    if len(first) < max(2, best) and not enumeration(sorted(first)):
+                        observations[i] = sorted(first)
+                        return
+                tick = time.monotonic()
                 try:
                     obs = await llm(
                         model,
@@ -527,6 +541,8 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
                         )
                     )
                     continue
+                finally:
+                    model_ms[0] += round((time.monotonic() - tick) * 1000)
                 valid += 1
                 votes.update(species_names(obs.species, q))
             if valid <= passes // 2:
@@ -540,7 +556,7 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
                 elif specific:
                     votes.pop(generic)
             observations[i] = sorted(
-                n for n, count in votes.items() if count > passes // 2
+                n for n, count in votes.items() if count > valid // 2
             )
 
         for i in indices:
@@ -589,6 +605,7 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
             await inspect(i)
         raw = {i: list(names) for i, names in observations.items()}
         stable, review = review_peaks(observations, window, len(data))
+        records_by = {r["frame"]: r for r in review}
         if not stable:
             raise ValueError("No frame has consistent species observations")
         successful = sorted(stable)
@@ -605,9 +622,19 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
             "requested": indices + fine,
             "fine": fine,
             "votes": passes,
+            "adaptive": adaptive,
             "counts": counts,
             "species": species,
             "available_frames": len(data),
+            "prepare_ms": prepare_ms,
+            "model_ms": model_ms[0],
+            "observations": [
+                {"id": f"t{i}", "second": i, "species": stable[i], "count": len(stable[i]),
+                 "confirmed": bool(records_by.get(i, {}).get("confirmed_by"))
+                 or not any(abs(j - i) <= window and len(stable[j]) + 1 < len(stable[i]) for j in stable),
+                 "neighbors_checked": sum(1 for j in observations if j != i and abs(j - i) <= 2)}
+                for i in successful
+            ],
         }
         trace.append(sample)
         return sample

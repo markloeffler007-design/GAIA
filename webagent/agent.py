@@ -140,6 +140,9 @@ NUM_CTX = 8192
 CJK = re.compile(r"[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef\U00020000-\U000323af]")
 
 
+NUM_PREDICT = 1200  # per call; long lists are split into groups instead of raising this
+
+
 def context_size():
     return int(os.getenv("GAIA_NUM_CTX", NUM_CTX))
 
@@ -233,7 +236,7 @@ async def generate(model: str, prompt: str, data: dict, schema: type[Schema], *,
                 "stream": False,
                 "think": False,
                 "format": schema.model_json_schema(),
-                "options": {"temperature": 0, "num_ctx": num_ctx, "num_predict": 1200},
+                "options": {"temperature": 0, "num_ctx": num_ctx, "num_predict": NUM_PREDICT},
                 "messages": [
                     {"role": "system", "content": prompt},
                     {"role": "user", "content": content, **({"images": images} if images else {})},
@@ -283,9 +286,27 @@ async def generate(model: str, prompt: str, data: dict, schema: type[Schema], *,
             raise ValueError(f"Ollama {model} HTTP {r.status_code} – {str(detail)[:500]}")
         r.raise_for_status()
         body = r.json()
+        content = body["message"]["content"]
+        trace = usage_log.get()
+
+        def note(reason, **extra):
+            # Reason, schema, field and length only: model content stays out of the log.
+            if trace is not None:
+                trace.append(dict(action="model_output_error", model=model, schema=schema.__name__,
+                                  reason=reason, chars=len(content),
+                                  num_predict=payload["options"]["num_predict"], **extra))
+
         if body.get("done_reason") == "length":
+            note("length")
             raise ValueError("Unvollständige Modellantwort")
-        return schema.model_validate_json(body["message"]["content"])
+        try:
+            return schema.model_validate_json(content)
+        except ValueError as exc:
+            errors = getattr(exc, "errors", lambda: [])()
+            fields = [".".join(map(str, e.get("loc", ()))) for e in errors][:3]
+            kinds = {e.get("type", "") for e in errors}
+            note("json" if "json_invalid" in kinds else "schema", fields=fields)
+            raise
 
 
 class LocalSearch:

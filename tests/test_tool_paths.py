@@ -6,7 +6,8 @@ from decimal import Decimal
 import pytest
 
 from gaia_agent import core, tools
-from gaia_agent.checks import code_checks
+from gaia_agent.checks import code_checks, derive
+from gaia_agent.classify import ItemVote, ItemVotes, classify
 from gaia_agent.frame import frame_question
 from gaia_agent.sandbox import analyze
 from gaia_agent.spans import spoken_numbers, windows
@@ -123,7 +124,7 @@ async def test_operation_table_answer_is_derived_in_code():
 RANK_Q = ("Which nation had the fewest athletes at the 1932 Winter Games? If there's a tie, return "
           "the first in alphabetical order. Give the IOC country code as your answer.")
 NATIONS = "## Participating nations\nNorway (40)\nFiji (1)\nAndorra (1)\nCanada (12)"
-CODES = "| Code | Nation |\n| --- | --- |\n| AND | Andorra |\n| FIJ | Fiji |\n| NOR | Norway |"
+CODES = "| IOC code | Nation |\n| --- | --- |\n| AND | Andorra |\n| FIJ | Fiji |\n| NOR | Norway |"
 
 
 def test_rank_filter_extreme_tie_then_code():
@@ -137,6 +138,23 @@ def test_rank_filter_extreme_tie_then_code():
     assert [c.status for c in code_checks(RANK_Q, p, "AND", only_list, only_list)][0] == "open"
 
 
+def test_code_comes_from_the_requested_system_and_country_order():
+    nations = "## Participating nations\nSwitzerland (2)\nSweden (2)\nNorway (40)"
+    systems = ("| Nation | ISO code | IOC code |\n| --- | --- | --- |\n| Sweden | SE | SWE |\n"
+               "| Switzerland | CH | SUI |\n| Norway | NO | NOR |")
+    facts = [dict(id=1, source="open_source", text=nations), dict(id=2, source="open_source", text=systems)]
+    _, p = frame_question(RANK_Q)
+    # Ties go by country name (Sweden < Switzerland), although SUI < SWE.
+    assert derive(RANK_Q, p, facts)["answer"] == "SWE"
+    assert code_checks(RANK_Q, p, "SUI", facts, facts)[0].status == "contradicted"
+    # A list without the requested system gives no code: the next action looks it up.
+    iso_only = [facts[0], dict(id=2, source="open_source", text=systems.replace("IOC code", "FIFA name"))]
+    check = code_checks(RANK_Q, p, "SE", iso_only, iso_only)[0]
+    assert check.status == "open" and check.action == {
+        "tool": "web_search", "arguments": {"query": "Sweden IOC country code"}}
+    assert "tie with Switzerland" in check.reason
+
+
 # Lists ------------------------------------------------------------------------------
 
 LIST_Q = ("My aunt is a strict mycologist. Here's the list I have so far:\n\napples, button mushrooms, "
@@ -144,42 +162,75 @@ LIST_Q = ("My aunt is a strict mycologist. Here's the list I have so far:\n\napp
           "as a comma separated list.")
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("answer,expected", [
-    ("button mushrooms, chanterelles, truffles", "button mushrooms, chanterelles, truffles"),
-    ("button mushrooms, morels, truffles", ""),  # not in the given list
-])
-async def test_list_answer_uses_question_items(answer, expected):
-    async def model(model, prompt, data, schema, **kw):
-        if schema is core.Verdict:
-            return schema(supported=True, complete=True, feedback="")
-        if schema is core.ItemDecisions:
-            return schema(items=[])
-        return decision(answer=answer, citations=[1])
+def votes(decide):
+    """Fake small-model classifier: decide(label) -> include/exclude/open, per local ID."""
+    def answer(data):
+        return ItemVotes(decisions=[ItemVote(id=x["id"], decision=decide(x["label"]), reason="category")
+                                    for x in data["items"]])
+    return answer
 
-    assert await core.solve(LIST_Q, [], llm=model) == expected
+
+FUNGI = {"button mushrooms", "chanterelles", "truffles"}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("open_item,expected", [(False, "button mushrooms, chanterelles, truffles"), (True, "")])
 async def test_list_items_are_decided_one_by_one(open_item, expected):
     items = ["apples", "button mushrooms", "carrots", "chanterelles", "oat flakes", "truffles"]
-    fungi = {"button mushrooms", "chanterelles", "truffles"}
+    calls = []
 
     async def model(model, prompt, data, schema, **kw):
+        calls.append(schema.__name__)
         if schema is core.Verdict:
             return schema(supported=True, complete=True, feedback="")
-        if schema is core.ItemDecisions:
-            return schema(items=[core.ItemDecision(
-                item=x, category="fungus" if x in fungi else "plant",
-                decision="open" if open_item and x == "truffles" else ("include" if x in fungi else "exclude"),
-                reason="kingdom") for x in items])
-        return decision("calculate", expression="")
+        if schema is ItemVotes:
+            return votes(lambda x: "open" if open_item and x == "truffles"
+                         else ("include" if x in FUNGI else "exclude"))(data)
+        raise AssertionError("no planner call for a list held by the question")
 
     trace = []
     assert await core.solve(LIST_Q, trace, llm=model) == expected
     decisions = next(e for e in trace if e["action"] == "list_decisions")["items"]
     assert [d["item"] for d in decisions] == items
+    # The classification is not repeated in the final draft step.
+    assert calls.count("ItemVotes") == 1
+
+
+@pytest.mark.asyncio
+async def test_invented_ids_and_labels_never_enter_the_answer():
+    async def model(model, prompt, data, schema, **kw):
+        if schema is core.Verdict:
+            return schema(supported=True, complete=True, feedback="")
+        if schema is ItemVotes:
+            # The model retypes a label and invents an ID; only known IDs count.
+            return ItemVotes(decisions=[ItemVote(id="i99", decision="include", reason="morels"),
+                                        *[ItemVote(id=x["id"], decision="include" if x["label"] in FUNGI
+                                                   else "exclude", reason="r") for x in data["items"][:-1]]])
+        raise AssertionError(schema)
+
+    trace = []
+    assert await core.solve(LIST_Q, trace, llm=model) == ""  # last item stays open after one re-ask
+    assert any(e["action"] == "classify" and e["open"] == 1 for e in trace)
+
+
+@pytest.mark.asyncio
+async def test_truncated_group_is_halved_not_regenerated():
+    labels = [f"item{i}" for i in range(19)]
+    sizes = []
+
+    async def infer(role, prompt, data, schema):
+        sizes.append(len(data["items"]))
+        if len(data["items"]) > 3:
+            raise ValueError("Unvollständige Modellantwort")
+        return votes(lambda x: "include" if int(x[4:]) % 2 else "exclude")(data)
+
+    trace = []
+    rows = await classify(infer, "q", labels, "odd", trace)
+    assert [r["item"] for r in rows] == labels and all(r["decision"] != "open" for r in rows)
+    assert sizes[:2] == [6, 3] and max(sizes[1:]) <= 6
+    errors = [e for e in trace if e["action"] == "classify_error"]
+    assert errors and all(set(e) == {"action", "kind", "size", "reason", "error"} for e in errors)
+    assert errors[0]["reason"] == "length"
 
 
 # Spreadsheets -----------------------------------------------------------------------
@@ -204,7 +255,7 @@ def test_sheet_total_by_column_names(tmp_path, monkeypatch):
     rows[3][1] = None  # missing cell
     name = workbook(tmp_path, ["Location", "Wraps", "Juice", "Nachos", "Tea"], rows)
     profile = tools.sheet_profile(name)
-    assert profile["blocks"] >= 2 and profile["row_count"] == 100 and profile["total_rows"] == [102]
+    assert profile["complete"] and profile["row_count"] == 100 and profile["total_rows"] == [102]
     result = tools.sheet_total(name, exclude=["Juice", "Tea"])
     expected = sum(Decimal(100 + i) for i in range(100) if i != 3) + Decimal("55.5") * 100
     assert result["total"] == str(expected) and result["total_2dp"] == f"{expected:.2f}"

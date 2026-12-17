@@ -199,16 +199,31 @@ def rank(facts, metric, extreme, tie="", entity=""):
     return result
 
 
-def code_for(facts, name):
-    """A code given for a name in the opened evidence: 'Name (ABC)' or a table row."""
+def code_for(facts, name, system=""):
+    """A code of the requested system given for a name: 'Name (ABC)' or a table row.
+
+    With a system (IOC, ISO, FIFA ...), a table must name it in the code column and an
+    inline 'Name (ABC)' must stand on a page or line that names the system.
+    """
     key = norm(name)
+    word = norm(system).split()[0] if system and norm(system).split() else ""
+    word = "" if word in {"country", "code"} else word
     for f in facts:
         text = f.get("text", "")
+        head = norm(str(f.get("url", "")).replace("_", " ") + " " + text[:200])
         for m in re.finditer(r"([A-ZÀ-Þ][^\n()|]{1,60}?)\s*\(([A-Z]{2,3})\)", text):
-            if norm(m[1]).strip() == key:
-                return {"code": m[2], "fact_id": f["id"], "position": m.start()}
+            if norm(m[1]).strip() != key:
+                continue
+            near = norm(text[max(0, m.start() - 200):m.end() + 60])
+            if word and word not in head.split() and word not in near.split():
+                continue
+            return {"code": m[2], "fact_id": f["id"], "position": m.start()}
         for t in tables(text):
-            codes = [i for i, h in enumerate(t["header"]) if re.search(r"\bcode\b", norm(h))]
+            codes = [i for i, h in enumerate(t["header"]) if re.search(r"\bcode\b", norm(h))
+                     or (word and word in norm(h).split())]
+            if word:
+                named = [i for i in codes if word in norm(t["header"][i]).split()]
+                codes = named or ([i for i in codes] if word in head.split() else [])
             for r, pos in zip(t["rows"], t["positions"]):
                 if len(r) != len(t["header"]):
                     continue
@@ -217,6 +232,47 @@ def code_for(facts, name):
                         if re.fullmatch(r"[A-Z]{2,3}", r[i].strip()):
                             return {"code": r[i].strip(), "fact_id": f["id"], "position": pos}
     return None
+
+
+YEAR_LINE = re.compile(r"^\s*(1[5-9]\d\d|20\d\d)\s*$")
+
+
+def line_groups(text):
+    """Entries written as a year line followed by one or two short lines (name, country).
+
+    Returned like a table with header Year | Name | Country, only when the structure
+    is unambiguous: at least three groups and most groups of the same length.
+    """
+    lines = text.split("\n")
+    pos, offsets = 0, []
+    for line in lines:
+        offsets.append(pos)
+        pos += len(line) + 1
+    groups = []
+    k = 0
+    while k < len(lines):
+        if YEAR_LINE.match(lines[k]):
+            body = []
+            j = k + 1
+            while j < len(lines) and len(body) < 3 and not YEAR_LINE.match(lines[j]) and lines[j].strip():
+                if len(lines[j].strip()) > 60 or lines[j].lstrip().startswith(("#", "|")):
+                    break
+                body.append(lines[j].strip())
+                j += 1
+            groups.append((offsets[k], lines[k].strip(), body))
+            k = j
+        else:
+            k += 1
+    if len(groups) < 3:
+        return []
+    sizes = [len(b) for _, _, b in groups]
+    common = max(set(sizes), key=sizes.count)
+    if common not in (1, 2) or sizes.count(common) < 0.7 * len(groups):
+        return []
+    rows = [[y] + (b + [""] * (2 - len(b)))[:2] for _, y, b in groups if 1 <= len(b) <= 2]
+    positions = [p for p, _, b in groups if 1 <= len(b) <= 2]
+    return [{"header": ["Year", "Name", "Country"], "rows": rows, "positions": positions,
+             "heading": "", "kind": "lines"}]
 
 
 def defunct_state(value, year=None):
@@ -232,7 +288,7 @@ def defunct_rows(facts, attribute, period):
     """Rows within the period whose attribute names a defunct state of that time."""
     hits, checked = [], 0
     for f in facts:
-        for t in tables(f.get("text", "")):
+        for t in tables(f.get("text", "")) + line_groups(f.get("text", "")):
             header = [norm(h) for h in t["header"]]
             col = next((i for i, h in enumerate(header) if attribute in h or h in {"country", "nationality", "nation"}), None)
             year_col = next((i for i, h in enumerate(header) if re.search(r"\b(?:year|season|date)\b", h)), None)
