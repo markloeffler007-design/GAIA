@@ -30,6 +30,7 @@ from .errors import (
     ToolError,
     UnsupportedAttachmentError,
     failure,
+    transient_error,
 )
 from .memory import recall, schedule
 from .pages import cutoff
@@ -835,7 +836,21 @@ async def graph(client, q, name, limit, trace, llm):
                     params["expression"] = s["facts"][calc_id - 1]["arguments"][
                         "expression"
                     ]
-            result = await asyncio.wait_for(client.call_tool(d.tool, params), 90)
+            for retry in range(3):
+                try:
+                    result = await asyncio.wait_for(client.call_tool(d.tool, params), 90)
+                    break
+                except Exception as exc:
+                    if not transient_error(exc):
+                        raise
+                    event.update(transient=True, retry=retry)
+                    if retry == 2:
+                        raise
+                    seen.pop(key, None)
+                    trace.append(dict(**event, **failure(exc), error=type(exc).__name__))
+                    await asyncio.sleep(0.2 * (retry + 1))
+                    seen[key] = None
+                    event["retry"] = retry + 1
             data = result.data
             if d.tool == "table_find" and data:
                 data = {**result.meta["source"], "text": table_text(data)}
