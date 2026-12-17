@@ -74,7 +74,12 @@ def validate_answer(question, raw, ids, facts):
         raise PlannerFormatError(
             "Cite nonempty opened evidence by ID. Search hits are not evidence."
         )
-    text = normalized("\n".join(f["text"] for f in cited))
+    # Revision timestamps establish the cutoff, not a count in the article.
+    def evidence_text(f):
+        stamp = f.get("revision_timestamp") or f.get("snapshot_date")
+        return f["text"].removesuffix(f"\nSource date: {stamp}") if stamp else f["text"]
+
+    text = normalized("\n".join(evidence_text(f) for f in cited))
     if not re.search(r"\w", answer):
         raise PlannerFormatError("Missing answer value")
     for word in re.findall(r"\d+(?:\.\d+)?|[^\W\d_]+", normalized(answer)):

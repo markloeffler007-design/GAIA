@@ -31,7 +31,7 @@ def transient_error(exc):
         return exc.response.status_code in {202, 408, 425, 429} or 500 <= exc.response.status_code < 600
     if isinstance(exc, ToolError) and not isinstance(exc, DuplicateActionError):
         return bool(re.search(
-            r"\b(?:timeout|timed out|provider|duckduckgo|ddgs|searxng|connecterror|readerror|"
+            r"\b(?:timeout|timed out|connecterror|readerror|"
             r"readtimeout|connecttimeout|rate limited|too many requests|connection reset)\b|"
             r"(?:HTTP(?: status)?|error|status code)[ :']+(?:202|408|425|429|5\d\d)\b",
             str(exc), re.I,

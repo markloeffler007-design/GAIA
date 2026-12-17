@@ -208,6 +208,7 @@ async def wiki_hits(http, query, language="de"):
         search = {"generator": "search", "gsrsearch": query, "gsrlimit": 4, "exlimit": 4}
     response = await http.get(
         f"https://{language}.wikipedia.org/w/api.php",
+        headers={"User-Agent": RESEARCH_UA},
         params={
             "action": "query",
             "format": "json",
@@ -417,11 +418,13 @@ async def official_hits(http, query):
 
 
 def providers(http, query):
+    preferred = None
     explicit = re.search(r"(?:(en|de|ja)\.)?wikipedia(?:\.org)?\b", query, re.I)
     if explicit:
         lang = (explicit[1] or "en").lower()
         terms = re.sub(r"(?:site:)?"+re.escape(explicit[0]), "", query, flags=re.I).strip()
         if terms:
+            preferred = lang
             yield f"Wikipedia ({lang})", wiki_hits(http, terms, lang)
     if model_question(query) and "site:" not in query:
         yield "OpenAI-Dokumentation", official_hits(http, query)
@@ -432,7 +435,8 @@ def providers(http, query):
     if base:
         yield "SearXNG", searx_hits(http, query, base)
     for lang in dict.fromkeys((search_language(query), "en", "de")):
-        yield f"Wikipedia ({lang})", wiki_hits(http, query, lang)
+        if lang != preferred:
+            yield f"Wikipedia ({lang})", wiki_hits(http, query, lang)
 
 
 def error_reason(exc):
@@ -443,6 +447,10 @@ def error_reason(exc):
     if isinstance(exc, ValueError):
         return clean(str(exc), 100) or "ungültige Antwort"
     return type(exc).__name__
+
+
+SEARCH_SECONDS = 15
+PROVIDER_SECONDS = 4
 
 
 @mcp.tool
@@ -467,48 +475,58 @@ async def web_search(query: str) -> dict:
     if language != "de":
         headers["Accept-Language"] = language
     merged, used, enrichable = {}, [], []
-    async with httpx.AsyncClient(headers=headers, timeout=12) as http:
-        for attempt in range(2):
-            if attempt:
-                await asyncio.sleep(0.5)
-            for name, request in providers(http, query):
-                tried.append(name)
-                try:
-                    hits = await request
-                    if not hits:
-                        raise ValueError("keine Treffer")
-                except ImportError as exc:
-                    if name == "DDGS":
-                        tried.pop()
-                    else:
-                        errors[name] = error_reason(exc)
-                    continue
-                except Exception as exc:  # noqa: BLE001 - isolate optional provider failures
-                    errors[name] = error_reason(exc)
-                    if merged:
-                        break
-                    continue
-                errors.pop(name, None)
-                supplement = bool(merged)
-                for hit in hits:
-                    key = canonical(hit["url"])
-                    if key in merged:
+    # One shared deadline also limits optional excerpt enrichment. Keep partial hits.
+    try:
+        async with asyncio.timeout(SEARCH_SECONDS), httpx.AsyncClient(
+            headers=headers, timeout=PROVIDER_SECONDS
+        ) as http:
+            # Retry a clean, empty result once. Never replay a failed provider round.
+            for attempt in range(2):
+                if attempt:
+                    await asyncio.sleep(0.5)
+                for name, request in providers(http, query):
+                    tried.append(name)
+                    try:
+                        hits = await asyncio.wait_for(request, PROVIDER_SECONDS)
+                        if not hits:
+                            raise ValueError("keine Treffer")
+                    except ImportError as exc:
+                        if name == "DDGS":
+                            tried.pop()
+                        else:
+                            errors[name] = error_reason(exc)
                         continue
-                    merged[key] = hit
-                    if name not in used:
-                        used.append(name)
-                    if name != "OpenAI-Dokumentation":
-                        enrichable.append(hit)
-                    if len(merged) == 6:
+                    except Exception as exc:  # noqa: BLE001 - isolate optional provider failures
+                        errors[name] = error_reason(exc)
+                        if merged:
+                            break
+                        continue
+                    errors.pop(name, None)
+                    supplement = bool(merged)
+                    for hit in hits:
+                        key = canonical(hit["url"])
+                        if key in merged:
+                            continue
+                        merged[key] = hit
+                        if name not in used:
+                            used.append(name)
+                        if name != "OpenAI-Dokumentation":
+                            enrichable.append(hit)
+                        if len(merged) == 6:
+                            break
+                    if supplement or len(merged) >= 3:
                         break
-                if supplement or len(merged) >= 3:
+                if merged or not errors or any(v != "keine Treffer" for v in errors.values()):
                     break
             if merged:
                 await asyncio.gather(*(enrich(hit, query) for hit in enrichable[:3]))
-                result = {"provider": used, "hits": list(merged.values()), "tried": tried, "errors": errors}
-                with _cache_lock:
-                    _cache[cache_key] = (time.monotonic() + 600, deepcopy(result))
-                return result
+    except TimeoutError:
+        errors["Search"] = "Timeout"
+    if merged:
+        result = {"provider": used, "hits": list(merged.values()), "tried": tried, "errors": errors}
+        with _cache_lock:
+            _cache[cache_key] = (time.monotonic() + 600, deepcopy(result))
+        return result
     raise ToolError("; ".join(f"{name}: {reason}" for name, reason in errors.items()))
 
 

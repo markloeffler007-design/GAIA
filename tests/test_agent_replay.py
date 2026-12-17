@@ -178,7 +178,7 @@ async def test_unavailable_transcript_removed(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "target", [None, "https://example.org/file", "https://cdn-lfs.hf.co/file"]
+    "target", [None, "https://example.org/file", "https://cdn-lfs.hf.co/file", "https://us.aws.cdn.hf.co/file"]
 )
 async def test_dataset_fallback_credentials(monkeypatch, tmp_path, target):
     monkeypatch.setenv("GAIA_DATA", str(tmp_path))
@@ -197,7 +197,7 @@ async def test_dataset_fallback_credentials(monkeypatch, tmp_path, target):
         assert "authorization" not in request.headers
         if str(request.url) == benchmark.API + "/files/item":
             return httpx.Response(404)
-        assert request.url.host == "cdn-lfs.hf.co"
+        assert request.url.host == httpx.URL(target).host
         return httpx.Response(200, content=b"document")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:

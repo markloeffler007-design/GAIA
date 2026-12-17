@@ -22,7 +22,21 @@ Ohne dataset kommt die Aufgabenliste von der Kurs-API. TASK_ID ersetzen. Für lo
 
 config.json hält erlaubte Aufgabenfelder, Split, Python, Modelle und Modus fest. events.jsonl enthält die Traces, results.jsonl alle Versuche. resume wiederholt nur fehlgeschlagene oder unterbrochene Aufgaben mit identischen Modellnamen. metrics.json und summary.md beziehen Laufzeiten auf den letzten Versuch, Zähler auf alle Versuche. Nur evaluate mit gold liest das separate JSON-Objekt aus ID und Referenz. Die lokale Wertung vergleicht getrimmte Zeichenketten exakt. Fehler zählen als falsch. Pass@1 nutzt den ersten Versuch. Ohne Gold werden keine Scores berechnet. Nach resume erneut auswerten. compare zeigt gespeicherte Metriken nebeneinander. Keine offizielle GAIA-Wertung, keine automatische Einreichung.
 
+## Suche vor dem Lauf prüfen
+
+`python -m gaia_agent test-tools` prüft lokal den Rechner und die Datumsdifferenz.
+`python -m gaia_agent test-tools --web` sucht zusätzlich über MCP nach „Berlin Germany“.
+Bei Erfolg zeigt der Befehl Anbieter, Trefferzahl und mögliche Fehler einzelner Anbieter.
+Ohne nutzbare Treffer endet er mit einem Fehlercode. Der Test benötigt kein Ollama.
+Eine erfolgreiche Suche belegt die Erreichbarkeit zum Testzeitpunkt. Für weitere Suchanfragen kann das Ergebnis abweichen.
+
+Jede Suchanfrage hat insgesamt 15 Sekunden für Anbieter und ergänzende Seitenauszüge.
+Je Anbieter stehen maximal vier Sekunden zur Verfügung. Nur wenn alle verfügbaren Anbieter
+ohne Fehler leere Listen liefern, folgt innerhalb des Zeitlimits ein zweiter Durchgang.
+
 ## Kursanhänge und Diagnose
+
+Fehlt ein erforderlicher Anhang, protokolliert der Runner `attachment_error` und geht ohne Modellaufruf oder Websuche zur nächsten Aufgabe über. Nach der Korrektur lässt sich der Lauf mit `resume` fortsetzen.
 
 Neue Aufrufe ohne `--dataset` speichern `course_files=true`. Der Runner verwendet zuerst Dateien aus dem dedizierten Ordner GAIA_DATA (Standard gaia-files). Fehlende Anhänge lädt er über die öffentliche Kurs-API ohne Weiterleitungen. Er akzeptiert nur unterstützte Dateitypen bis 25 MB. Lokale Datensätze sowie alte Läufe ohne course_files bleiben beim lokalen Dateizugriff.
 

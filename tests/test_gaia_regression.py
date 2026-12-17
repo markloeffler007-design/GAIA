@@ -195,7 +195,7 @@ async def test_missing_and_next_task(tmp_path, monkeypatch):
     assert any(
         e["error_type"] == "FileNotFoundError" and e["traceback"] for e in events
     )
-    assert rows[0]["error_type"] == "RuntimeError" and rows[0]["traceback"]
+    assert rows[0]["error_type"] == "FileNotFoundError" and rows[0]["traceback"]
     assert rows[1]["answer"] == "3"
 
 

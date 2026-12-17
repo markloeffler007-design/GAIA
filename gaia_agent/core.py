@@ -23,6 +23,7 @@ from webagent.gaia import clean
 from webagent.processing import format_answer
 from webagent.research import fact_chars, passage
 from webagent.rowcheck import adjacent_subject, adjacent_surnames, normalized
+from webagent.server import SEARCH_SECONDS
 from webagent.workflow import SAFE, Verdict
 
 from .calculation import source_for_calculation, validate_calculation
@@ -293,7 +294,7 @@ async def graph(client, q, name, limit, trace, llm):
             trace.append(
                 dict(action="attachment_error", file_name=name, **failure(exc))
             )
-            name = ""
+            raise
     if name:
         ext = p.suffix.lower()
         if ext in (".png", ".jpg", ".jpeg"):
@@ -407,10 +408,11 @@ async def graph(client, q, name, limit, trace, llm):
         # Prefer the official annual registry. A player's current number is not evidence.
         subject = adjacent_subject(q)
         query = f'site:npb.jp/bis/eng/players/ "{normalized(subject.split()[-1])}" {normalized(subject.split()[0])}'
+        started = time.monotonic()
         try:
             hits = (
                 await asyncio.wait_for(
-                    client.call_tool("web_search", {"query": query}), 15
+                    client.call_tool("web_search", {"query": query}), SEARCH_SECONDS + 1
                 )
             ).data["hits"]
         except Exception as exc:
@@ -433,6 +435,7 @@ async def graph(client, q, name, limit, trace, llm):
                     action="tool", tool="web_search", success=True, evidence=initial[0]
                 )
             )
+        trace[-1]["duration_ms"] = round((time.monotonic() - started) * 1000)
         fact_id = 1 if hits else None
         seen[state_key("web_search", {"query": query})] = fact_id
         blocked.append({"tool": "web_search", "args": query, "fact_id": fact_id})
@@ -697,6 +700,32 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
         if alias and alias[1] in catalog:
             trace.append({"action": "normalize_tool", "tool": alias[1]})
             d = d.model_copy(update={"tool": alias[1]})
+        if d.tool in FILES and d.tool in catalog and name:
+            args = json.loads(d.arguments_json)
+            if args.get("name") != name:
+                args["name"] = name
+                trace.append({"action": "bind_attachment", "tool": d.tool})
+            if d.tool == "sheet_read" and args.get("sheet"):
+                # Discover real sheet names before accepting a guessed range.
+                sheets = next((f["sheets"] for f in s["facts"] if "sheets" in f), None)
+                if sheets is None:
+                    args = {"name": name}
+                elif len(sheets) == 1:
+                    args["sheet"] = sheets[0]
+            d = d.model_copy(update={"arguments_json": json.dumps(args)})
+        if d.tool == "wiki_revision" and d.tool in catalog:
+            args = json.loads(d.arguments_json)
+            if cutoff(q):
+                args["date"] = cutoff(q)
+            key = state_key(d.tool, args)
+            ref = seen.get(key)
+            if ref and key not in automatic_reads:
+                offset = s["facts"][ref - 1].get("next_offset")
+                if isinstance(offset, int) and offset > 0:
+                    args["offset"] = offset
+                    automatic_reads[key] = 1
+                    trace.append(dict(action="continue_read", offset=offset))
+                    d = d.model_copy(update={"arguments_json": json.dumps(args)})
         if d.tool in ("open_source", "web_search") and d.tool in catalog:
             args = json.loads(d.arguments_json)
             if (
@@ -783,6 +812,13 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
                             }
                         )
         trace.append(dict(action="plan", **d.model_dump()))
+        if decoded and d.tool == "calculate" and (word := opposite_pair(q)[1]):
+            # A directional word is already grounded in the decoded evidence.
+            d = d.model_copy(update={
+                "tool": "", "arguments_json": "", "answer": word,
+                "citations": [1], "missing": [],
+            })
+            trace.append(dict(action="reuse_evidence", citations=[1]))
         if decoded and (
             d.tool in {"reverse_text", "/reverse_text", "/tool/reverse_text"}
             or d.answer == q
@@ -916,15 +952,19 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
                     params["expression"] = s["facts"][calc_id - 1]["arguments"][
                         "expression"
                     ]
-            for retry in range(3):
+            # Search already handles provider fallback within one deadline.
+            search = d.tool == "web_search"
+            attempts = 1 if search else 3
+            timeout = SEARCH_SECONDS + 1 if search else 90
+            for retry in range(attempts):
                 try:
-                    result = await asyncio.wait_for(client.call_tool(d.tool, params), 90)
+                    result = await asyncio.wait_for(client.call_tool(d.tool, params), timeout)
                     break
                 except Exception as exc:
                     if not transient_error(exc):
                         raise
                     event.update(transient=True, retry=retry)
-                    if retry == 2:
+                    if retry + 1 == attempts:
                         raise
                     seen.pop(key, None)
                     trace.append(dict(**event, **failure(exc), error=type(exc).__name__))
@@ -959,6 +999,8 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
                 "arguments": args,
                 "text": "",
             }
+            if d.tool == "sheet_read" and "sheets" in data:
+                fact["sheets"] = data["sheets"]
             if d.tool == "web_search":
                 if "OpenAI-Dokumentation" in data.get("provider", []):
                     record_heuristic("model_question")

@@ -82,6 +82,8 @@ async def attachment_response(http, task_id, name):
     hosts = {
         "huggingface.co",
         "cas-bridge.xethub.hf.co",
+        "us.aws.cdn.hf.co",
+        "eu.aws.cdn.hf.co",
         "cdn-lfs.hf.co",
         "cdn-lfs.huggingface.co",
         "cdn-lfs-us-1.hf.co",
@@ -94,7 +96,7 @@ async def attachment_response(http, task_id, name):
             or url.userinfo
             or url.port not in (None, 443)
         ):
-            raise ValueError("Unexpected dataset redirect")
+            raise ValueError(f"Unexpected dataset redirect (host={url.host!r})")
         headers = (
             {"Authorization": "Bearer " + token} if url.host == "huggingface.co" else {}
         )
@@ -265,10 +267,11 @@ async def execute(root):
                                 http_status=exc.response.status_code,
                                 http_host=exc.request.url.host,
                             )
-                        name = ""
-                answer = await asyncio.wait_for(
-                    solve(t["question"], trace, name, cfg["mode"]), 1800
-                )
+                answer = ""
+                if not any(e["action"] == "attachment_error" for e in trace):
+                    answer = await asyncio.wait_for(
+                        solve(t["question"], trace, name, cfg["mode"]), 1800
+                    )
                 issue = next(
                     (
                         e

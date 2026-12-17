@@ -66,6 +66,8 @@ async def main():
         p = sub.add_parser(cmd)
         if cmd in ("ask", "benchmark"):
             p.add_argument("--mode", choices=["auto", *BUDGET], default="auto")
+        if cmd == "test-tools":
+            p.add_argument("--web", action="store_true", help="Zusätzlich die Websuche live testen")
         if cmd == "ask":
             p.add_argument("question")
             p.add_argument("--file", default="")
@@ -128,6 +130,15 @@ async def main():
                 if (await c.call_tool(key, args)).data != expected:
                     raise RuntimeError(key)
                 print(key, "OK")
+            if a.web:
+                result = (await c.call_tool("web_search", {"query": "Berlin Germany"})).data
+                hits = result.get("hits", [])
+                if not any(hit.get("url") and hit.get("excerpt") for hit in hits):
+                    raise RuntimeError("web_search: keine nutzbaren Treffer")
+                print("web_search OK", json.dumps({
+                    "provider": result.get("provider"), "hits": len(hits),
+                    "errors": result.get("errors", {}),
+                }, ensure_ascii=False))
             return
     status = {"roles": models()}
     try:
