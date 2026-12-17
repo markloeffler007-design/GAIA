@@ -71,6 +71,10 @@ def repair_arguments(raw):
 
 
 class State(TypedDict, total=False):
+    seen: dict[str, int | None]
+    leads: dict[str, dict[str, str]]
+    automatic_reads: dict[str, int]
+    blocked: list[dict]
     pending: Decision | None
     invalid: bool
     order: list[int]
@@ -241,7 +245,6 @@ async def graph(client, q, name, limit, trace, llm):
     seen = {}
     leads = {}
     blocked = []
-    switched = set()
     roles = models()
     tools = {t.name: t for t in await client.list_tools()}
     images = []
@@ -304,7 +307,6 @@ async def graph(client, q, name, limit, trace, llm):
                 }
             )
 
-    unavailable = set()
 
     async def infer(role, prompt, data, schema):
         model = roles["vision" if images else role]
@@ -417,7 +419,7 @@ async def graph(client, q, name, limit, trace, llm):
             )
             hits = []
         if hits:
-            leads[1] = {hit["url"]: hit.get("excerpt", "") for hit in hits}
+            leads["1"] = {hit["url"]: hit.get("excerpt", "") for hit in hits}
             initial.append(
                 dict(
                     id=1,
@@ -432,12 +434,12 @@ async def graph(client, q, name, limit, trace, llm):
                 )
             )
         fact_id = 1 if hits else None
-        seen[action_key("web_search", {"query": query})] = fact_id
+        seen[state_key("web_search", {"query": query})] = fact_id
         blocked.append({"tool": "web_search", "args": query, "fact_id": fact_id})
         tried = set()
         for source in ("search", "wikipedia"):
             if source == "search":
-                urls = leads.get(1, {})
+                urls = leads.get("1", {})
             else:
                 try:
                     urls = await linked_profiles(subject)
@@ -502,6 +504,85 @@ async def graph(client, q, name, limit, trace, llm):
                 except (ToolError, ValueError, httpx.HTTPError, OSError) as exc:
                     trace.append(dict(action="roster_error", url=url, **failure(exc)))
 
+    nodes, route, stop_reason, finish_draft = graph_nodes(
+        client, q, name, limit, trace, tools, images, decoded, infer
+    )
+    g = StateGraph(State)
+    for fn in nodes:
+        g.add_node(fn.__name__, fn)
+    g.add_edge(START, "plan")
+    for node in ("plan", "ground"):
+        g.add_conditional_edges(
+            node,
+            lambda s: (
+                route(s)
+                if s.get("invalid")
+                else "act"
+                if s["decision"].tool
+                else "verify"
+            ),
+        )
+    g.add_conditional_edges("act", lambda s: "ground" if s.get("pending") else route(s))
+    g.add_conditional_edges("verify", route)
+    try:
+        result = await g.compile().ainvoke(
+            {"facts": initial, "steps": 0, "stalls": 0, "rejections": 0,
+             "seen": seen, "leads": leads, "blocked": blocked, "automatic_reads": {}},
+            {"recursion_limit": limit * 3 + 3},
+        )
+    except httpx.ConnectError as exc:
+        if not fallback_word:
+            raise
+        answer = validate_answer(q, fallback_word, [1], initial)
+        trace.append(
+            dict(
+                action="partial",
+                reason="ollama_unavailable",
+                method="opposite_pair",
+                citations=[1],
+                **failure(exc),
+            )
+        )
+        return answer
+    if not result.get("answer"):
+        reason = stop_reason(result)
+        trace.append(
+            dict(
+                action="stop",
+                reason=reason,
+                steps=result["steps"],
+                stalls=result["stalls"],
+                rejections=result["rejections"],
+            )
+        )
+        facts = [f for f in result["facts"] if f["source"] != "web_search"]
+        try:
+            if not facts:
+                raise NoProgressError(
+                    f"No verified answer ({reason}): no primary evidence"
+                )
+            require_date(q, facts)
+            draft = await finish_draft(result["decision"], facts)
+            answer = validate_answer(q, clean(draft.answer), draft.citations, facts)
+            roster_check(q, answer, facts)
+        except (ValueError, KeyError, httpx.HTTPError) as exc:
+            trace.append(dict(action="partial", reason=reason, **failure(exc)))
+            return ""
+        trace.append(
+            dict(action="partial", reason=reason, **failure(NoProgressError(reason)))
+        )
+        return answer
+    return result["answer"]
+
+
+def state_key(tool, args):
+    return ":".join(action_key(tool, args))
+
+
+def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
+    """Build independently callable nodes with per-question services."""
+    unavailable = set()
+
     def context(s):
         return {
             "question": q,
@@ -513,7 +594,7 @@ async def graph(client, q, name, limit, trace, llm):
                 + (" ".join(s["decision"].missing) if s.get("decision") else ""),
             ),
             "feedback": s.get("feedback", ""),
-            "blocked_actions": blocked[-8:],
+            "blocked_actions": s["blocked"][-8:],
             "as_of": cutoff(q),
             "remaining": limit - s["steps"],
         }
@@ -553,6 +634,8 @@ async def graph(client, q, name, limit, trace, llm):
         )
 
     async def plan(s):
+        seen, leads = s["seen"], s["leads"]
+        automatic_reads = dict(s["automatic_reads"])
         prev = s.get("decision")
         choices = tool_choices(q, name, prev, decoded)
         catalog = {
@@ -623,16 +706,16 @@ async def graph(client, q, name, limit, trace, llm):
             ):
                 args["as_of"] = cutoff(q)
             try:
-                key = action_key(d.tool, args)
+                key = state_key(d.tool, args)
             except (TypeError, AttributeError, KeyError, ValueError):
                 key = None
-            if key in seen and (key not in switched or d.tool == "web_search"):
+            if key in seen and (key not in automatic_reads or d.tool == "web_search"):
                 ref = seen[key]
                 prior = s["facts"][ref - 1] if ref else {}
                 alternatives = [
                     {"url": url}
-                    for url in leads.get(ref, {})
-                    if action_key(
+                    for url in leads.get(str(ref), {})
+                    if state_key(
                         "open_source",
                         {"url": url, **({"as_of": cutoff(q)} if cutoff(q) else {})},
                     )
@@ -648,12 +731,12 @@ async def graph(client, q, name, limit, trace, llm):
                                 dict(url=args["url"], find=target[:120])
                             )
                 if alternatives and "open_source" in catalog:
-                    switched.add(key)
+                    automatic_reads[key] = automatic_reads.get(key, 0) + 1
                     replacement = alternatives[0]
                     trace.append(
                         dict(
                             action="strategy_change",
-                            blocked=key[1],
+                            blocked=key.partition(":")[2],
                             fact_id=ref,
                             replacement=replacement,
                             duplicate=True,
@@ -682,12 +765,12 @@ async def graph(client, q, name, limit, trace, llm):
                         else " Wikipedia"
                     )
                     query = terms[:190] + suffix
-                    if action_key("web_search", {"query": query}) not in seen:
-                        switched.add(key)
+                    if state_key("web_search", {"query": query}) not in seen:
+                        automatic_reads[key] = automatic_reads.get(key, 0) + 1
                         trace.append(
                             dict(
                                 action="strategy_change",
-                                blocked=key[1],
+                                blocked=key.partition(":")[2],
                                 fact_id=ref,
                                 replacement=query,
                                 duplicate=True,
@@ -704,7 +787,7 @@ async def graph(client, q, name, limit, trace, llm):
             d.tool in {"reverse_text", "/reverse_text", "/tool/reverse_text"}
             or d.answer == q
         ):
-            d = await finish_draft(d, initial)
+            d = await finish_draft(d, s["facts"][:1])
         if d.tool and d.tool not in catalog:
             reason = "Choose exactly one of " + ", ".join(catalog) + " or leave tool empty."
             return dict(
@@ -721,33 +804,35 @@ async def graph(client, q, name, limit, trace, llm):
             order = list(range(1, len(d.plan) + 1))
             trace.append(dict(action="dependencies_dropped", dependencies=d.dependencies, order=order))
             d = d.model_copy(update={"dependencies": []})
-        return dict(order=order, decision=d, steps=s["steps"] + 1, invalid=False)
+        return dict(order=order, decision=d, steps=s["steps"] + 1, invalid=False,
+                    automatic_reads=automatic_reads)
 
     async def ground(s):
         """Finish a calculator draft before asking the planner for another action."""
+        seen, leads = s["seen"], s["leads"]
         draft = s["pending"]
         calc_id = draft.citations[-1]
         expression = s["facts"][calc_id - 1]["arguments"]["expression"]
         citations = []
         for ref in dict.fromkeys(draft.citations):
-            if ref not in leads:
+            if str(ref) not in leads:
                 citations.append(ref)
                 continue
             shared = {
                 url
                 for other in draft.citations
                 if other != ref
-                for url in leads.get(other, {})
+                for url in leads.get(str(other), {})
             }
             pages, urls = source_for_calculation(
-                leads[ref], s["facts"], expression, shared
+                leads[str(ref)], s["facts"], expression, shared
             )
             if pages:
                 citations.extend(pages)
                 continue
             for url in urls:
                 payload = json.dumps({"url": url})
-                if action_key("open_source", {"url": url}) in seen:
+                if state_key("open_source", {"url": url}) in seen:
                     continue
                 if s["steps"] >= limit or s["stalls"] >= 4:
                     break
@@ -784,6 +869,9 @@ async def graph(client, q, name, limit, trace, llm):
         return dict(decision=final, pending=None, invalid=False)
 
     async def act(s):
+        seen, leads = dict(s["seen"]), dict(s["leads"])
+        blocked = list(s["blocked"])
+        memory = dict(seen=seen, leads=leads, blocked=blocked)
         d = s["decision"]
         start = time.monotonic()
         event = {"action": "tool", "tool": d.tool, "success": False, "cached": False}
@@ -801,17 +889,18 @@ async def graph(client, q, name, limit, trace, llm):
                 args["as_of"] = cutoff(q)
             if d.tool in {"wiki_revision", "table_find"} and cutoff(q):
                 args["date"] = cutoff(q)
-            key = action_key(d.tool, args)
+            key = state_key(d.tool, args)
+            summary = key.partition(":")[2][:260]
             if key in seen:
                 ref = seen[key]
                 event.update(duplicate=True, cached=bool(ref), fact_id=ref)
                 raise DuplicateActionError(
-                    f"BLOCKED {key[0]} {key[1][:260]} already attempted. "
+                    f"BLOCKED {d.tool} {summary} already attempted. "
                     + (f"Reuse fact {ref}. " if ref else "No result. ")
                     + "Change query/source or use find, section or next_offset. Otherwise answer."
                 )
             seen[key] = None
-            blocked.append({"tool": key[0], "args": key[1][:260], "fact_id": None})
+            blocked.append({"tool": d.tool, "args": summary, "fact_id": None})
             if d.tool == "calculate":
                 validate_calculation(args)
             params = args
@@ -873,7 +962,7 @@ async def graph(client, q, name, limit, trace, llm):
             if d.tool == "web_search":
                 if "OpenAI-Dokumentation" in data.get("provider", []):
                     record_heuristic("model_question")
-                leads[fact["id"]] = {
+                leads[str(fact["id"])] = {
                     hit["url"]: str(hit.get("excerpt", ""))
                     for hit in data["hits"]
                     if isinstance(hit, dict) and isinstance(hit.get("url"), str)
@@ -938,6 +1027,7 @@ async def graph(client, q, name, limit, trace, llm):
             blocked[-1]["fact_id"] = fact["id"]
             event.update(success=True, evidence=fact)
             return {
+                **memory,
                 "facts": s["facts"] + [fact],
                 "feedback": "",
                 "stalls": 0,
@@ -946,7 +1036,7 @@ async def graph(client, q, name, limit, trace, llm):
         except Exception as exc:
             detail = str(exc)[:500] or type(exc).__name__
             event.update(error=type(exc).__name__, detail=detail, **failure(exc))
-            return {"stalls": s["stalls"] + 1, "feedback": detail}
+            return {**memory, "stalls": s["stalls"] + 1, "feedback": detail}
         finally:
             trace.append(
                 dict(**event, duration_ms=round((time.monotonic() - start) * 1000))
@@ -970,7 +1060,7 @@ async def graph(client, q, name, limit, trace, llm):
                 )
             ):
                 raise ValueError("Missing or invalid primary evidence")
-            if leads and cited and all(f["source"] == "calculate" for f in cited):
+            if s["leads"] and cited and all(f["source"] == "calculate" for f in cited):
                 raise ValueError(
                     "Cite the opened sources for the inputs, not just the calculator."
                 )
@@ -1006,68 +1096,4 @@ async def graph(client, q, name, limit, trace, llm):
             trace.append({"action": "replan", "reason": s["feedback"]})
         return "plan"
 
-    g = StateGraph(State)
-    for fn in (plan, act, ground, verify):
-        g.add_node(fn.__name__, fn)
-    g.add_edge(START, "plan")
-    for node in ("plan", "ground"):
-        g.add_conditional_edges(
-            node,
-            lambda s: (
-                route(s)
-                if s.get("invalid")
-                else "act"
-                if s["decision"].tool
-                else "verify"
-            ),
-        )
-    g.add_conditional_edges("act", lambda s: "ground" if s.get("pending") else route(s))
-    g.add_conditional_edges("verify", route)
-    try:
-        result = await g.compile().ainvoke(
-            {"facts": initial, "steps": 0, "stalls": 0, "rejections": 0},
-            {"recursion_limit": limit * 3 + 3},
-        )
-    except httpx.ConnectError as exc:
-        if not fallback_word:
-            raise
-        answer = validate_answer(q, fallback_word, [1], initial)
-        trace.append(
-            dict(
-                action="partial",
-                reason="ollama_unavailable",
-                method="opposite_pair",
-                citations=[1],
-                **failure(exc),
-            )
-        )
-        return answer
-    if not result.get("answer"):
-        reason = stop_reason(result)
-        trace.append(
-            dict(
-                action="stop",
-                reason=reason,
-                steps=result["steps"],
-                stalls=result["stalls"],
-                rejections=result["rejections"],
-            )
-        )
-        facts = [f for f in result["facts"] if f["source"] != "web_search"]
-        try:
-            if not facts:
-                raise NoProgressError(
-                    f"No verified answer ({reason}): no primary evidence"
-                )
-            require_date(q, facts)
-            draft = await finish_draft(result["decision"], facts)
-            answer = validate_answer(q, clean(draft.answer), draft.citations, facts)
-            roster_check(q, answer, facts)
-        except (ValueError, KeyError, httpx.HTTPError) as exc:
-            trace.append(dict(action="partial", reason=reason, **failure(exc)))
-            return ""
-        trace.append(
-            dict(action="partial", reason=reason, **failure(NoProgressError(reason)))
-        )
-        return answer
-    return result["answer"]
+    return (plan, act, ground, verify), route, stop_reason, finish_draft
