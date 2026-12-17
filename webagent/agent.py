@@ -316,14 +316,16 @@ class LocalSearch:
             except ValidationError:
                 continue
             hits.append(valid.model_dump(mode="json", exclude_none=True))
-            if len(hits) == 4:
+            if len(hits) == 6:
                 break
         if self.verbose:
             errors = response.get("errors", {})
             for name in response.get("tried", []):
                 if name in errors:
                     print(f"{name}: {errors[name]}", file=sys.stderr)
-            print(f"{response['provider']} · {len(hits)} Treffer", file=sys.stderr)
+            providers = response["provider"]
+            provider = ", ".join(providers) if isinstance(providers, list) else providers
+            print(f"{provider} · {len(hits)} Treffer", file=sys.stderr)
         if not hits:
             raise ToolError("Kein gültiger Suchtreffer.")
         return hits

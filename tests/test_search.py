@@ -40,6 +40,7 @@ async def test_in_process(tmp_path, monkeypatch):
 
 @pytest.fixture
 def offline(monkeypatch):
+    monkeypatch.setenv("GAIA_SEARCH_REGION", "de-de")
     server._cache.clear()
     monkeypatch.setitem(sys.modules, "ddgs", None)
     monkeypatch.delenv("SEARXNG_URL", raising=False)
@@ -81,8 +82,8 @@ async def test_fallback(offline):
 
     offline(respond)
     result = await web_search("Test")
-    assert result["tried"] == ["DuckDuckGo", "Lite", "Wikipedia (de)"]
-    assert result["errors"] == {"DuckDuckGo": "keine Treffer", "Lite": "HTTP 202"}
+    assert result["tried"] == ["DuckDuckGo", "Lite", "Wikipedia (de)", "Wikipedia (en)"]
+    assert result["errors"] == {"DuckDuckGo": "keine Treffer", "Lite": "HTTP 202", "Wikipedia (en)": "HTTP 404"}
     assert result["hits"][0]["url"] == "https://de.wikipedia.org/wiki/Test_Seite"
     assert result["hits"][0]["excerpt"] == "Wien 414,9 km²"
 
@@ -110,6 +111,8 @@ async def test_lite_cache_and_page(offline, monkeypatch):
         calls.append(request)
         if request.method == "POST":
             return httpx.Response(200, text=LITE_DOC if str(request.url) == server.LITE else "")
+        if request.url.host == "de.wikipedia.org":
+            return httpx.Response(404)
         assert request.url.host == "8.8.8.8" and request.headers["host"] == "example.org"
         assert request.extensions["sni_hostname"] == "example.org"
         return httpx.Response(
@@ -121,13 +124,13 @@ async def test_lite_cache_and_page(offline, monkeypatch):
 
     offline(respond)
     result = await web_search("Wien")
-    assert result["provider"] == "Lite"
+    assert result["provider"] == ["Lite"]
     assert result["hits"][0]["excerpt"] == "Wien hat 414,9 km². In Wien leben Menschen. Über Wien."
     result["hits"].clear()
-    assert (await web_search(" Wien "))["hits"] and len(calls) == 3
+    assert (await web_search(" Wien "))["hits"] and len(calls) == 4
     monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: float("inf")))
     await web_search("Wien")
-    assert len(calls) == 6
+    assert len(calls) == 8
 
 
 @pytest.mark.asyncio
@@ -142,7 +145,7 @@ async def test_wiki_en_and_official_failure(offline):
     offline(respond)
     result = await web_search("OpenAI latest GPT model release notes")
     assert result["errors"]["OpenAI-Dokumentation"] == "HTTP 403"
-    assert result["provider"] == "Wikipedia (en)"
+    assert result["provider"] == ["Wikipedia (en)"]
     assert result["hits"][0]["language"] == "en"
 
 
@@ -152,7 +155,7 @@ async def test_optional_providers(offline, monkeypatch):
         if request.url.host == "search.example":
             assert request.url.path == "/search" and request.url.params["format"] == "json"
             return httpx.Response(
-                200, json={"results": [{"url": "https://example.org", "content": "Wien"}]}
+                200, json={"results": [{"url": "https://example.org/city", "content": "Wien"}]}
             )
         return httpx.Response(403)
 
@@ -167,9 +170,9 @@ async def test_optional_providers(offline, monkeypatch):
 
     monkeypatch.setitem(sys.modules, "ddgs", SimpleNamespace(DDGS=DDGS))
     monkeypatch.setenv("SEARXNG_URL", "https://search.example/")
-    assert (await web_search("ddgs"))["provider"] == "DDGS"
+    assert (await web_search("ddgs"))["provider"] == ["DDGS", "SearXNG"]
     result = await web_search("Wien")
-    assert result["errors"]["DDGS"] == "Timeout" and result["provider"] == "SearXNG"
+    assert result["errors"]["DDGS"] == "Timeout" and result["provider"] == ["SearXNG"]
 
 
 @pytest.mark.asyncio

@@ -6,7 +6,10 @@ import base64
 import json
 import os
 import re
-from functools import lru_cache
+import time
+from collections import OrderedDict
+from copy import deepcopy
+from functools import lru_cache, wraps
 from importlib.metadata import PackageNotFoundError, version
 from io import BytesIO
 from pathlib import Path
@@ -50,6 +53,35 @@ class Finish(Schema):
     value: str
 
 
+def cached_reader(reader):
+    """Cache completed reads only. Keep caller-specific fields out of shared metadata."""
+    cache = OrderedDict()
+
+    @wraps(reader)
+    async def read(url, entry):
+        key = (url, *(entry.get(k) for k in (
+            "as_of", "revision_id", "revision", "snapshot_date", "tables_only", "revision_only",
+        )))
+        hit = cache.get(key)
+        if hit and hit[0] > time.monotonic():
+            cache.move_to_end(key)
+            entry.update(deepcopy(hit[2]))
+            return hit[1]
+        before = dict(entry)
+        text = await reader(url, entry)
+        if text:
+            metadata = {k: v for k, v in entry.items() if k not in before or v != before[k]}
+            cache[key] = (time.monotonic() + 600, text, deepcopy(metadata))
+            cache.move_to_end(key)
+            if len(cache) > 32:
+                cache.popitem(last=False)
+        return text
+
+    read.cache_clear = cache.clear
+    return read
+
+
+@cached_reader
 async def read_text(url, entry):
     try:
         html = await fetch_page(url, detailed=True)

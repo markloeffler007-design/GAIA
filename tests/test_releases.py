@@ -80,6 +80,7 @@ async def test_live_format_without_static_model_name(monkeypatch):
         return httpx.Response(200, text=content, request=httpx.Request("GET", url))
 
     monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    monkeypatch.setattr("webagent.server.duck_search", AsyncMock(return_value=[]))
     result = await web_search(QUESTION)
     assert [h["url"] for h in result["hits"]] == [NOTES, MODELS]
     assert "May 1, 2025 GPT-42" in result["hits"][0]["excerpt"]

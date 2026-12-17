@@ -126,9 +126,25 @@ async def wait_for_duck():
         await asyncio.sleep(delay)
 
 
+def search_region():
+    return os.getenv("GAIA_SEARCH_REGION", "wt-wt")
+
+
+def search_language(query):
+    if search_region().startswith("de-") or re.search(
+        r"\b(?:der|die|das|welche\w*|wie|für|ist|und|über|von)\b|[äöüß]", query, re.I
+    ):
+        return "de"
+    if re.search(r"[\u3040-\u30ff]", query):
+        return "ja"
+    if re.search(r"[\u4e00-\u9fff]", query) and sum(c.isascii() for c in query) < len(query) / 2:
+        return "zh"
+    return "en"
+
+
 async def duck_search(http, query, url, parser):
     await wait_for_duck()
-    response = await http.post(url, data={"q": query, "kl": "de-de"})
+    response = await http.post(url, data={"q": query, "kl": search_region()})
     if response.status_code != 200:
         raise ValueError(f"HTTP {response.status_code}")
     return parser(response.text)
@@ -160,7 +176,7 @@ async def ddgs_hits(query):
     from ddgs import DDGS
 
     def request():
-        return list(DDGS().text(query, region="de-de", max_results=4))
+        return list(DDGS().text(query, region=search_region(), max_results=4))
 
     await wait_for_duck()
     return json_hits(await asyncio.wait_for(asyncio.to_thread(request), timeout=12))
@@ -413,8 +429,8 @@ def providers(http, query):
     base = os.getenv("SEARXNG_URL", "").strip()
     if base:
         yield "SearXNG", searx_hits(http, query, base)
-    yield "Wikipedia (de)", wiki_hits(http, query, "de")
-    yield "Wikipedia (en)", wiki_hits(http, query, "en")
+    for lang in dict.fromkeys((search_language(query), "en", "de")):
+        yield f"Wikipedia ({lang})", wiki_hits(http, query, lang)
 
 
 def error_reason(exc):
@@ -429,20 +445,27 @@ def error_reason(exc):
 
 @mcp.tool
 async def web_search(query: str) -> dict:
-    """Schlüssellose Websuche mit bis zu vier Quellen und Auszügen."""
+    """Schlüssellose Websuche mit bis zu sechs Quellen und Auszügen."""
+    from .research import canonical
     query = " ".join(query.split())
     if not 1 <= len(query) <= 250:
         raise ToolError("Bitte einen Suchbegriff mit 1 bis 250 Zeichen verwenden.")
+    language = search_language(query)
+    cache_key = (query, search_region(), language)
     now = time.monotonic()
     with _cache_lock:
         for key in [key for key, (expires, _) in _cache.items() if expires <= now]:
             del _cache[key]
-        if query in _cache:
-            return deepcopy(_cache[query][1])
+        if cache_key in _cache:
+            return deepcopy(_cache[cache_key][1])
 
     tried = []
     errors = {}
-    async with httpx.AsyncClient(headers=HEADERS, timeout=12) as http:
+    headers = dict(HEADERS)
+    if language != "de":
+        headers["Accept-Language"] = language
+    merged, used, enrichable = {}, [], []
+    async with httpx.AsyncClient(headers=headers, timeout=12) as http:
         for attempt in range(2):
             if attempt:
                 await asyncio.sleep(0.5)
@@ -460,13 +483,29 @@ async def web_search(query: str) -> dict:
                     continue
                 except Exception as exc:  # noqa: BLE001 - isolate optional provider failures
                     errors[name] = error_reason(exc)
+                    if merged:
+                        break
                     continue
                 errors.pop(name, None)
-                if name != "OpenAI-Dokumentation":
-                    await asyncio.gather(*(enrich(hit, query) for hit in hits[:2]))
-                result = {"provider": name, "hits": hits, "tried": tried, "errors": errors}
+                supplement = bool(merged)
+                for hit in hits:
+                    key = canonical(hit["url"])
+                    if key in merged:
+                        continue
+                    merged[key] = hit
+                    if name not in used:
+                        used.append(name)
+                    if name != "OpenAI-Dokumentation":
+                        enrichable.append(hit)
+                    if len(merged) == 6:
+                        break
+                if supplement or len(merged) >= 3:
+                    break
+            if merged:
+                await asyncio.gather(*(enrich(hit, query) for hit in enrichable[:3]))
+                result = {"provider": used, "hits": list(merged.values()), "tried": tried, "errors": errors}
                 with _cache_lock:
-                    _cache[query] = (time.monotonic() + 600, deepcopy(result))
+                    _cache[cache_key] = (time.monotonic() + 600, deepcopy(result))
                 return result
     raise ToolError("; ".join(f"{name}: {reason}" for name, reason in errors.items()))
 

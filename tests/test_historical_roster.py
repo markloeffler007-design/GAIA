@@ -16,6 +16,7 @@ def decision(tool="", answer="", citations=None, **args):
 
 @pytest.fixture
 def revisions(monkeypatch):
+    pages.read_text.cache_clear()
     calls = []
 
     def reply(request):
@@ -78,6 +79,7 @@ async def test_current_rejected(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_archive_when_revision_missing(monkeypatch):
+    pages.read_text.cache_clear()
     capture = "https://web.archive.org/web/20230603120000/" + URL
 
     def reply(request):

@@ -10,7 +10,7 @@ import regex
 from bs4 import BeautifulSoup
 from fastmcp.exceptions import ToolError
 
-from webagent.gaia import read_text as fetch_text
+from webagent.gaia import cached_reader, read_text as fetch_text
 from webagent.research import fact_chars, passage
 from webagent.rowcheck import MONTHS, lookup_snapshot, snapshot_date
 from webagent.server import RESEARCH_UA
@@ -80,6 +80,7 @@ def render(html, tables_only=False):
     )
 
 
+@cached_reader
 async def read_text(url, entry):
     u = urlsplit(url)
     host = u.hostname or ""
