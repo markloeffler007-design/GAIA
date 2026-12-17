@@ -18,7 +18,7 @@ from fastmcp.tools import ToolResult
 
 from webagent.rowcheck import NUMBER_HEADERS, normalized, snapshot_date
 
-from webagent.research import usable_url
+from webagent.research import fact_chars, usable_url
 from webagent.server import calculate, web_search
 
 from .errors import ToolError
@@ -62,13 +62,14 @@ async def open_source(
     section: str = "",
     tables_only: bool = False,
     as_of: str = "",
+    max_chars: int | None = None,
 ) -> dict:
     """Read by absolute character offset. find is literal or re:pattern. as_of uses YYYY-MM-DD."""
     if offset < 0 or not usable_url(url):
         raise ToolError("Invalid source")
     entry = dict(tables_only=tables_only, as_of=end_date(as_of) if as_of else cutoff(focus))
     text = await read_text(url, entry)
-    result = window(text, offset, section, find, focus, expression)
+    result = window(text, offset, section, find, focus, expression, max_chars)
     # Calculate counts only inside a bounded, explicitly labelled studio table.
     years = re.search(r"between (\d{4}) and (\d{4})", focus, re.I)
     if years and not find and "studio albums" in focus.lower():
@@ -156,8 +157,17 @@ async def table_result(source, needle, key_column, date, offset):
     if date and not (stamp and stamp[:10] <= entry["as_of"]):
         raise ToolError("No matching historical table")
     rows = list(matching_rows(text, needle, key_column))
-    entry["next_offset"] = offset + 30 if len(rows) > offset + 30 else None
-    return rows[offset : offset + 30], entry
+    stamp_length = len(f"\nSource date: {stamp}") if stamp else 0
+    selected = []
+    for row in rows[offset : offset + 30]:
+        if len(table_text([*selected, row])) + stamp_length > fact_chars():
+            if not selected:
+                raise ToolError("A complete row exceeds GAIA_FACT_CHARS")
+            break
+        selected.append(row)
+    stop = offset + len(selected)
+    entry["next_offset"] = stop if stop < len(rows) else None
+    return selected, entry
 
 
 async def table_find(source: str, needle: str, key_column: str = "", date: str = "",

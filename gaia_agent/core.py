@@ -19,6 +19,7 @@ from webagent.agent import Schema, generate, usage_log
 from webagent.calculator import verify_result
 from webagent.gaia import clean
 from webagent.processing import format_answer
+from webagent.research import fact_chars, passage
 from webagent.rowcheck import adjacent_subject, adjacent_surnames, normalized
 from webagent.workflow import SAFE, Verdict
 
@@ -877,7 +878,7 @@ async def graph(client, q, name, limit, trace, llm):
                 "id": len(s["facts"]) + 1,
                 "source": d.tool,
                 "arguments": args,
-                "text": json.dumps(data, ensure_ascii=False)[:2400],
+                "text": "",
             }
             if d.tool == "web_search":
                 leads[fact["id"]] = {
@@ -903,7 +904,13 @@ async def graph(client, q, name, limit, trace, llm):
                         fact[k] = data[k]
                 stamp = data.get("revision_timestamp") or data.get("snapshot_date")
                 if stamp:
-                    fact["text"] += f"\nSource date: {stamp}"
+                    suffix = f"\nSource date: {stamp}"
+                    if len(suffix) >= fact_chars():
+                        raise ToolError("Source date exceeds GAIA_FACT_CHARS")
+                    if len(fact["text"]) + len(suffix) > fact_chars():
+                        fact["text"] = fact["text"][:fact_chars() - len(suffix)]
+                        fact["next_offset"] = fact.get("offset", 0) + len(fact["text"])
+                    fact["text"] += suffix
                     event["source_date"] = stamp
                 if "calculation" in data:
                     fact["text"] = (
@@ -911,8 +918,12 @@ async def graph(client, q, name, limit, trace, llm):
                         + "\n"
                         + fact["text"]
                     )
+                if len(fact["text"]) > fact_chars():
+                    fact["text"] = passage(fact["text"], "", q)
                 if "hits" in data:
                     fact["matches"] = [h["offset"] for h in data["hits"]]
+            else:
+                fact["text"] = passage(json.dumps(data, ensure_ascii=False), "", q)
             pending = s.get("pending")
             if d.tool == "calculate":
                 if not verify_result(args["expression"], data.get("result")):

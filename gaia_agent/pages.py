@@ -11,6 +11,7 @@ from bs4 import BeautifulSoup
 from fastmcp.exceptions import ToolError
 
 from webagent.gaia import read_text as fetch_text
+from webagent.research import fact_chars, passage
 from webagent.rowcheck import MONTHS, lookup_snapshot, snapshot_date
 from webagent.server import RESEARCH_UA
 
@@ -169,7 +170,8 @@ async def read_text(url, entry):
         return render(parsed["text"], entry["tables_only"])
 
 
-def window(text, offset, section, find, focus, expression):
+def window(text, offset, section, find, focus, expression, max_chars=None):
+    budget = fact_chars(max_chars)
     start, end = 0, len(text)
     if section:
         h = re.search(
@@ -197,9 +199,13 @@ def window(text, offset, section, find, focus, expression):
             ):
                 if m.start() == m.end():
                     raise ToolError("Empty match")
-                if len(hits) == 5:
+                if len(hits) == 5 or sum(len(h["text"]) + 1 for h in hits) >= budget:
+
                     break
                 a, b = max(start, m.start() - 175), min(end, m.start() + 250)
+                room = budget - sum(len(h["text"]) + 1 for h in hits)
+                a = max(a, m.start() - max(0, (room - len(m.group())) // 2))
+                b = min(b, a + room)
                 hits.append(
                     dict(
                         offset=m.start(), end=m.end(), context_offset=a, text=text[a:b]
@@ -218,7 +224,7 @@ def window(text, offset, section, find, focus, expression):
     if not offset and not section and "studio albums" in focus.lower():
         heading = re.search(r"^#+ Studio albums$", text, re.I | re.M)
         if heading:
-            return window(text, offset, "Studio albums", find, focus, expression)
+            return window(text, offset, "Studio albums", find, focus, expression, budget)
     if not offset and not section:
         h = (
             re.search(
@@ -229,7 +235,7 @@ def window(text, offset, section, find, focus, expression):
         )
         if h:
             offset = h.start()
-        elif len(text) > 2400:
+        elif len(text) > budget:
             anchor = (
                 next(matches(text, operands(expression[:250])), None)
                 if expression
@@ -238,16 +244,9 @@ def window(text, offset, section, find, focus, expression):
             if anchor:
                 offset = max(0, anchor[1].start() - 300)
             elif focus:
-                terms = set(re.findall(r"\w{4,}", focus.casefold()))
-                offset = max(
-                    range(0, end, 1800),
-                    key=lambda i: len(
-                        terms.intersection(
-                            re.findall(r"\w{4,}", text[i : i + 2400].casefold())
-                        )
-                    ),
-                )
-    stop = min(offset + 2400, end)
+                return dict(text=passage(text, "", focus, budget), offset=0,
+                            next_offset=budget)
+    stop = min(offset + budget, end)
     return dict(
         text=text[offset:stop], offset=offset, next_offset=stop if stop < end else None
     )

@@ -433,13 +433,22 @@ def html_text(html, url, entry):
     )
 
 
-def passage(page, needle, question=""):
+def fact_chars(max_chars=None):
+    limit = int(os.getenv("GAIA_FACT_CHARS", "3600"))
+    if limit <= 0 or (max_chars is not None and max_chars <= 0):
+        raise ValueError("Expected a positive character budget")
+    return min(limit, max_chars) if max_chars is not None else limit
+
+
+def passage(page, needle, question="", max_chars=None):
     """Keep the best non-contiguous windows, including exact hits late in a document."""
-    if len(page) <= 3500:
+    budget = fact_chars(max_chars)
+    if len(page) <= budget:
         return page
     terms = set(words(needle))
     topic = set(words(question)) - terms
-    blocks = [(i, page[i : i + 1050]) for i in range(0, len(page), 850)]
+    width = min(1050, max(1, (budget - 10) // 3))
+    blocks = [(i, page[i : i + width]) for i in range(0, len(page), max(1, width * 17 // 21))]
     frequency = Counter()
     tokens = []
     for _, block in blocks:
@@ -457,15 +466,13 @@ def passage(page, needle, question=""):
 
     best = sorted(range(len(blocks)), key=lambda i: -score(i))[:3]
     parts = []
-    end = 0
-    for i in sorted(best):
+    for i in best:
         pos, block = blocks[i]
-        if pos > end:
+        if parts:
             parts.append("\n[…]\n")
         if page.startswith("[PDF page "):
             label = page.rfind("[PDF page ", 0, pos + 1)
             if label >= 0:
                 parts.append(page[label : page.index("]", label) + 1] + " ")
-        parts.append(block[max(0, end - pos) :])
-        end = pos + len(block)
-    return "".join(parts)
+        parts.append(block)
+    return "".join(parts)[:budget]
