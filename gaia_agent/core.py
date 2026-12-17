@@ -135,6 +135,20 @@ def opposite_pair(question):
     return "", ""
 
 
+DOUBT = re.compile(
+    r"\b(?:however|but|although|though)\b[^.]*\b(?:not|no|never|lacks?|missing|unrelated|cannot|unclear)\b"
+    r"|\bnot (?:supported|about|related|mentioned|confirmed|shown|a|an)\b"
+    r"|\bdoes not (?:mention|show|provide|support|confirm|state|match|refer)\b"
+    r"|\bcannot be (?:confirmed|verified|determined)\b|\bunrelated\b",
+    re.I,
+)
+
+
+def accepted(verdict):
+    """A verdict that approves but explains a mismatch is a rejection."""
+    return verdict.supported and verdict.complete and not DOUBT.search(verdict.feedback or "")
+
+
 def embedded_data(q):
     """Recognize questions that carry their own table, code or data listing."""
     return bool(
@@ -420,7 +434,7 @@ async def graph(client, q, name, limit, trace, llm):
                 trace.append(
                     {"action": "verify", "video": identifier, **verdict.model_dump()}
                 )
-                if verdict.supported and verdict.complete and observed > 0:
+                if accepted(verdict) and observed > 0:
                     return str(observed)
                 trace.append(
                     dict(
@@ -711,7 +725,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
         answer = await infer(
             "reasoning",
             "Return only the requested format. For Roman surnames use 'Before, After'. "
-            "For counts return only the number. Answer the supplied question using the evidence. Return only the requested value, name or phrase. Do not copy the question or add explanations. Return an empty string if evidence is insufficient.",
+            "For counts return only the number. Answer the supplied question using the evidence. Pick the entry that meets every condition in the question, not merely one from the right list. Return only the requested value, name or phrase. Do not copy the question or add explanations. Return an empty string if evidence is insufficient.",
             {"question": q, "evidence": facts},
             ShortAnswer,
         )
@@ -1283,13 +1297,15 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
                 )
             v = await infer(
                 "verifier",
-                "Independently verify arithmetic, evidence, coverage and exact requested format. Check operands, units and rounding. A calculation proves arithmetic only. Reject unsupported external claims. For numbered lists require a dated roster, the subject number, both adjacent numbers, positions and correct order. Check surname order and romanization.",
+                "Independently verify arithmetic, evidence, coverage and exact requested format. Check every condition in the question, such as topic, category, date and place: if the cited evidence does not show that the answer meets each one, set supported to false. Check operands, units and rounding. A calculation proves arithmetic only. Reject unsupported external claims. For numbered lists require a dated roster, the subject number, both adjacent numbers, positions and correct order. Check surname order and romanization.",
                 {"question": q, "answer": answer, "evidence": compact(cited)},
                 Verdict,
             )
             trace.append(dict(action="verify", citations=d.citations, **v.model_dump()))
-            if v.supported and v.complete:
+            if accepted(v):
                 return {"answer": answer}
+            if v.supported and v.complete:
+                trace.append(dict(action="verify_doubt", feedback=v.feedback[:300]))
             feedback = v.feedback
         except ValueError as exc:
             trace.append(dict(action="verify_error", **failure(exc)))

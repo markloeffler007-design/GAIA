@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import traceback
+import unicodedata
 from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -383,10 +384,36 @@ def simultaneous_species(q):
     )
 
 
+def plain(text):
+    """Fold accents so 'Adélie penguin' and 'Adelie penguin' are one species."""
+    return "".join(
+        c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c)
+    )
+
+
+def enumeration(names, limit=3):
+    """A frame naming many members of one family is a recited list, not a sighting."""
+    families = Counter(name.split()[-1] for name in names if name.split())
+    return any(count > limit for count in families.values())
+
+
+def stable_species(observations, window):
+    """Drop recited lists and frames whose count jumps by more than one species over
+    every nearby frame. Real animals enter a scene gradually; misreadings spike."""
+    clean = {i: names for i, names in observations.items() if not enumeration(names)}
+    stable = {}
+    for i, names in clean.items():
+        near = [len(clean[j]) for j in clean if j != i and abs(j - i) <= window]
+        if near and len(names) > max(near) + 1:
+            continue
+        stable[i] = names
+    return stable
+
+
 def species_names(labels, question):
     names = set()
     for label in labels:
-        name = " ".join(label.lower().replace("-", " ").split())
+        name = " ".join(plain(label).lower().replace("-", " ").split())
         name = re.sub(r"^(?:\d+|a|an) ", "", name)
         name = re.sub(
             r"(penguin|albatross|gull|duck|petrel|seal)(?:es|s)$", r"\1", name
@@ -482,12 +509,18 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
             await inspect(i)
         if not observations:
             raise ValueError("No frame has enough usable observations")
-        peaks = sorted(observations, key=lambda i: -len(observations[i]))[:3]
+        step = (len(data) - 1) / max(1, len(indices) - 1)
+        window = max(8, round(2 * step))
+        # Refine around frames whose labels are plausible, not around recited lists.
+        candidates = {
+            i: names for i, names in observations.items() if not enumeration(names)
+        } or observations
+        peaks = sorted(candidates, key=lambda i: -len(candidates[i]))[:3]
         fine = sorted(
             {
                 j
                 for i in peaks
-                if len(observations[i]) == len(observations[peaks[0]])
+                if len(candidates[i]) == len(candidates[peaks[0]])
                 for j in range(max(0, i - 3), min(len(data), i + 4))
             }
             - set(indices)
@@ -507,11 +540,18 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
                     for n in names
                     if n not in {"canada goose", "canada geese", "great blue heron"}
                 ]
-        successful = sorted(observations)
-        species = [observations[i] for i in successful]
+        raw = {i: list(names) for i, names in observations.items()}
+        stable = stable_species(observations, window)
+        if not stable:
+            raise ValueError("No frame has consistent species observations")
+        successful = sorted(stable)
+        species = [stable[i] for i in successful]
         counts = [len(names) for names in species]
         sample = {
             "action": "sample_video",
+            "window": window,
+            "rejected_frames": sorted(set(raw) - set(stable)),
+            "raw_counts": [len(raw[i]) for i in sorted(raw)],
             "frames": successful,
             "requested": indices + fine,
             "fine": fine,
