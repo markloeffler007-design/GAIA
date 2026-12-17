@@ -3,6 +3,8 @@
 import re
 from graphlib import TopologicalSorter
 
+from webagent.rowcheck import normalized
+
 
 def schedule(plan, dependencies):
     nodes = {i: set() for i in range(1, len(plan) + 1)}
@@ -19,7 +21,11 @@ def recall(facts, query, limit=5):
         return facts
 
     def terms(value):
-        return set(re.findall(r"\w{3,}", value.casefold()))
+        return set(re.findall(
+            r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\U00020000-\U000323af]|\d+|"
+            r"(?:(?![\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\U00020000-\U000323af])[^\W\d_]){3,}",
+            normalized(value),
+        ))
 
     keys = terms(query)
 
