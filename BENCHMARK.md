@@ -31,7 +31,7 @@ Ohne nutzbare Treffer endet er mit einem Fehlercode. Der Test benötigt kein Oll
 Eine erfolgreiche Suche belegt die Erreichbarkeit zum Testzeitpunkt. Für weitere Suchanfragen kann das Ergebnis abweichen.
 
 Jede Suchanfrage hat insgesamt 15 Sekunden für Anbieter und ergänzende Seitenauszüge.
-Je Anbieter stehen maximal vier Sekunden zur Verfügung. Nur wenn alle verfügbaren Anbieter
+Alle Anbieter starten gleichzeitig, damit sich ihre Zeitlimits nicht addieren. Je Anbieter stehen maximal vier Sekunden zur Verfügung. Nur wenn alle verfügbaren Anbieter
 ohne Fehler leere Listen liefern, folgt innerhalb des Zeitlimits ein zweiter Durchgang.
 DDGS (Paket `ddgs`, jetzt in requirements.txt) fragt mehrere Suchmaschinen ab und erhält neun Sekunden.
 Antwortet ein Anbieter mit HTTP 202, 403, 429 oder Timeout, wird er für 300 Sekunden übersprungen.
