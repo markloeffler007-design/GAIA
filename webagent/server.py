@@ -175,19 +175,29 @@ async def searx_hits(http, query, base):
 
 
 async def wiki_hits(http, query, language="de"):
+    # Promotion logs live in the project namespace, outside normal article search.
+    month = re.search(
+        r"\b(January|February|March|April|May|June|July|August|September|October|November|December)"
+        r"\s+([12][0-9]{3})\b", query, re.IGNORECASE,
+    )
+    archive = language == "en" and month and re.search(
+        r"\bfeatured articles?\b", query, re.IGNORECASE
+    ) and re.search(r"\b(?:nominat\w*|promot\w*|candidates?|featured log)\b", query, re.IGNORECASE)
+    if archive:
+        title = f"Wikipedia:Featured article candidates/Featured log/{month[1].title()} {month[2]}"
+        search = {"titles": title}
+    else:
+        search = {"generator": "search", "gsrsearch": query, "gsrlimit": 4, "exlimit": 4}
     response = await http.get(
         f"https://{language}.wikipedia.org/w/api.php",
         params={
             "action": "query",
-            "generator": "search",
-            "gsrsearch": query,
+            "format": "json",
+            **search,
             "prop": "extracts",
             "exintro": 1,
             "explaintext": 1,
             "exchars": 480,
-            "gsrlimit": 4,
-            "exlimit": 4,
-            "format": "json",
         },
     )
     response.raise_for_status()
@@ -199,6 +209,9 @@ async def wiki_hits(http, query, language="de"):
     for entry in sorted(pages.values(), key=lambda page: page.get("index", 0))[:4]:
         title = entry["title"]
         excerpt = clean_excerpt(entry.get("extract", ""))
+        if archive and entry.get("pageid") and "missing" not in entry:
+            # This is a lead only. The agent still has to open the log for evidence.
+            excerpt = excerpt or title
         if excerpt:
             hits.append(
                 {

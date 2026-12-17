@@ -292,6 +292,8 @@ async def execute(root):
                 log(e)
                 for flag in ("duplicate", "cached"):
                     counts[flag] += int(bool(e.get(flag)))
+                if e["action"] == "reverse_text" and e.get("method") == "mcp":
+                    counts["tool"] += 1
                 if e["action"] == "tool" and not e["success"]:
                     counts["failed_tools"] += 1
                 if e["action"] == "usage":

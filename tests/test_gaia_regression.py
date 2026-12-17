@@ -318,3 +318,87 @@ async def test_compose_all_facts_and_partial_status(tmp_path, monkeypatch):
         "Evidence",
         1,
     )
+
+
+def test_opposite_pair_requires_unambiguous_request():
+    assert core.opposite_pair('Give the opposite of the word "north".') == (
+        "north south",
+        "south",
+    )
+    for q in (
+        'Do not write the opposite of the word "north".',
+        'Return the opposite of the word "north" in French.',
+        'Give the opposite of the word "open".',
+    ):
+        assert not core.opposite_pair(q)[1]
+
+
+@pytest.mark.asyncio
+async def test_npb_lookup_restricts_links_and_redirects(monkeypatch):
+    import socket
+
+    profile = "https://npb.jp/bis/eng/players/123.html"
+    other = "https://npb.jp.example.org/bis/eng/players/123.html"
+    calls = []
+
+    async def no_dns(*args, **kwargs):
+        raise socket.gaierror("No DNS")
+
+    def reply(request):
+        calls.append(request.url.host)
+        if request.url.host == "en.wikipedia.org":
+            assert request.url.params["page"] == "Example Player"
+            return httpx.Response(
+                200,
+                json={
+                    "parse": {
+                        "externallinks": [
+                            profile.replace("https:", "http:"),
+                            other,
+                            profile,
+                            profile + "?next=foo",
+                        ]
+                    }
+                },
+            )
+        assert str(request.url) == profile
+        return httpx.Response(302, headers={"location": other})
+
+    cls = httpx.AsyncClient
+    monkeypatch.setattr(roster, "fetch_page", no_dns)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: cls(transport=httpx.MockTransport(reply), **kw),
+    )
+    assert await roster.linked_profiles("Example Player") == [profile]
+    with pytest.raises(roster.ToolError, match="Invalid NPB URL"):
+        await roster.npb_page(other)
+    with pytest.raises(httpx.HTTPStatusError):
+        await roster.npb_page(profile)
+    assert calls == ["en.wikipedia.org", "npb.jp"]
+
+
+@pytest.mark.asyncio
+async def test_featured_log_without_intro_is_a_lead():
+    def reply(request):
+        params = request.url.params
+        if "titles" in params:
+            title = params["titles"]
+            assert (
+                title == "Wikipedia:Featured article candidates/Featured log/March 2019"
+            )
+            entry = {"pageid": 8, "title": title, "extract": ""}
+        else:
+            assert params["generator"] == "search"
+            entry = {"pageid": 9, "title": "Article", "extract": "Text"}
+        return httpx.Response(200, json={"query": {"pages": {"1": entry}}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+        hits = await server.wiki_hits(
+            client, "Featured articles promoted in March 2019", "en"
+        )
+        assert hits[0]["url"].endswith("/Featured_log/March_2019")
+        assert hits[0]["excerpt"] == hits[0]["title"]
+        regular = await server.wiki_hits(client, "March 2019", "en")
+        assert regular[0]["excerpt"] == "Text"

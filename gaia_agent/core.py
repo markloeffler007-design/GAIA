@@ -33,7 +33,7 @@ from .errors import (
 )
 from .memory import recall, schedule
 from .pages import cutoff
-from .roster import is_pitchers, official_rows
+from .roster import is_pitchers, linked_profiles, official_rows
 from .tools import app, local, video_id
 from .validation import action_key, roster_check, validate_answer, validate_plan
 
@@ -92,6 +92,36 @@ def mirrored_sentence(text):
         return len(common.intersection(re.findall(r"\b\w+\b", value.casefold())))
 
     return score(text[::-1]) >= max(3, score(text) + 3)
+
+
+def opposite_pair(question):
+    """Offer the existing directional pairs as evidence, answer only a single direct request."""
+    opposite = re.search(
+        r"""opposite of the word ["'](\w+)["']""", question, re.IGNORECASE
+    )
+    if not opposite:
+        return "", ""
+    word = opposite[1].casefold()
+    for pair in (
+        "left right",
+        "up down",
+        "north south",
+        "east west",
+        "in out",
+        "before after",
+    ):
+        if word not in pair.split():
+            continue
+        direct = re.fullmatch(
+            r"(?:if you (?:can )?(?:read|understand|decode) [^,;.!?]+,\s*)?"
+            r"(?:please )?(?:write|give|return) the "
+            + re.escape(opposite[0])
+            + r"(?: as (?:the|your) answer)?[.!]?",
+            question.strip(),
+            re.IGNORECASE,
+        )
+        return pair, next(w for w in pair.split() if w != word) if direct else ""
+    return "", ""
 
 
 def mode_for(q, name):
@@ -180,24 +210,25 @@ async def graph(client, q, name, limit, trace, llm):
     images = []
     initial = []
     decoded = not name and mirrored_sentence(q)
+    fallback_word = ""
     if decoded:
-        q = q[::-1]
+        if len(q) <= 2000:
+            q = (await client.call_tool("reverse_text", {"text": q})).data["text"]
+        else:
+            q = q[::-1]
         text = q
-        opposite = re.search(r'opposite of the word ["\x27](\w+)["\x27]', q, re.I)
-        if opposite:
-            pairs = (
-                "left right",
-                "up down",
-                "north south",
-                "east west",
-                "in out",
-                "before after",
-            )
-            for pair in pairs:
-                if opposite[1].casefold() in pair.split():
-                    text += "\nOpposite pair: " + pair
+        pair, fallback_word = opposite_pair(q)
+        if pair:
+            text += "\nOpposite pair: " + pair
         initial.append({"id": 1, "source": "reverse_text", "text": text})
-        trace.append({"action": "reverse_text", "id": 1})
+        trace.append(
+            dict(
+                action="reverse_text",
+                id=1,
+                evidence=initial[0],
+                method="mcp" if len(q) <= 2000 else "local",
+            )
+        )
     if name:
         try:
             p = local(name)
@@ -340,11 +371,16 @@ async def graph(client, q, name, limit, trace, llm):
         try:
             hits = (
                 await asyncio.wait_for(
-                    client.call_tool("web_search", {"query": query}), 90
+                    client.call_tool("web_search", {"query": query}), 15
                 )
             ).data["hits"]
-            seen[action_key("web_search", {"query": query})] = 1
-            blocked.append(dict(tool="web_search", args=query, fact_id=1))
+        except Exception as exc:
+            trace.append(
+                dict(action="tool", tool="web_search", success=False, **failure(exc))
+            )
+            hits = []
+        if hits:
+            leads[1] = {hit["url"]: hit.get("excerpt", "") for hit in hits}
             initial.append(
                 dict(
                     id=1,
@@ -358,10 +394,41 @@ async def graph(client, q, name, limit, trace, llm):
                     action="tool", tool="web_search", success=True, evidence=initial[0]
                 )
             )
-            leads[1] = {hit["url"]: hit.get("excerpt", "") for hit in hits}
-            for url in leads[1]:
-                if not re.fullmatch(r"https://npb.jp/bis/eng/players/\d+\.html", url):
+        fact_id = 1 if hits else None
+        seen[action_key("web_search", {"query": query})] = fact_id
+        blocked.append({"tool": "web_search", "args": query, "fact_id": fact_id})
+        tried = set()
+        for source in ("search", "wikipedia"):
+            if source == "search":
+                urls = leads.get(1, {})
+            else:
+                try:
+                    urls = await linked_profiles(subject)
+                    trace.append(
+                        {
+                            "action": "tool",
+                            "tool": "wikipedia_links",
+                            "success": True,
+                            "subject": subject,
+                            "urls": urls,
+                        }
+                    )
+                except (httpx.HTTPError, ValueError, OSError) as exc:
+                    trace.append(
+                        dict(
+                            action="tool",
+                            tool="wikipedia_links",
+                            success=False,
+                            **failure(exc),
+                        )
+                    )
+                    break
+            for url in urls:
+                if url in tried or not re.fullmatch(
+                    r"https://npb\.jp/bis/eng/players/[0-9]+\.html", url
+                ):
                     continue
+                tried.add(url)
                 try:
                     record = await official_rows(
                         url, subject, date.fromisoformat(cutoff(q))
@@ -397,10 +464,6 @@ async def graph(client, q, name, limit, trace, llm):
                         return answer
                 except (ToolError, ValueError, httpx.HTTPError, OSError) as exc:
                     trace.append(dict(action="roster_error", url=url, **failure(exc)))
-        except Exception as exc:
-            trace.append(
-                dict(action="tool", tool="web_search", success=False, **failure(exc))
-            )
 
     def context(s):
         return {
@@ -913,9 +976,25 @@ async def graph(client, q, name, limit, trace, llm):
         )
     g.add_conditional_edges("act", lambda s: "ground" if s.get("pending") else route(s))
     g.add_conditional_edges("verify", route)
-    result = await g.compile().ainvoke(
-        {"facts": initial, "steps": 0, "stalls": 0}, {"recursion_limit": limit * 3 + 3}
-    )
+    try:
+        result = await g.compile().ainvoke(
+            {"facts": initial, "steps": 0, "stalls": 0},
+            {"recursion_limit": limit * 3 + 3},
+        )
+    except httpx.ConnectError as exc:
+        if not fallback_word:
+            raise
+        answer = validate_answer(q, fallback_word, [1], initial)
+        trace.append(
+            dict(
+                action="partial",
+                reason="ollama_unavailable",
+                method="opposite_pair",
+                citations=[1],
+                **failure(exc),
+            )
+        )
+        return answer
     if not result.get("answer"):
         reason = "step_limit" if result["steps"] >= limit else "no_progress"
         trace.append(

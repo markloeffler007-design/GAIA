@@ -313,6 +313,8 @@ def video_file(identifier, folder, visual, allow_download=True):
     with YoutubeDL(
         {
             "noplaylist": True,
+            # Honor explicit system trust roots without disabling TLS verification.
+            "compat_opts": ["no-certifi"] if os.getenv("SSL_CERT_FILE") else [],
             "quiet": True,
             "retries": 1,
             "socket_timeout": 12,
