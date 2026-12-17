@@ -11,7 +11,7 @@ from datetime import date
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from fastmcp import FastMCP
 
@@ -19,7 +19,7 @@ from webagent.research import usable_url
 from webagent.server import calculate, web_search
 
 from .errors import ToolError
-from .pages import cutoff, read_text, window
+from .pages import cutoff, end_date, read_text, window
 
 app = FastMCP("GAIA")
 app.tool(calculate)
@@ -63,7 +63,7 @@ async def open_source(
     """Read by absolute character offset. find is literal or re:pattern. as_of uses YYYY-MM-DD."""
     if offset < 0 or not usable_url(url):
         raise ToolError("Invalid source")
-    entry = dict(tables_only=tables_only, as_of=as_of or cutoff(focus))
+    entry = dict(tables_only=tables_only, as_of=end_date(as_of) if as_of else cutoff(focus))
     text = await read_text(url, entry)
     result = window(text, offset, section, find, focus, expression)
     # Calculate counts only inside a bounded, explicitly labelled studio table.
@@ -90,7 +90,29 @@ async def open_source(
                     "rows": selected,
                     "count": len(selected),
                 }
-    return dict(url=url, length=len(text), **entry, **result)
+    return {"url": url, "length": len(text), **entry, **result}
+
+
+def wiki_url(title, language):
+    if not re.fullmatch(r"[a-z-]{2,20}", language) or not title.strip() or "|" in title:
+        raise ValueError("Invalid Wikipedia title or language")
+    url = f"https://{language}.wikipedia.org/wiki/" + quote(title.strip().replace(" ", "_"))
+    if not usable_url(url):
+        raise ValueError("Invalid source")
+    return url
+
+
+@app.tool()
+async def wiki_revision(title: str, date: str, language: str = "en", offset: int = 0) -> dict:
+    """Read the latest Wikipedia revision on or before a date, month or year."""
+    if offset < 0:
+        raise ValueError("Invalid offset")
+    url = wiki_url(title, language)
+    entry = dict(tables_only=False, as_of=end_date(date), revision_only=True)
+    text = await read_text(url, entry)
+    entry.pop("revision_only", None)
+    return {"url": entry.get("permalink", url), "length": len(text), **entry,
+            **window(text, offset, "", "", "", "")}
 
 
 def clip(v, a, b):

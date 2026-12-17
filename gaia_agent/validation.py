@@ -126,17 +126,28 @@ def validate_plan(d, tools, q, facts):
         validate_answer(q, d.answer, d.citations, facts)
 
 
+def evidence_day(fact):
+    stamp = fact.get("revision_timestamp") or fact.get("timestamp") or fact.get("snapshot_date")
+    return (stamp or snapshot_date(fact.get("url") or fact.get("arguments", {}).get("url", "")))[:10]
+
+
+def require_date(question, cited):
+    day = cutoff(question)
+    if day and not any("0001-01-01" <= evidence_day(f) <= day for f in cited):
+        raise ValueError("Stand der Quelle nicht belegt")
+
+
 def roster_check(q, answer, facts):
     if not adjacent_subject(q):
         return
     sources = []
     day = cutoff(q)
     for f in facts:
-        if f["source"] != "open_source":
+        if f["source"] not in {"open_source", "wiki_revision"}:
             continue
         url = f.get("url") or f["arguments"]["url"]
-        period = f.get("as_of_verified") or snapshot_date(url)
-        if day and period[:7] != day[:7]:
+        period = evidence_day(f) or (f.get("as_of_verified") if f.get("profiles") else "")
+        if day and not (period and period <= day):
             continue
         if "pitcher" in q.casefold():
             rows = list(numbered_rows(f["text"]))

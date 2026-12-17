@@ -11,22 +11,34 @@ from bs4 import BeautifulSoup
 from fastmcp.exceptions import ToolError
 
 from webagent.gaia import read_text as fetch_text
-from webagent.rowcheck import requested_month, requested_year
+from webagent.rowcheck import MONTHS, lookup_snapshot, snapshot_date
 from webagent.server import RESEARCH_UA
 
 from .calculation import matches, operands
 
 
+MONTH_NAMES = MONTHS | dict(januar=1, februar=2, märz=3, mai=5, juni=6, juli=7,
+                            oktober=10, dezember=12)
+
+
+def end_date(value):
+    value = value.strip()
+    if re.fullmatch(r"\d{4}-\d\d-\d\d", value):
+        return date.fromisoformat(value).isoformat()
+    match = re.fullmatch(r"(?:(\w+)\s+)?(\d{4})", value.casefold())
+    if not match or (match[1] and match[1] not in MONTH_NAMES):
+        raise ValueError("Expected YYYY-MM-DD, month YYYY or YYYY")
+    year, month = int(match[2]), MONTH_NAMES.get(match[1], 12)
+    return date(year, month, calendar.monthrange(year, month)[1]).isoformat()
+
+
 def cutoff(question):
-    year = requested_year(question)
-    exact = re.search(r"\bas of (\d{4}-\d{2}-\d{2})", question, re.I)
-    if exact:
-        return date.fromisoformat(exact[1]).isoformat()
-    if not year:
-        latest = re.search(r"\blatest (\d{4}) version", question, re.I)
-        return latest[1] + "-12-31" if latest else ""
-    month = requested_month(question) or 12
-    return date(int(year), month, calendar.monthrange(int(year), month)[1]).isoformat()
+    match = re.search(
+        r"\b(?:as of|at the end of|stand(?: am)?|zum(?: ende(?: des jahres)?)?)"
+        r"[:\s]+((?:(?:" + "|".join(MONTH_NAMES) + r")\s+)?\d{4}(?:-\d\d-\d\d)?)\b",
+        question, re.I,
+    ) or re.search(r"\b(?:latest (\d{4}) version|(?:in|im jahr|ende) (\d{4}))\b", question, re.I)
+    return end_date(match[1] or match[2]) if match else ""
 
 
 def render(html, tables_only=False):
@@ -70,6 +82,9 @@ def render(html, tables_only=False):
 async def read_text(url, entry):
     u = urlsplit(url)
     host = u.hostname or ""
+    captured = snapshot_date(url)
+    if captured:
+        entry.update(snapshot_date=end_date(captured), source_kind="archive")
     if not re.fullmatch(r"[a-z-]{2,20}\.wikipedia\.org", host):
         if entry["tables_only"]:
             from webagent.server import fetch_page
@@ -114,14 +129,26 @@ async def read_text(url, entry):
                     rvstart=date.fromisoformat(day).isoformat() + "T23:59:59Z",
                 )
             result = await api(
-                action="query", prop="revisions", rvprop="ids|timestamp", **params
+                action="query", prop="revisions", rvprop="ids|timestamp", rvslots="main", **params
             )
             pages = result.get("query", {}).get("pages") or [{}]
-            revisions = pages[0].get("revisions", [])
-            if not revisions or (day and revisions[0]["timestamp"][:10] > day):
+            revisions = sorted(
+                (r for r in pages[0].get("revisions", [])
+                 if not day or end_date(r["timestamp"][:10]) <= day),
+                key=lambda r: r["timestamp"], reverse=True,
+            )
+            if not revisions:
+                if day and title and not old:
+                    snapshot = await lookup_snapshot(url, day[:4], int(day[5:7]), http=http)
+                    if snapshot and snapshot_date(snapshot) and snapshot_date(snapshot) <= day:
+                        entry.update(permalink=snapshot, url=snapshot)
+                        return await read_text(snapshot, entry)
                 raise ToolError("No matching historical revision")
             old = revisions[0]["revid"]
             entry.update(
+                revision_id=old,
+                revision_timestamp=revisions[0]["timestamp"],
+                source_kind="revision",
                 revision=old,
                 timestamp=revisions[0]["timestamp"],
                 permalink=f"https://{host}/w/index.php?oldid={old}",
@@ -129,7 +156,7 @@ async def read_text(url, entry):
             if day and "revids" not in params:
                 entry["as_of_verified"] = day
         params = {"oldid": old} if old else {"page": title, "redirects": 1}
-        parsed = (await api(action="parse", prop="text|sections", **params))["parse"]
+        parsed = (await api(action="parse", prop="text" if entry.pop("revision_only", False) else "text|sections", **params))["parse"]
         entry["sections"] = [s["line"] for s in parsed.get("sections", [])][:50]
         return render(parsed["text"], entry["tables_only"])
 

@@ -42,6 +42,7 @@ async def test_repeated_source_with_missing_fields(monkeypatch, accept):
 
     async def read(url, entry):
         reads.append(url)
+        entry["snapshot_date"] = "2012-12-01"
         return "Index 2010 " * 300 + "\nEditors\n2012 | Jules\n" + "more " * 1000
 
     monkeypatch.setattr(tools, "read_text", read)

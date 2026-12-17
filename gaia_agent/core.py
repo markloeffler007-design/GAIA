@@ -35,7 +35,7 @@ from .memory import recall, schedule
 from .pages import cutoff
 from .roster import is_pitchers, linked_profiles, official_rows
 from .tools import app, local, video_id
-from .validation import action_key, roster_check, validate_answer, validate_plan
+from .validation import action_key, require_date, roster_check, validate_answer, validate_plan
 
 
 class Decision(Schema):
@@ -541,6 +541,8 @@ async def graph(client, q, name, limit, trace, llm):
         ]:
             if re.search(pattern, words):
                 choices.insert(0, key)
+        if cutoff(q) and not decoded:
+            choices.insert(0, "wiki_revision")
         if name:
             for ext, key in [
                 (".pdf", "pdf_find"),
@@ -555,7 +557,7 @@ async def graph(client, q, name, limit, trace, llm):
             choices = [
                 k
                 for k in choices
-                if k not in ("web_search", "open_source", "youtube_transcript")
+                if k not in ("web_search", "open_source", "wiki_revision", "youtube_transcript")
             ]
         catalog = {k: tools[k].inputSchema for k in choices[:6] if k not in unavailable}
         role = "planner" if not s["facts"] else "reasoning"
@@ -577,6 +579,8 @@ async def graph(client, q, name, limit, trace, llm):
             "Use section='Studio albums' or 'Discography' for album counts. "
             "Use historical rosters at as_of. Verify number, both adjacent roles and surnames."
         )
+        if cutoff(q):
+            prompt += " Cite a historical revision or archived snapshot at or before as_of. Never cite a current page for a dated question."
         if s.get("stalls"):
             prompt += " REPLAN. The previous action was rejected. Check feedback and blocked_actions FIRST. Never repeat the rejected arguments."
         payload = dict(
@@ -798,6 +802,8 @@ async def graph(client, q, name, limit, trace, llm):
                 and "as_of" in tools[d.tool].inputSchema.get("properties", {})
             ):
                 args["as_of"] = cutoff(q)
+            if d.tool == "wiki_revision" and cutoff(q):
+                args["date"] = cutoff(q)
             key = action_key(d.tool, args)
             if key in seen:
                 ref = seen[key]
@@ -857,14 +863,15 @@ async def graph(client, q, name, limit, trace, llm):
                     for hit in data["hits"]
                     if isinstance(hit, dict) and isinstance(hit.get("url"), str)
                 }
-            if d.tool == "open_source" and not data.get("text", "").strip():
+            if d.tool in {"open_source", "wiki_revision"} and not data.get("text", "").strip():
                 raise ToolError("Empty source")
-            if d.tool == "open_source":
+            if d.tool in {"open_source", "wiki_revision"}:
                 fact["length"] = data.get("length", 0)
                 fact["text"] = data["text"]
                 for k in (
                     "offset",
                     "next_offset",
+                    "revision_id", "revision_timestamp", "snapshot_date", "source_kind", "url",
                     "revision",
                     "timestamp",
                     "permalink",
@@ -872,6 +879,10 @@ async def graph(client, q, name, limit, trace, llm):
                 ):
                     if k in data:
                         fact[k] = data[k]
+                stamp = data.get("revision_timestamp") or data.get("snapshot_date")
+                if stamp:
+                    fact["text"] += f"\nSource date: {stamp}"
+                    event["source_date"] = stamp
                 if "calculation" in data:
                     fact["text"] = (
                         json.dumps(data["calculation"], ensure_ascii=False)
@@ -920,6 +931,7 @@ async def graph(client, q, name, limit, trace, llm):
         d = s["decision"]
         cited = [f for f in s["facts"] if f["id"] in d.citations]
         try:
+            require_date(q, cited)
             answer = validate_answer(q, clean(d.answer), d.citations, cited)
             roster_check(q, answer, cited)
             if (
@@ -1011,6 +1023,7 @@ async def graph(client, q, name, limit, trace, llm):
                 raise NoProgressError(
                     f"No verified answer ({reason}): no primary evidence"
                 )
+            require_date(q, facts)
             draft = await finish_draft(result["decision"], facts)
             answer = validate_answer(q, clean(draft.answer), draft.citations, facts)
             roster_check(q, answer, facts)
