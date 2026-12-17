@@ -123,6 +123,34 @@ class Unit:
     table: int = -1  # index of the table for rows and headers
 
 
+# Abbreviations that never end a sentence before a capitalized word.
+TITLES = {"dr", "mr", "mrs", "ms", "prof", "rev", "gen", "col", "capt", "lt", "sgt", "hon", "no", "nos",
+          "vol", "pp", "fig", "figs", "ca", "cf", "approx", "e.g", "i.e", "vs"}
+# Place prefixes (Saint, Mount, Fort). After a capitalized word, St. is a street and may end a sentence.
+PLACES = {"st", "ste", "sts", "mt", "ft"}
+
+
+def abbreviation_before(line, end):
+    """True if the period at line[end-1] closes an abbreviation, not a sentence."""
+    if line[end - 1:end] != ".":
+        return False
+    m = re.search(r"([\w.]+)\.$", line[:end])
+    if not m:
+        return False
+    word = m[1]
+    if len(word) == 1 and word.isupper():
+        return True  # initial: J. R. Tolkien
+    low = word.lower()
+    if low in TITLES:
+        return True
+    if low in PLACES:
+        before = line[:m.start()].rstrip().split()
+        # "in St. Petersburg" is a place; "Baker St. The" ends a sentence.
+        street = before and before[-1][:1].isupper() and not before[-1].endswith((",", ";", ":", "("))
+        return not street
+    return False
+
+
 def units(text):
     """Split rendered text into sentences, table rows, headings and page markers."""
     out = []
@@ -161,6 +189,7 @@ def units(text):
         bounds = [
             (m.start() + len(m[0].rstrip()), m.end())
             for m in re.finditer(r"(?<=[.!?])[\"')\]]?\s+(?=[\"'(\[]?[A-Z0-9À-Þ])", line)
+            if not abbreviation_before(line, m.start())
         ]
         for stop, resume in bounds + [(len(line), len(line))]:
             seg = line[cut:stop]

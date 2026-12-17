@@ -14,7 +14,8 @@ from pydantic import Field
 
 from webagent.agent import Schema
 
-from .spans import entries, is_metadata, locate, norm, spoken_numbers, terms, tokens, units
+from .phrases import full_form, spoken_items, strip_measure
+from .spans import entries, is_metadata, locate, norm, spoken_numbers, tables, terms, tokens, units
 from .tables import code_for, defunct_rows, leader, rank, scope_terms
 
 PRIMARY_EXEMPT = {"calculate", "sheet_total", "python_run", "operation_table", "reverse_text",
@@ -58,6 +59,8 @@ class Check:
     reason: str = ""
     next_step: str = ""
     source: str = "code"
+    action: dict | None = None
+    repair: str = ""
 
     def as_dict(self):
         return {k: v for k, v in asdict(self).items() if v not in ("", None)}
@@ -203,9 +206,107 @@ def topic_in(block, topic):
     return not topic or any(t in have or t + "s" in have for t in topic)
 
 
-def check_agent(p, answer, cited):
+MONTHS = "january february march april may june july august september october november december".split()
+
+
+def asked_period(question):
+    """'November 2016' or '2016' from the question, as lowercase words."""
+    m = re.search(r"\b(" + "|".join(MONTHS) + r")\s+(1[5-9]\d\d|20\d\d)\b", question, re.I)
+    if m:
+        return [m[1].lower(), m[2]]
+    m = re.search(r"\b(1[5-9]\d\d|20\d\d)\b", question)
+    return [m[1]] if m else []
+
+
+def page_link(f, subject):
+    """A link of the opened page to the row's subject, else the same site's page of that title."""
+    for link in f.get("links") or []:
+        if norm(link.get("title", "")) == norm(subject) or norm(subject) in norm(link.get("url", "").replace("_", " ")):
+            return link["url"]
+    url = f.get("url") or f.get("arguments", {}).get("url", "")
+    m = re.match(r"(https://[a-z]{2,3}\.wikipedia\.org)/wiki/", url)
+    return f"{m[1]}/wiki/{subject.replace(' ', '_')}" if m and subject else ""
+
+
+def about(row, topic, f, cited):
+    """The row's subject concerns the topic: in the row, or in one entry of another cited source."""
+    if topic_in(" ".join(row), topic):
+        return True
+    subject = norm(row[0])
+    if len(subject) < 3:
+        return False
+    for g in primary(cited):
+        if g is f:
+            continue
+        if subject in norm(str(g.get("url", "")).replace("_", " ")) and topic_in(g["text"][:3000], topic):
+            return True
+        for a, b in entries(g["text"]):
+            block = g["text"][a:b]
+            if subject in norm(block[:400]) and topic_in(block, topic):
+                return True
+    return False
+
+
+def table_role(f, answer, stem, topic, period, cited):
+    """The answer in a table cell whose column header names the role.
+
+    The header gives the role of every cell in its column. The row's subject
+    (first cell) must be the topic, shown in the row or in another cited source
+    about the same subject, and the table's section must carry the asked period.
+    A date in another column (e.g. a main page date) is not the asked period.
+    """
+    role = re.compile(r"\b" + re.escape(stem), re.I)
+    for t in tables(f["text"]):
+        cols = [j for j, h in enumerate(t["header"]) if role.search(h)]
+        if not cols:
+            continue
+        for row, pos in zip(t["rows"], t["positions"]):
+            j = cols[0]
+            if j >= len(row) or not phrase_in(answer, row[j]):
+                continue
+            subject = row[0]
+            path = (f"{t['heading'] or 'table'} > {t['header'][j]} > row '{subject}'")[:200]
+            quote = "| " + " | ".join(t["header"]) + " |\n| " + " | ".join(row) + " |"
+            heading = norm(t["heading"] + " " + str(f.get("url", "")).replace("_", " "))
+            if period and not all(w in heading.split() for w in period):
+                return Check("the row lies in the asked period", "open", f["id"], pos, quote[:300],
+                             f"the section '{t['heading']}' does not give {' '.join(period)}; another date "
+                             "column is not the asked event", f"open the list section for {' '.join(period)}")
+            if about(row, topic, f, cited):
+                return Check(path, "supported", f["id"], pos, quote[:300])
+            other = [r for r in t["rows"] if r is not row and j < len(r) and about(r, topic, f, cited)]
+            if other:
+                return Check(path, "contradicted", f["id"], pos, quote[:300],
+                             f"the row about {', '.join(topic)} is '{other[0][0]}', {t['header'][j]} {other[0][j]}",
+                             f"answer from the row of '{other[0][0]}'")
+            url = page_link(f, subject)
+            return Check(path, "open", f["id"], pos, quote[:300],
+                         f"the row's subject '{subject}' is not shown to be about {', '.join(topic)}",
+                         f"open '{subject}' and confirm that it is about {', '.join(topic)}",
+                         action={"tool": "open_source", "arguments": {"url": url}} if url else None)
+    return None
+
+
+def table_hint(cited, stem, topic):
+    """Role-column cells of rows that concern the topic."""
+    role = re.compile(r"\b" + re.escape(stem), re.I)
+    out = []
+    for f in primary(cited):
+        for t in tables(f["text"]):
+            cols = [j for j, h in enumerate(t["header"]) if role.search(h)]
+            out += [r[cols[0]] for r in t["rows"] if cols and cols[0] < len(r) and topic_in(" ".join(r), topic)]
+    return out
+
+
+def check_agent(p, answer, cited, question=""):
     stem, topic = p["verb"], p["topic"]
     condition = f"answer is who {stem}ed the item, in the same entry as the topic"
+    period = asked_period(question)
+    tabled = [c for f in primary(cited) if (c := table_role(f, answer, stem, topic, period, cited))]
+    if tabled:
+        best = min(tabled, key=lambda c: c.status != "supported")
+        if best.status in ("supported", "contradicted"):
+            return best
     seen_other = None
     for f in primary(cited):
         text = f["text"]
@@ -231,9 +332,11 @@ def check_agent(p, answer, cited):
             return Check(condition, "open", f["id"], a + u.start, u.text[:200],
                          f"the entry does not show that it concerns {', '.join(topic)}",
                          f"confirm that '{heading[:80]}' is about {', '.join(topic)} or find the matching entry")
+    if tabled:
+        return tabled[0]
     if seen_other:
         f, pos, line = seen_other
-        hint = []
+        hint = table_hint(cited, stem, topic)
         for g in primary(cited):
             for a, b in entries(g["text"]):
                 if topic_in(g["text"][a:b], topic):
@@ -292,40 +395,119 @@ def check_role_noun(p, answer, cited):
     return Check(condition, "open", reason="the answer is not in the cited text", next_step=step)
 
 
-def intermediates(facts, role):
+def intermediates(facts, role, with_ids=False):
     """Names linked to a role as 'Name as Role' or 'Role ... played by Name'."""
-    found = []
+    found = {}
     r = re.escape(role.strip())
     for f in primary(facts):
         text = f["text"]
-        for m in re.finditer(r"([A-ZÀ-Þ][\w'’.-]+(?:\s+[A-ZÀ-Þ][\w'’.-]+){0,3})\s+(?:as|plays|played|portrays|portrayed)\s+[^\n|]{0,40}?\b" + r + r"\b", text):
-            found.append(m[1])
-        for m in re.finditer(r"\b" + r + r"\b[^\n|]{0,40}?\b(?:played|portrayed|voiced) by\s+([A-ZÀ-Þ][\w'’.-]+(?:\s+[A-ZÀ-Þ][\w'’.-]+){0,3})", text):
-            found.append(m[1])
-    return list(dict.fromkeys(found))
+        for m in re.finditer(r"([A-ZÀ-Þ][\w'’.-]+(?:[ \t]+[A-ZÀ-Þ][\w'’.-]+){0,3})[ \t]+(?:as|plays|played|portrays|portrayed)\s+[^\n|]{0,40}?\b" + r + r"\b", text):
+            found.setdefault(m[1], f["id"])
+        for m in re.finditer(r"\b" + r + r"\b[^\n|]{0,40}?\b(?:played|portrayed|voiced) by\s+([A-ZÀ-Þ][\w'’.-]+(?:[ \t]+[A-ZÀ-Þ][\w'’.-]+){0,3})", text):
+            found.setdefault(m[1], f["id"])
+    return list(found.items()) if with_ids else list(found)
+
+
+def page_head(f):
+    from urllib.parse import unquote
+
+    url = str(f.get("url") or f.get("arguments", {}).get("url", ""))
+    slug = unquote(url.rstrip("/").rsplit("/", 1)[-1]).replace("_", " ")
+    return slug + " " + f["text"].lstrip().split("\n", 1)[0][:150]
+
+
+def work_terms(f, person):
+    """Title words of the page that established the intermediate, without the person's name."""
+    return terms(page_head(f)) - set(tokens(person)) - {"wikipedia", "series", "film", "television", "cast"}
+
+
+def same_person(full, name, facts, source_fact):
+    """'same', 'variant' (a short form shown with the same work), or '' (unverified).
+
+    A shared surname alone is not enough: the other form must occur in one unit
+    together with the source work's title, or both forms must occur together.
+    """
+    a, b = tokens(full), tokens(name)
+    if a == b:
+        return "same"
+    if not a or not b or a[-1] != b[-1] or len(b) < 2:
+        return ""
+    work = work_terms(source_fact, full) if source_fact else set()
+    for f in facts:
+        if not f.get("text"):
+            continue
+        for u in units(f["text"]):
+            if not phrase_in(name, u.text):
+                continue
+            if phrase_in(full, u.text) or (len(work) >= 2 and len(work & terms(u.text)) >= 2):
+                return "variant"
+        for link in f.get("links") or []:
+            if phrase_in(name, link.get("title", "")) and phrase_in(full, link.get("url", "").replace("_", " ")):
+                return "variant"
+    return ""
+
+
+def names_with_surname(text, surname):
+    """Capitalized name sequences in text whose last word folds to surname."""
+    out = []
+    for m in re.finditer(r"[A-ZÀ-Þ][\w'’.-]+(?:[ \t]+[A-ZÀ-Þ][\w'’.-]+)+", text):
+        words = m[0].split()
+        for k in range(1, len(words)):
+            if tokens(words[k]) == [surname]:
+                out.append(" ".join(words[k - 1:k + 1]))
+    return list(dict.fromkeys(out))
 
 
 def check_chain(p, answer, cited, facts):
     condition = f"answer is the role in {p['target']}, reached through the {p['intermediate']}"
-    people = intermediates(facts, p["role"])
-    for person in people:
+    people = intermediates(facts, p["role"], with_ids=True)
+    by_id = {f["id"]: f for f in facts}
+    for person, _ in people:
         if set(tokens(answer)) <= set(tokens(person)):
             return Check(condition, "contradicted", reason=f"'{answer}' is the {p['intermediate']} ({person}), the intermediate step",
                          next_step=f"find the role that {person} played in {p['target']}")
+    if not people:
+        return Check(condition, "open", reason=f"the {p['intermediate']} who played {p['role']} is not established",
+                     next_step=f"find the {p['intermediate']} who played {p['role']} in {p['source']}")
     target = norm(p["target"]).strip(" .")
+    cited_ids = {f["id"] for f in cited}
+    unverified = None
     for f in primary(cited):
-        head = norm(" ".join(str(f.get(k, "")) for k in ("url",)) + " " + f["text"][:300])
-        for u in units(f["text"]):
-            line = norm(u.text)
-            if target not in line or not phrase_in(answer, u.text):
-                continue
-            about = any(set(tokens(x)[-1:]) <= set(tokens(head)) for x in people) or \
-                any(phrase_in(x, u.text) for x in people)
-            if about or not people:
-                return Check(condition, "supported" if people else "open", f["id"], u.start, u.text[:240],
-                             "" if people else f"the {p['intermediate']} who played {p['role']} is not established",
-                             "" if people else f"find the {p['intermediate']} who played {p['role']} in {p['source']}")
-    who = people[0] if people else f"the {p['intermediate']}"
+        head = norm(page_head(f))
+        for a, b in entries(f["text"]):
+            block = f["text"][a:b]
+            section = norm(block.split("\n", 1)[0])
+            for u in units(block):
+                if not phrase_in(answer, u.text):
+                    continue
+                line = norm(u.text)
+                # The title may come from the page or section the line belongs to.
+                in_target = target in line or target in head or target in section
+                if not in_target:
+                    continue
+                for person, source_id in people:
+                    surname = tokens(person)[-1]
+                    forms = [person] if phrase_in(person, u.text) else names_with_surname(u.text, surname)
+                    if not forms and phrase_in(person, page_head(f)):
+                        forms = [person]  # the person's own filmography page
+                    for form in forms:
+                        kind = same_person(person, form, facts, by_id.get(source_id))
+                        if not kind:
+                            unverified = unverified or (f, a + u.start, u.text, form, person)
+                            continue
+                        if source_id not in cited_ids:
+                            return Check(condition, "open", f["id"], a + u.start, u.text[:240],
+                                         f"the step '{person} played {p['role']}' (fact {source_id}) is not cited",
+                                         f"cite fact {source_id} together with fact {f['id']}")
+                        return Check(condition, "supported", f["id"], a + u.start,
+                                     u.text[:200] + (f" [{form} = {person}]" if kind == "variant" else ""))
+    if unverified:
+        f, pos, line, form, person = unverified
+        return Check(condition, "open", f["id"], pos, line[:200],
+                     f"'{form}' is not shown to be {person}; a shared surname is not enough",
+                     f"find a source that names {form} in {p['source']}",
+                     action={"tool": "web_search", "arguments": {"query": f'"{form}" {p["source"]}'[:180]}})
+    who = people[0][0]
     return Check(condition, "open", reason=f"no cited line links the answer to {p['target']}",
                  next_step=f"open the filmography of {who} and read the role in {p['target']}")
 
@@ -364,15 +546,19 @@ def check_rank(p, answer, cited, facts):
                      "the list continues beyond the part that was read",
                      f"read the next part (next_offset) of fact {found['incomplete'][0]}")
     if p["code"]:
-        code = code_for(primary(cited) or primary(facts), name)
+        code = code_for(primary(cited) or primary(facts), name, p["code"])
         if norm(answer) == norm(name):
             return Check(condition, "contradicted", found["fact_id"], found["position"], name,
                          f"'{name}' is the selected {p['entity']}, but the {p['code']} is requested",
                          f"find the {p['code']} of {name}")
         if not code:
             return Check(condition, "open", found["fact_id"], found["position"], name,
-                         f"selected {name}; its {p['code']} is not in the evidence",
-                         f"find the {p['code']} of {name}")
+                         f"selected {name} ({found['value']}"
+                         + (f", tie with {', '.join(t for t in found['ties'] if t != name)}"
+                            if isinstance(found.get("ties"), list) and len(found["ties"]) > 1 else "")
+                         + f"); its {p['code']} is not in the evidence",
+                         f"look up {name} in the {p['code']} list",
+                         action={"tool": "web_search", "arguments": {"query": f"{name} {p['code']}"}})
         status = "supported" if norm(answer) == norm(code["code"]) else "contradicted"
         return Check(condition, status, code["fact_id"], code["position"], f"{name} ({code['code']})",
                      "" if status == "supported" else f"selected {name} ({found['value']}), code {code['code']}",
@@ -389,8 +575,11 @@ def check_defunct(p, answer, cited, facts):
         return Check(condition, "open", reason="no cited table gives years and " + p["attribute"],
                      next_step=f"open the table of recipients with year and {p['attribute']}")
     if not hits:
-        return Check(condition, "open", reason=f"none of {checked} rows names a known defunct state",
-                     next_step=f"check which {p['attribute']} values in the period are former states")
+        query = (p.get("subject") + " winners " + p["attribute"]).strip()
+        return Check(condition, "open", reason=f"none of {checked} rows names a state of that time that no longer "
+                     "exists; present-day country names are not equated with former states",
+                     next_step=f"find a second source with the {p['attribute']} on record at the time",
+                     action={"tool": "web_search", "arguments": {"query": query}} if p.get("subject") else None)
     if p["only"] and len(hits) > 1:
         return Check(condition, "open", reason=f"{len(hits)} rows qualify, the question says only one",
                      next_step="check the period boundaries")
@@ -437,10 +626,183 @@ def check_program(answer, cited):
                  "the answer differs from the final printed number")
 
 
+def amount(text):
+    """Decimal value of a money or plain number answer, else None."""
+    cleaned = re.sub(r"[\s$€£,]|usd|eur", "", str(text), flags=re.I)
+    try:
+        return Decimal(cleaned) if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", cleaned) else None
+    except InvalidOperation:
+        return None
+
+
+def column_plan(facts):
+    """Included and excluded headers decided for the question, if decided."""
+    plan = next((f for f in reversed(facts) if f.get("source") == "sheet_columns"), None)
+    if not plan or plan.get("open"):
+        return None
+    return plan
+
+
+def sheet_order(plan, name, sheet=""):
+    """The work order that closes a missing aggregation."""
+    if plan:
+        args = {"name": name, "columns": plan["include"], **({"sheet": plan["sheet"]} if plan.get("sheet") else {})}
+        return f"call sheet_total with columns {plan['include']} (excluded: {plan['exclude']})", \
+            {"tool": "sheet_total", "arguments": args}
+    return "call sheet_total with the columns of the asked category, or exclude the others", None
+
+
+def check_aggregate(p, answer, cited, facts, name=""):
+    """A total needs a complete aggregation proof; one cell or a partial read is never enough."""
+    condition = "the answer is the complete total of every data row in the selected columns"
+    plan = column_plan(facts)
+    step, action = sheet_order(plan, name)
+    proofs = [f for f in cited if f.get("source") == "sheet_total" and isinstance(f.get("proof"), dict)]
+    value = amount(answer)
+    if not proofs:
+        reads = [f for f in cited if f.get("source") in ("sheet_read", "table_query", name)]
+        return Check(condition, "contradicted" if reads else "open", reads[0]["id"] if reads else None,
+                     reason="a cell or a partial read cannot prove a total" if reads
+                     else "no aggregation over the sheet is cited", next_step=step, action=action)
+    proof = proofs[-1]["proof"]
+    fid = proofs[-1]["id"]
+    if not proof.get("complete"):
+        return Check(condition, "open", fid, reason="the aggregation did not read every row", next_step=step,
+                     action=action)
+    if value is None or value != amount(proof.get("total")):
+        return Check(condition, "contradicted", fid, quote=f"total {proof.get('total')}",
+                     reason=f"the cited aggregation gives {proof.get('total')}",
+                     next_step=f"answer {proof.get('total_2dp') or proof.get('total')}")
+    chosen = [c["name"] for c in proof.get("columns", [])]
+    data_excluded = [e["name"] for e in proof.get("excluded_columns", [])
+                     if not e.get("aggregate") and e.get("column") != proof.get("label_column")]
+    if plan:
+        want = {norm(x) for x in plan["include"]}
+        have = {norm(x) for x in chosen}
+        if want != have:
+            return Check(condition, "contradicted", fid, quote="summed: " + ", ".join(chosen)[:200],
+                         reason="summed columns differ from the decided selection "
+                         f"(include {plan['include']}, exclude {plan['exclude']})", next_step=step, action=action)
+    elif p.get("exclude") and not data_excluded:
+        return Check(condition, "open", fid, quote="summed: " + ", ".join(chosen)[:200],
+                     reason=f"the question excludes {p['exclude']}, but no data column was excluded",
+                     next_step=step)
+    ranges = ", ".join(c["cells"] for c in proof.get("columns", []))
+    quote = (f"{proof.get('sheet')}!{ranges}: {proof.get('summands')} cells, excluded "
+             f"{', '.join(data_excluded) or 'none'}, skipped total rows {proof.get('skipped_total_rows') or 'none'}, "
+             f"total {proof.get('total')}")
+    return Check(condition, "supported", fid, None, quote[:300])
+
+
+def check_ingredients(p, answer, cited):
+    """Each item as spoken without its measure; attributes stay unless the task drops them."""
+    condition = "each item is named as in the source, without measures" + (", alphabetical" if p["alphabetical"] else "")
+    sources = [f for f in primary(cited) if f["source"] in PROSE | {"transcribe_file", "question"} or "hits" in f["text"][:40]]
+    spoken = []
+    for f in sources:
+        spoken += [(x, f["id"]) for x in spoken_items(_plain(f["text"]))]
+    if not spoken:
+        return None  # a plain list without spoken measures is checked like any other answer
+    names = [x for x, _ in spoken]
+    items = [x.strip() for x in answer.split(",") if x.strip()]
+    repaired, problems = [], []
+    for item in items:
+        bare = strip_measure(item)
+        longer = None if p["simplify"] else full_form(bare, names)
+        if longer:
+            problems.append(f"'{item}' is spoken as '{longer}'")
+            repaired.append(longer)
+        elif bare != item:
+            problems.append(f"'{item}' contains a measure")
+            repaired.append(bare)
+        else:
+            repaired.append(item)
+    if p["alphabetical"]:
+        repaired.sort(key=str.casefold)
+    fid = spoken[0][1]
+    if problems:
+        return Check(condition, "contradicted", fid, quote=", ".join(names)[:240], reason="; ".join(problems)[:240],
+                     next_step="answer " + ", ".join(repaired), repair=", ".join(repaired))
+    if p["alphabetical"] and items != sorted(items, key=str.casefold):
+        return Check(condition, "contradicted", fid, reason="items are not in alphabetical order",
+                     next_step="answer " + ", ".join(repaired), repair=", ".join(repaired))
+    return Check(condition, "supported", fid, quote=", ".join(names)[:240])
+
+
+def _plain(text):
+    """Segment texts of a JSON transcript, else the text itself."""
+    found = re.findall(r'"text":\s*"((?:[^"\\]|\\.)*)"', text)
+    return " ".join(found) if found else text
+
+
+def check_award(p, answer, cited):
+    """The full identifier stands next to the funder and the named person's attribution."""
+    condition = f"the {p['funder']} {p['kind']} number is attributed to {p['person'] or 'the named work'}".replace("  ", " ")
+    exact = re.compile(r"(?<![\w-])" + re.escape(answer.strip()) + r"(?![\w-])", re.I)
+    surname = tokens(p["person"])[-1] if p["person"] else ""
+    seen = None
+    for f in primary(cited):
+        if f["source"] not in PROSE:
+            continue
+        for u in units(f["text"]):
+            m = exact.search(u.text)
+            if not m:
+                continue
+            before = u.text[max(0, m.start() - 160):m.start()]
+            funder_ok = not p["funder"] or re.search(r"\b" + re.escape(p["funder"]), before, re.I)
+            person_ok = not surname or surname in tokens(u.text)
+            if funder_ok and person_ok:
+                return Check(condition, "supported", f["id"], u.start + m.start(), u.text[:240])
+            seen = seen or (f, u, funder_ok, person_ok)
+    if seen:
+        f, u, funder_ok, person_ok = seen
+        why = "another funder precedes the number" if not funder_ok else f"the sentence does not name {p['person']}"
+        return Check(condition, "contradicted", f["id"], u.start, u.text[:200], why,
+                     "read the acknowledgments sentence that names the person and the funder")
+    return Check(condition, "open", reason="the exact identifier is not in an opened source (digits and hyphens count)",
+                 next_step="open the publication's acknowledgments")
+
+
+ADDRESS = re.compile(r"\b(?:address|e-?mail|correspond\w*|affiliation|tel\.?|fax)\b", re.I)
+
+
+def check_place(p, answer, cited):
+    """The place sits in the sentence that states the asked event, not in an address line."""
+    stem = re.compile(r"\b" + re.escape(p["stem"]), re.I)
+    condition = f"the place stands in the sentence that says where it was {p['verb']}"
+    other = None
+    for f in primary(cited):
+        if f["source"] not in PROSE:
+            continue
+        for u in units(f["text"]):
+            if not phrase_in(answer, u.text):
+                continue
+            if stem.search(u.text) and not ADDRESS.search(u.text):
+                return Check(condition, "supported", f["id"], u.start, u.text[:240])
+            other = other or (f, u)
+    if other:
+        f, u = other
+        address = bool(ADDRESS.search(u.text))
+        return Check(condition, "contradicted" if address else "open", f["id"], u.start, u.text[:200],
+                     "the place occurs in an address or affiliation" if address
+                     else f"the sentence with the place does not say it was {p['verb']} there",
+                     f"find the sentence that says where it was {p['verb']}")
+    return Check(condition, "open", reason="the place is not in a cited source text",
+                 next_step=f"find the sentence that says where it was {p['verb']}")
+
+
 def code_checks(question, p, answer, cited, facts, name=""):
     out = []
+    if "place" in p:
+        out.append(check_place(p["place"], answer, cited))
+    if "award" in p:
+        out.append(check_award(p["award"], answer, cited))
+    if "ingredients" in p:
+        out += [c for c in [check_ingredients(p["ingredients"], answer, cited)] if c]
+    if "aggregate" in p:
+        out.append(check_aggregate(p["aggregate"], answer, cited, facts, name))
     if "agent" in p:
-        out.append(check_agent(p["agent"], answer, cited))
+        out.append(check_agent(p["agent"], answer, cited, question))
     if "role_noun" in p:
         out.append(check_role_noun(p["role_noun"], answer, cited))
     if "chain" in p:
@@ -456,7 +818,8 @@ def code_checks(question, p, answer, cited, facts, name=""):
     if name.lower().endswith(".py"):
         out.append(check_program(answer, cited))
     structured = any(c.status == "supported" and c.fact_id for c in out if c.quote.startswith("|"))
-    if not structured and "list" not in p:
+    spoken = any(c.condition.startswith("each item is named as in the source") for c in out)
+    if not structured and not spoken and not {"list", "aggregate"} & set(p):
         out += answer_link(question, answer, cited, p)
     return out
 
@@ -464,6 +827,20 @@ def code_checks(question, p, answer, cited, facts, name=""):
 def derive(question, p, facts):
     """Answers that code can select from opened evidence, with their citations."""
     pf = primary(facts)
+    if "aggregate" in p:
+        plan = column_plan(facts)
+        for f in reversed(pf):
+            proof = f.get("proof") if f.get("source") == "sheet_total" else None
+            if not proof or not proof.get("complete"):
+                continue
+            if plan and {norm(c["name"]) for c in proof["columns"]} != {norm(x) for x in plan["include"]}:
+                continue
+            if not plan and p["aggregate"].get("exclude"):
+                continue
+            value = proof["total_2dp"] if p["aggregate"].get("decimals") == 2 else proof["total"]
+            return dict(answer=value, citations=[f["id"]], method="sheet_total",
+                        detail={"columns": [c["name"] for c in proof["columns"]], "summands": proof["summands"]})
+        return None
     if "leader" in p:
         lp = p["leader"]
         scope = scope_terms(lp["scope"]) + [t for t in terms(lp["member"]) if not t.isdigit()][:1]
@@ -471,18 +848,21 @@ def derive(question, p, facts):
         if found.get("value") and found["ties"] == 1:
             return dict(answer=found["value"], citations=[found["fact_id"]], method="table_leader",
                         detail={k: found[k] for k in ("metric_column", "target_column", "metric_value")})
-    if "rank" in p:
+    if "rank" in p and not p["rank"]["code"]:
         rp = p["rank"]
         found = rank(pf, rp["metric"], rp["extreme"], rp["tie"], rp["entity"])
         if "name" in found and not found.get("incomplete"):
-            if rp["code"]:
-                code = code_for(pf, found["name"])
-                if code:
-                    return dict(answer=code["code"], citations=sorted({found["fact_id"], code["fact_id"]}),
-                                method="rank_code", detail={"selected": found["name"], "ties": found["ties"]})
-                return None
             return dict(answer=found["name"], citations=[found["fact_id"]], method="rank",
                         detail={"ties": found["ties"]})
+    if "rank" in p and p["rank"]["code"]:
+        rp = p["rank"]
+        found = rank(pf, rp["metric"], rp["extreme"], rp["tie"], rp["entity"])
+        if "name" in found and not found.get("incomplete"):
+            code = code_for(pf, found["name"], rp["code"])
+            if code:
+                return dict(answer=code["code"], citations=sorted({found["fact_id"], code["fact_id"]}),
+                            method="rank_code", detail={"selected": found["name"], "ties": found["ties"]})
+        return None
     if "defunct" in p:
         dp = p["defunct"]
         hits, _ = defunct_rows(pf, dp["attribute"], dp["period"])
@@ -504,6 +884,73 @@ def derive(question, p, facts):
             if out and re.search(r"\bnumeric|number|output\b", question, re.I):
                 return dict(answer=out[-1], citations=[f["id"]], method="python_run")
     return None
+
+
+PUBLICATION = re.compile(r"doi\.org/|/doi/|arxiv\.org/|iopscience|/article/|/articles/|/paper/|\.pdf\b|"
+                         r"nature\.com/|science\.org/|springer|wiley|elsevier|sciencedirect|academic\.oup", re.I)
+
+
+def canonical(url):
+    """DOI if present, else the URL without query, fragment and trailing slash."""
+    doi = re.search(r"\b(10\.\d{4,9}/[^\s?#\]\)\"']+)", url)
+    if doi:
+        return "doi:" + doi[1].lower().rstrip("./")
+    return re.sub(r"[?#].*$", "", url).rstrip("/").lower().replace("http://", "https://")
+
+
+def publication_links(facts):
+    """Links of opened pages that point to a paper, best first, without duplicates."""
+    out, keys = [], set()
+    for f in primary(facts):
+        for link in f.get("links") or []:
+            url, title = link.get("url", ""), link.get("title", "")
+            if not PUBLICATION.search(url) and len(title.split()) < 6:
+                continue
+            key = canonical(url)
+            if key in keys:
+                continue
+            keys.add(key)
+            out.append(dict(url=url, title=title, key=key, count=sum(
+                canonical(x.get("url", "")) == key for g in primary(facts) for x in g.get("links") or [])))
+    return sorted(out, key=lambda x: -x["count"])
+
+
+def lookups(question, p, facts):
+    """Next allowed actions for an incomplete derivation, smallest open sub-problem first."""
+    pf = primary(facts)
+    out = []
+    if "rank" in p and p["rank"]["code"]:
+        rp = p["rank"]
+        found = rank(pf, rp["metric"], rp["extreme"], rp["tie"], rp["entity"])
+        if "name" in found and not found.get("incomplete") and not code_for(pf, found["name"], rp["code"]):
+            out.append(dict(tool="web_search", arguments={"query": f"{found['name']} {rp['code']}"},
+                            prefer=f"{rp['code']} {found['name']} list", find=found["name"],
+                            reason=f"selected {found['name']}; look up its {rp['code']}"))
+    if "follow" in p:
+        for link in publication_links(facts)[:2]:
+            read = [f for f in pf if f["source"] in PROSE
+                    and canonical(str(f.get("url") or f.get("arguments", {}).get("url", ""))) == link["key"]]
+            if read:
+                text = " ".join(f["text"] for f in read)
+                if len(terms(link["title"]) & terms(text)) < 0.5 * len(terms(link["title"])):
+                    out.append(dict(tool="web_search", arguments={"query": '"' + link["title"][:150] + '"'},
+                                    prefer=link["title"], find="Acknowledg",
+                                    reason="the opened page does not carry the publication's title"))
+                elif "award" in p and not re.search(r"acknowledg|award|grant|support", text, re.I):
+                    out.append(dict(tool="open_source", arguments={"url": read[0]["arguments"]["url"],
+                                                                   "find": "Acknowledg"},
+                                    reason="read the acknowledgments of the publication"))
+                continue
+            out.append(dict(tool="open_source", arguments={"url": link["url"]}, title=link["title"], key=link["key"],
+                            reason="open the publication linked from the article"))
+    if "defunct" in p and p["defunct"].get("subject"):
+        dp = p["defunct"]
+        hits, checked = defunct_rows(pf, dp["attribute"], dp["period"])
+        if checked and not hits:
+            out.append(dict(tool="web_search", arguments={"query": f"{dp['subject']} winners {dp['attribute']}"},
+                            prefer=f"{dp['subject']} wikipedia", find="",
+                            reason="the opened list gives present-day countries; find the nationality on record"))
+    return out
 
 
 def validate_quotes(conditions, cited):

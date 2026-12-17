@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from gaia_agent import benchmark, tools
+from gaia_agent import benchmark, core, tools
 from gaia_agent.core import Decision, ShortAnswer, Verdict, repair_arguments, solve
 from webagent import specialists
 
@@ -104,7 +104,13 @@ async def test_decoded_prompt_never_reversed_twice():
 
 
 @pytest.mark.asyncio
-async def test_species_uses_local_frames_and_verifier(monkeypatch, tmp_path):
+@pytest.mark.parametrize("cited,feedback,expected", [
+    (["t3"], "Peak at t3 with neighbours", "2"),
+    (["t99"], "Peak confirmed", ""),  # invented observation id
+    ([], "A sample maximum is a lower bound, not proof of an exact total.", ""),  # prompt text as evidence
+    (["t0"], "One species", ""),  # the cited observation does not show the maximum
+])
+async def test_species_uses_local_frames_and_observation_ids(monkeypatch, tmp_path, cited, feedback, expected):
     monkeypatch.setenv("GAIA_DATA", str(tmp_path))
     monkeypatch.delenv("GAIA_VIDEO_DOWNLOAD", raising=False)
     monkeypatch.setenv("GAIA_VIDEO_FRAMES", "2")
@@ -124,26 +130,23 @@ async def test_species_uses_local_frames_and_verifier(monkeypatch, tmp_path):
         if schema is specialists.Observation:
             assert kwargs["images"]
             return schema(species=next(observations))
-        assert schema is Verdict
-        assert data["observations"]["species"] == ["duck", "gull"]
-        assert data["observations"]["peak_frame"] == 3
-        assert data["observations"]["available_at_1fps"] == 4
-        return schema(supported=True, complete=False, feedback="Partial coverage")
+        assert schema is core.VideoVerdict
+        peak = next(r for r in data["observations"] if r["id"] == "t3")
+        assert peak["species"] == ["duck", "gull"] and peak["confirmed"] and peak["neighbors_checked"] == 2
+        assert data["coverage"]["available_seconds"] == 4
+        return schema(supported=True, observation_ids=cited, feedback=feedback)
 
     trace = []
-    assert (
-        await solve(
-            "How many species appear at once in https://youtu.be/abcdefghijk?",
-            trace,
-            llm=model,
-        )
-        == ""
-    )
-    # The sampled maximum is a lower bound: kept as a draft, not released.
-    assert trace[-4]["counts"] == [1, 1, 1, 2]
-    assert trace[-3]["complete"] is False
-    assert trace[-2] == dict(action="draft", answer="2", reason="lower bound from sampled frames")
-    assert trace[-1]["action"] == "partial"
+    assert await solve("How many species appear at once in https://youtu.be/abcdefghijk?",
+                       trace, llm=model) == expected
+    sample = next(e for e in trace if e["action"] == "sample_video")
+    assert sample["counts"] == [1, 1, 1, 2] and sample["prepare_ms"] >= 0 and sample["model_ms"] >= 0
+    verdict = next(e for e in trace if e["action"] == "verify")
+    assert verdict["supported"] is bool(expected)
+    if not expected:
+        # The sampled maximum is a lower bound: kept as a draft, not released.
+        assert trace[-2]["action"] == "draft" and trace[-2]["answer"] == "2"
+        assert trace[-1]["action"] == "partial"
 
 
 @pytest.mark.asyncio
