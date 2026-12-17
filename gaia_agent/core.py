@@ -27,6 +27,7 @@ from webagent.server import SEARCH_SECONDS
 from webagent.workflow import SAFE, Verdict
 
 from .calculation import source_for_calculation, validate_calculation
+from .counting import count_period, count_rows, describe, source_text
 from .errors import (
     DuplicateActionError,
     NoProgressError,
@@ -621,7 +622,7 @@ def sanitize_plan(d, tools, q):
     return d.model_copy(update={"plan": plan, "missing": missing})
 
 
-def settle_decision(d, seen, facts, trace):
+def settle_decision(d, seen, facts, trace, q=""):
     """Resolve a tool call that also carries an answer.
 
     A repeated action cannot add evidence, so its answer is kept and the action
@@ -637,10 +638,16 @@ def settle_decision(d, seen, facts, trace):
     if key is not None and key in seen:
         ref = seen[key]
         citations = d.citations or ([ref] if ref else [f["id"] for f in facts])
-        trace.append(dict(action="settle_decision", kept="answer", fact_id=ref))
-        return d.model_copy(
-            update={"tool": "", "arguments_json": "", "citations": citations}
-        )
+        try:
+            # Keep the answer only if the cited evidence supports it.
+            validate_answer(q, clean(d.answer), citations, facts)
+        except (ValueError, KeyError):
+            pass
+        else:
+            trace.append(dict(action="settle_decision", kept="answer", fact_id=ref))
+            return d.model_copy(
+                update={"tool": "", "arguments_json": "", "citations": citations}
+            )
     trace.append(dict(action="settle_decision", kept="tool"))
     return d.model_copy(update={"answer": ""})
 
@@ -679,6 +686,15 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
         ]
 
     async def finish_draft(d, facts):
+        counted = next((f for f in reversed(facts) if f.get("row_count")), None)
+        if counted and count_period(q):
+            trace.append({"action": "compose", "method": "row_count",
+                          "citations": [counted["id"]]})
+            return d.model_copy(update={
+                "tool": "", "arguments_json": "", "missing": [],
+                "answer": str(counted["row_count"]["count"]),
+                "citations": [counted["id"]],
+            })
         facts = compact(facts)
         # No tool field here: the planner has already seen these observations.
         answer = await infer(
@@ -723,6 +739,12 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
         seen, leads = s["seen"], s["leads"]
         automatic_reads = dict(s["automatic_reads"])
         prev = s.get("decision")
+        counted = next((f for f in s["facts"] if f.get("row_count")), None)
+        if prev and counted and count_period(q) and "row_count" not in automatic_reads:
+            automatic_reads["row_count"] = 1
+            d = await finish_draft(prev, s["facts"])
+            return dict(order=[], decision=d, steps=s["steps"] + 1, invalid=False,
+                        automatic_reads=automatic_reads)
         choices = tool_choices(q, name, prev, decoded)
         catalog = {
             k: dict(tools[k].inputSchema, description=(getattr(tools[k], "description", "") or "")[:120])
@@ -768,6 +790,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
                     seen,
                     s["facts"],
                     trace,
+                    q,
                 )
                 if d.tool:
                     repaired = repair_arguments(d.arguments_json)
@@ -779,9 +802,20 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
             except (ValueError, KeyError) as exc:
                 trace.append(dict(action="planner_error", **failure(exc)))
                 if attempt:
-                    raise PlannerFormatError(
-                        f"Invalid planner response after correction: {exc}"
-                    ) from exc
+                    # Count the rejected answer as a stall instead of ending the task.
+                    if not s["facts"]:
+                        raise PlannerFormatError(
+                            f"Invalid planner response after correction: {exc}"
+                        ) from exc
+                    return dict(
+                        order=[], decision=prev or Decision(
+                            plan=[" ".join(q.split())[:200]], missing=[], tool="",
+                            arguments_json="", answer="", citations=[],
+                        ),
+                        steps=s["steps"] + 1, invalid=True, stalls=s["stalls"] + 1,
+                        feedback=f"Rejected: {str(exc)[:200]}. Read another part or source.",
+                        automatic_reads=automatic_reads,
+                    )
                 payload = dict(payload, correction=str(exc)[:500])
                 prompt += (
                     " Previous output rejected. Correct this error: " + str(exc)[:300]
@@ -810,12 +844,21 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
             if cutoff(q):
                 args["date"] = cutoff(q)
             key = state_key(d.tool, args)
-            ref = seen.get(key)
-            if ref and key not in automatic_reads:
-                offset = s["facts"][ref - 1].get("next_offset")
-                if isinstance(offset, int) and offset > 0:
-                    args["offset"] = offset
-                    automatic_reads[key] = 1
+            if seen.get(key):
+                # Follow the page to its next unread part, however often it is repeated.
+                base = {k: v for k, v in args.items() if k != "offset"}
+                offset = None
+                while True:
+                    ref = seen.get(state_key(d.tool, {**base, **({"offset": offset} if offset else {})}))
+                    if not ref:
+                        break
+                    nxt = s["facts"][ref - 1].get("next_offset")
+                    if not isinstance(nxt, int) or nxt <= (offset or 0):
+                        offset = None
+                        break
+                    offset = nxt
+                if offset:
+                    args = dict(base, offset=offset)
                     trace.append(dict(action="continue_read", offset=offset))
                     d = d.model_copy(update={"arguments_json": json.dumps(args)})
         if d.tool in ("open_source", "web_search") and d.tool in catalog:
@@ -1132,6 +1175,15 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
                 ):
                     if k in data:
                         fact[k] = data[k]
+                if count_period(q):
+                    joined = source_text(s["facts"] + [fact], fact)
+                    counted = count_rows(q, *joined) if joined else None
+                    if counted:
+                        # Count dated table rows in code. The model only reads the result.
+                        fact["row_count"] = counted
+                        line = "\n" + describe(counted)
+                        fact["text"] = fact["text"][: max(0, fact_chars() - len(line) - 40)] + line
+                        event["row_count"] = counted["count"]
                 stamp = data.get("revision_timestamp") or data.get("snapshot_date")
                 if stamp:
                     suffix = f"\nSource date: {stamp}"

@@ -145,8 +145,10 @@ async def test_duplicate_revision_advances_to_next_page(monkeypatch):
         for e in trace
         if e.get("success") and e.get("tool") == "wiki_revision"
     ]
-    assert len(pages) == 2
-    assert pages[1]["arguments"]["offset"] == pages[0]["next_offset"] > 0
+    # A repeated request keeps advancing through the page instead of re-reading it.
+    assert len(pages) >= 2
+    for before, after in zip(pages, pages[1:]):
+        assert after["arguments"]["offset"] == before["next_offset"] > 0
 
 
 @pytest.mark.asyncio
