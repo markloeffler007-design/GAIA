@@ -515,45 +515,58 @@ async def web_search(query: str) -> dict:
             for attempt in range(2):
                 if attempt:
                     await asyncio.sleep(0.5)
+                # Start all providers at once. Their timeouts then overlap instead of
+                # adding up, so slow or blocked engines cannot use up the whole deadline.
+                running = {}
                 for name, request in providers(http, query):
-                    if cooling(name):
+                    if cooling(name) or name in running:
                         request.close()
-                        errors.setdefault(name, "pausiert nach Sperre oder Timeout")
+                        if cooling(name):
+                            errors.setdefault(name, "pausiert nach Sperre oder Timeout")
                         continue
-                    tried.append(name)
-                    try:
-                        hits = await asyncio.wait_for(
-                            request, SLOW_PROVIDERS.get(name, PROVIDER_SECONDS)
-                        )
-                        if not hits:
-                            raise ValueError("keine Treffer")
-                    except ImportError as exc:
-                        if name == "DDGS":
-                            tried.pop()
-                        else:
-                            errors[name] = error_reason(exc)
-                        continue
-                    except Exception as exc:  # noqa: BLE001 - isolate optional provider failures
-                        errors[name] = error_reason(exc)
-                        cool(name, errors[name])
-                        if merged:
-                            break
-                        continue
-                    errors.pop(name, None)
-                    supplement = bool(merged)
-                    for hit in hits:
-                        key = canonical(hit["url"])
-                        if key in merged:
+                    running[name] = asyncio.ensure_future(asyncio.wait_for(
+                        request, SLOW_PROVIDERS.get(name, PROVIDER_SECONDS)
+                    ))
+                try:
+                    # Consume in priority order. Later providers only supplement.
+                    for name, task in running.items():
+                        tried.append(name)
+                        try:
+                            hits = await task
+                            if not hits:
+                                raise ValueError("keine Treffer")
+                        except ImportError as exc:
+                            if name == "DDGS":
+                                tried.pop()
+                            else:
+                                errors[name] = error_reason(exc)
                             continue
-                        merged[key] = hit
-                        if name not in used:
-                            used.append(name)
-                        if name != "OpenAI-Dokumentation":
-                            enrichable.append(hit)
-                        if len(merged) == 6:
+                        except Exception as exc:  # noqa: BLE001 - isolate optional provider failures
+                            errors[name] = error_reason(exc)
+                            cool(name, errors[name])
+                            if merged:
+                                break
+                            continue
+                        errors.pop(name, None)
+                        supplement = bool(merged)
+                        for hit in hits:
+                            key = canonical(hit["url"])
+                            if key in merged:
+                                continue
+                            merged[key] = hit
+                            if name not in used:
+                                used.append(name)
+                            if name != "OpenAI-Dokumentation":
+                                enrichable.append(hit)
+                            if len(merged) == 6:
+                                break
+                        if supplement or len(merged) >= 3:
                             break
-                    if supplement or len(merged) >= 3:
-                        break
+                finally:
+                    pending = [t for t in running.values() if not t.done()]
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*running.values(), return_exceptions=True)
                 if merged or not errors or any(v != "keine Treffer" for v in errors.values()):
                     break
             if merged:

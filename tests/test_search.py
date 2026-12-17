@@ -127,10 +127,13 @@ async def test_lite_cache_and_page(offline, monkeypatch):
     assert result["provider"] == ["Lite"]
     assert result["hits"][0]["excerpt"] == "Wien hat 414,9 km². In Wien leben Menschen. Über Wien."
     result["hits"].clear()
-    assert (await web_search(" Wien "))["hits"] and len(calls) == 4
+    first = len(calls)
+    # Providers start together, so lower-priority requests may already be sent.
+    assert first >= 3
+    assert (await web_search(" Wien "))["hits"] and len(calls) == first
     monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: float("inf")))
     await web_search("Wien")
-    assert len(calls) == 8
+    assert len(calls) >= first + 3
 
 
 @pytest.mark.asyncio
@@ -285,3 +288,21 @@ async def test_blocked_provider_pauses(offline, monkeypatch):
     calls.clear()
     await web_search("Graz")
     assert calls == [DUCK, server.LITE]
+
+
+@pytest.mark.asyncio
+async def test_slow_providers_do_not_add_up(offline, monkeypatch):
+    async def hang(http, query, url, parser):
+        await asyncio.sleep(5)
+
+    def respond(request):
+        return httpx.Response(200, json=WIKI_DOC)
+
+    offline(respond)
+    monkeypatch.setattr(server, "duck_search", hang)
+    monkeypatch.setattr(server, "PROVIDER_SECONDS", 0.2)
+    # Sequential timeouts (0.2 + 0.2) would exceed this deadline before Wikipedia.
+    monkeypatch.setattr(server, "SEARCH_SECONDS", 0.35)
+    result = await web_search("Test")
+    assert result["provider"][0] == "Wikipedia (de)"
+    assert result["errors"]["DuckDuckGo"] == "Timeout"
