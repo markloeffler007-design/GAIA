@@ -138,6 +138,38 @@ def mode_for(q, name):
     return "direct"
 
 
+def tool_choices(q, name="", prev=None, decoded=False):
+    if decoded:
+        return ["calculate"]
+    web = not name or os.getenv("GAIA_FILE_WEB") == "1"
+    base = ["web_search", "open_source", "calculate"] if web else ["calculate"]
+    words = (q + " " + name + " " + (" ".join(prev.missing) if prev else "")).lower()
+    extra = [key for ext, key in [
+        (".pdf", "pdf_find"), (".csv", "table_query"), (".xlsx", "sheet_read"),
+        ((".mp3", ".wav", ".mp4", ".webm"), "transcribe_file"),
+        ((".mp4", ".webm"), "video_frame"),
+    ] if name.lower().endswith(ext)]
+    if web and cutoff(q):
+        extra.append("wiki_revision")
+    if web and (re.search(r"\b(?:before and after|next to|adjacent)\b", words)
+                or re.search(r"\b(?i:number of)\s+[A-ZÀ-Þ]\w+\b", q)):
+        extra.append("table_find")
+    plan = " ".join(prev.plan).lower() if prev else ""
+    if re.search(r"\b(?:reverse[d]?|backwards?|rückwärts)\b", words + " " + plan):
+        extra.append("reverse_text")
+    if web and re.search(r"\b(?:youtube|youtu\.be)\b", words):
+        extra.append("youtube_transcript")
+    for pattern, key in [
+        (r"chess|fen", "board_fen"), (r"chess|fen", "chess_best_move"),
+        (r"age|born", "age_at_date"), (r"dates?|days?", "date_difference"),
+        (r"convert|miles?", "unit_convert"), (r"distance", "geo_distance"),
+        (r"median|mean", "statistics"), (r"equations?|solve", "symbolic_math"),
+    ]:
+        if re.search(r"\b(?:" + pattern + r")\b", words):
+            extra.append(key)
+    return base + extra[:4]
+
+
 def models():
     main = os.getenv("MODEL", "qwen3:4b")
     return {
@@ -519,56 +551,10 @@ async def graph(client, q, name, limit, trace, llm):
 
     async def plan(s):
         prev = s.get("decision")
-        words = (
-            q + " " + name + " " + (" ".join(prev.missing) if prev else "")
-        ).lower()
-        choices = ["web_search", "open_source", "calculate"]
-        if decoded:
-            choices = ["calculate"]
-        elif re.search(
-            r"reverse|backward|rückwärts",
-            words + " " + (" ".join(prev.plan).lower() if prev else ""),
-        ):
-            choices.insert(0, "reverse_text")
-        for pattern, key in [
-            ("youtube|youtu.be", "youtube_transcript"),
-            ("chess|fen", "board_fen"),
-            ("chess|fen", "chess_best_move"),
-            (r"\b(age|born)\b", "age_at_date"),
-            ("date|days", "date_difference"),
-            ("convert|miles", "unit_convert"),
-            ("distance", "geo_distance"),
-            ("median|mean", "statistics"),
-            ("equation|solve", "symbolic_math"),
-        ]:
-            if re.search(pattern, words):
-                choices.insert(0, key)
-        if not decoded and (
-            re.search(r"\b(?:before and after|next to|adjacent)\b", words)
-            or re.search(r"\b(?i:number of)\s+[A-ZÀ-Þ]\w+", q)
-        ):
-            choices.insert(0, "table_find")
-        if cutoff(q) and not decoded:
-            choices.insert(0, "wiki_revision")
-        if name:
-            for ext, key in [
-                (".pdf", "pdf_find"),
-                (".csv", "table_query"),
-                (".xlsx", "sheet_read"),
-                ((".mp3", ".wav", ".mp4", ".webm"), "transcribe_file"),
-                ((".mp4", ".webm"), "video_frame"),
-            ]:
-                if name.lower().endswith(ext):
-                    choices.insert(0, key)
-        if name and os.getenv("GAIA_FILE_WEB") != "1":
-            choices = [
-                k
-                for k in choices
-                if k not in ("web_search", "open_source", "wiki_revision", "table_find", "youtube_transcript")
-            ]
+        choices = tool_choices(q, name, prev, decoded)
         catalog = {
             k: dict(tools[k].inputSchema, description=(getattr(tools[k], "description", "") or "")[:120])
-            for k in choices[:6] if k not in unavailable and k in tools
+            for k in choices if k not in unavailable and k in tools
         }
         role = "planner" if not s["facts"] else "reasoning"
         if not prev and os.getenv("ANALYZER_MODEL"):
