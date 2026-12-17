@@ -179,7 +179,17 @@ def window(text, offset, section, find, focus, expression, max_chars=None):
             r"^(#{1,6} )?" + re.escape(section.strip()) + r"[ \t]*$", text, re.I | re.M
         )
         if not h:
-            raise ToolError(f"Section not found: {section}")
+            # Accept a heading that contains the requested words, e.g. a suffix.
+            h = re.search(
+                r"^(#{1,6} )[^\n]*" + re.escape(section.strip()) + r"[^\n]*$",
+                text, re.I | re.M,
+            )
+        if not h:
+            # A guessed heading must not discard the page. Read it without the section.
+            result = window(text, offset, "", find, focus, expression, max_chars)
+            result["section_missing"] = section
+            result["headings"] = re.findall(r"^#{1,6} (.+?)[ \t]*$", text, re.M)[:40]
+            return result
         start = h.start()
         level = len(h[1] or "#######") - 1
         following = re.compile(r"^#{1," + str(level) + r"} ", re.M).search(

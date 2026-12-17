@@ -153,3 +153,47 @@ def test_diagnose_previous_runs(tmp_path):
         b.append(tmp_path / "events.jsonl", {"task_id": "x", "event": e})
     report = b.diagnose(tmp_path)
     assert "Empty expression" in report[0]["failures"][0]["validation"]
+
+
+@pytest.mark.asyncio
+async def test_guessed_section_reads_page(monkeypatch):
+    async def read(url, entry):
+        return "# Intro\nText\n## Studio albums (selection)\n2001 | One\n## Live\nx"
+
+    monkeypatch.setattr(tools, "read_text", read)
+    loose = await tools.open_source("https://example.org/a", section="Studio albums")
+    assert loose["text"].startswith("## Studio albums (selection)")
+    assert "Live" not in loose["text"]
+    guessed = await tools.open_source("https://example.org/a", section="Discography")
+    assert guessed["section_missing"] == "Discography"
+    assert guessed["headings"] == ["Intro", "Studio albums (selection)", "Live"]
+    assert "Text" in guessed["text"]
+
+
+def test_board_rows_accept_spaces_and_digits():
+    rows = ["rnbqkbnr", "pppppppp", "        ", "8", "--------", "________",
+            "PPPPPPPP", "RNBQKBNR"]
+    board = tools.board_fen(rows, "w", "white", "KQkq", "-")
+    assert board["fen"] == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+
+@pytest.mark.asyncio
+async def test_dataset_cdn_redirect(tmp_path, monkeypatch):
+    monkeypatch.setenv("GAIA_DATA", str(tmp_path))
+    monkeypatch.setenv("HF_TOKEN", "test-token")
+
+    def respond(request):
+        if request.url.host == "agents-course-unit4-scoring.hf.space":
+            return httpx.Response(404)
+        if request.url.host == "huggingface.co":
+            assert request.headers["authorization"] == "Bearer test-token"
+            return httpx.Response(302, headers={"location": "https://new-cdn.hf.co/x"})
+        if request.url.host == "new-cdn.hf.co":
+            assert "authorization" not in request.headers
+            return httpx.Response(200, content=b"data")
+        return httpx.Response(302, headers={"location": "https://evil.example/x"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        task = {"task_id": "one", "file_name": "sample.txt"}
+        assert await b.ensure_course_file(http, task) == "huggingface"
+    assert (tmp_path / "sample.txt").read_bytes() == b"data"

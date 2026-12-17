@@ -4,6 +4,16 @@ Der bisherige Webagent bleibt verfügbar. Die neue CLI gaia_agent ergänzt ihn. 
 
 Erledigt sind die Bestandsaufnahme, die Integration der ZIP-Adapter, ein zustandsbasierter Planungs- und Prüfzyklus, die CLI sowie ein lokaler Runner mit Wiederaufnahme und getrennter Auswertung. Dateien im Paket sind core.py für LangGraph, memory.py für Belegauswahl und Abhängigkeiten, tools.py für MCP, benchmark.py für Läufe und __main__.py für die Bedienung. webagent/agent.py erfasst Tokenzahlen aufgabenspezifisch.
 
+## Auswertung des ersten Live-Laufs (17.12.2026)
+
+20 Level-1-Aufgaben mit qwen3:8b, davon eine verifiziert. Ursachen und Korrekturen:
+
+- Websuche: Wikipedia lieferte HTTP 403 (Browser-Kennung, seit 3869427 behoben), DuckDuckGo HTTP 202 und Timeouts. Gesperrte Anbieter werden jetzt pausiert, `ddgs` ist als Ausweichsuche installiert.
+- Planer-Schleifen: Wiederholte Aufrufe mit vorhandenem Ergebnis führen zur Antwort aus diesem Fakt statt zu `no_progress`. Werkzeug plus Antwort im selben Schritt wird aufgelöst statt abgelehnt. Planzeilen mit Werkzeugnamen werden entfernt.
+- `open_source` mit erratenem Abschnitt liest die Seite ohne Abschnitt und nennt die vorhandenen Überschriften. Der Hinweis auf „Studio albums“ erscheint nur noch bei Albumfragen.
+- Tabellen oder Code in der Frage sind zitierbare Belege (`question`). `calculate` meldet bei Buchstaben, dass direkt geantwortet werden soll.
+- `board_fen` akzeptiert Leerzeichen und Ziffern für leere Felder. Fehlt ein Video, geht die Aufgabe mit Untertiteln und Websuche weiter. Untertitelsuche ignoriert Satzzeichen, findet über Segmentgrenzen und liefert die folgenden Segmente mit.
+
 ## Prüfung vom 17.12.2026
 
 Unter Python 3.12.16 bestanden 278 Tests, ausgehend von 245. Der synthetische Test in `tests/test_historical_roster.py` führt Suche, Revisionsabruf, Tabellenfilter und Prüfung über FastMCP und LangGraph aus. Simulierte Modell- und HTTP-Antworten belegen die Auswahl der älteren Revision und die Ablehnung eines unbelegten Stands. `doctor` meldete 20 Werkzeuge und keinen erreichbaren Ollama-Dienst. `test-tools` prüfte Rechner und Datumsdifferenz. Ein Live-Lauf mit Qwen und die Prüfung unter Windows stehen aus.

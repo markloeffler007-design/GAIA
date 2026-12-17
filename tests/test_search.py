@@ -258,3 +258,30 @@ def test_most_relevant_sentence_survives_cutoff():
     html = "<main>" + "Langer Vorspann " * 50 + ". Wien Fläche 415 km². Wien wächst.</main>"
     text, _ = server.page_excerpt(html, "die Fläche von Wien")
     assert text.startswith("Wien Fläche 415 km². Wien wächst.") and len(text) <= 480
+
+
+@pytest.mark.asyncio
+async def test_blocked_provider_pauses(offline, monkeypatch):
+    calls = []
+
+    def respond(request):
+        if request.method == "POST":
+            calls.append(str(request.url))
+            return httpx.Response(202 if str(request.url) == DUCK else 200)
+        return httpx.Response(200, json=WIKI_DOC)
+
+    offline(respond)
+    await web_search("Test")
+    assert calls == [DUCK, server.LITE]
+    calls.clear()
+    # The bot block from the first search is not retried on the next query.
+    result = await web_search("Wien")
+    assert calls == [server.LITE]
+    assert "DuckDuckGo" not in result["tried"]
+    assert result["errors"]["DuckDuckGo"].startswith("pausiert")
+    monkeypatch.setenv("GAIA_PROVIDER_COOLDOWN", "0")
+    server._cooldown.clear()
+    server._cache.clear()
+    calls.clear()
+    await web_search("Graz")
+    assert calls == [DUCK, server.LITE]
