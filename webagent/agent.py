@@ -18,6 +18,7 @@ from fastmcp.exceptions import ToolError
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
 
+from .config import model_name
 from .calculator import (
     active_steps,
     display_result,
@@ -360,8 +361,8 @@ def build_graph(search, llm=generate, *, verbose=False, calculator=None):
         if verbose:
             print(message, file=sys.stderr, flush=True)
 
-    model = os.getenv("MODEL", "qwen3:4b")
-    reviewer = os.getenv("REVIEW_MODEL") or model
+    model = model_name()
+    reviewer = model_name("REVIEW_MODEL")
 
     def context(s):
         return {

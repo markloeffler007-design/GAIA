@@ -1,7 +1,7 @@
 """Optional live test using local Ollama with a fictional search fixture."""
 
 import asyncio
-import os
+from webagent.config import model_name
 
 from webagent.agent import REVIEWER, Verdict, build_graph, generate
 
@@ -29,7 +29,7 @@ async def main():
     )
     assert "Lena Roth" in web["result"] and "https://example.org/stadt" in web["result"], web
     print("Testtreffer mit Quelle ausgegeben.")
-    model = os.getenv("REVIEW_MODEL") or os.getenv("MODEL", "qwen3:4b")
+    model = model_name("REVIEW_MODEL")
     verdict = await generate(
         model,
         REVIEWER,

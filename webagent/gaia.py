@@ -10,7 +10,6 @@ import time
 from collections import OrderedDict
 from copy import deepcopy
 from functools import lru_cache, wraps
-from importlib.metadata import PackageNotFoundError, version
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
@@ -19,7 +18,8 @@ from urllib.parse import quote as urlquote, unquote, urlsplit
 import httpx
 from pydantic import Field
 
-from . import specialists
+from . import __version__, specialists
+from .config import model_name
 from .extract import extract, profession, film_credit
 from .agent import Schema, generate
 from .calculator import evaluate
@@ -776,10 +776,7 @@ async def run(args, http):
     prior = getattr(args, "evidence_from", None)
     saved = json.loads(Path(prior).read_text(encoding="utf-8-sig")) if prior else {}
     failed = 0
-    try:
-        release = version("webagent-lokal")
-    except PackageNotFoundError:
-        release = "source"
+    release = __version__
     project = Path(__file__).resolve().parents[1] / "pyproject.toml"
     if project.is_file():
         import tomllib
@@ -817,9 +814,9 @@ async def run(args, http):
                     if max(board_image.size) <= 4096:
                         board_image.convert("RGB").save(target)
                         print(f"Brettbild gespeichert unter {target}", flush=True)
-            model = os.getenv("MODEL", "qwen3:4b")
+            model = model_name()
             if images:
-                model = os.getenv("VISION_MODEL", "qwen2.5vl:3b")
+                model = model_name("VISION_MODEL")
             row["model"] = model
             total = (
                 sales_total(t["question"], context, row["trace"])

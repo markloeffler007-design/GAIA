@@ -3,6 +3,7 @@ import asyncio
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sys
 import uuid
@@ -14,6 +15,18 @@ from fastmcp import Client
 from .benchmark import diagnose, evaluate, execute, folder, load, prepare
 from .core import BUDGET, models, solve
 from .tools import app
+
+
+def model_warnings(roles, think=False):
+    warnings = []
+    if roles["planner"] == roles["verifier"]:
+        warnings.append("Prüfer und Planer korrelieren (PLAN_MODEL == REVIEW_MODEL).")
+    small = sorted({model for role, model in roles.items() if role not in {"embedding", "vision"}
+                    and (match := re.search(r"(?:^|[:-])(\d+(?:\.\d+)?)b\b", model, re.I))
+                    and float(match[1]) <= 4})
+    if not think and small:
+        warnings.append("think=False bei höchstens 4B: " + ", ".join(small))
+    return warnings
 
 
 async def main():
@@ -118,6 +131,7 @@ async def main():
     if a.cmd == "doctor":
         data = Path(os.getenv("GAIA_DATA", "gaia-files"))
         status.update(
+            warnings=model_warnings(status["roles"]),
             python=sys.version,
             mcp=len(tools),
             data=str(data),

@@ -16,6 +16,7 @@ from typing import Annotated, Literal
 import httpx
 from pydantic import Field
 
+from .config import model_name
 from .agent import Schema, generate
 from .processing import format_answer
 
@@ -526,7 +527,7 @@ async def video(q, identifier, model, trace, whisper):
         sample = await sample_species(
             q,
             identifier,
-            os.getenv("VISION_MODEL", "qwen2.5vl:3b"),
+            model_name("VISION_MODEL"),
             trace,
             generate,
             True,

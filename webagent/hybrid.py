@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 import numpy as np
 
+from .config import model_name
 from .research import words
 
 
@@ -39,7 +40,7 @@ class Ranker:
     def __init__(self, path, trace):
         self.path = Path(path)
         self.trace = trace
-        self.model = os.getenv("EMBED_MODEL", "embeddinggemma")
+        self.model = model_name("EMBED_MODEL")
         self.disabled = not self.model
         self.digest = None
 

@@ -17,6 +17,7 @@ from pydantic import Field
 from webagent import specialists
 from webagent.agent import Schema, generate, usage_log
 from webagent.calculator import verify_result
+from webagent.config import model_name
 from webagent.gaia import clean
 from webagent.processing import format_answer
 from webagent.research import fact_chars, passage
@@ -172,9 +173,8 @@ def tool_choices(q, name="", prev=None, decoded=False):
 
 
 def models():
-    main = os.getenv("MODEL", "qwen3:4b")
     return {
-        role: os.getenv(key, main)
+        role: model_name(key)
         for role, key in {
             "planner": "PLAN_MODEL",
             "reasoning": "REASONING_MODEL",
@@ -184,8 +184,8 @@ def models():
             "analyzer": "ANALYZER_MODEL",
         }.items()
     } | {
-        "vision": os.getenv("VISION_MODEL", "qwen2.5vl:3b"),
-        "embedding": os.getenv("EMBED_MODEL", "embeddinggemma"),
+        "vision": model_name("VISION_MODEL"),
+        "embedding": model_name("EMBED_MODEL"),
     }
 
 
