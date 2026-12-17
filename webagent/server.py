@@ -17,6 +17,7 @@ from fastmcp.exceptions import ToolError
 
 from .calculator import evaluate, search_terms
 from . import __version__
+from .heuristics import enabled
 from .sources import CHANGELOG, MODELS, NOTES, model_question
 
 mcp = FastMCP("Lokale Werkzeuge")
@@ -452,7 +453,7 @@ async def web_search(query: str) -> dict:
     if not 1 <= len(query) <= 250:
         raise ToolError("Bitte einen Suchbegriff mit 1 bis 250 Zeichen verwenden.")
     language = search_language(query)
-    cache_key = (query, search_region(), language)
+    cache_key = (query, search_region(), language, enabled())
     now = time.monotonic()
     with _cache_lock:
         for key in [key for key, (expires, _) in _cache.items() if expires <= now]:

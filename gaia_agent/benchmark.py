@@ -17,6 +17,8 @@ import httpx
 from webagent.gaia import API
 
 from .calculation import validate_calculation
+from webagent.heuristics import enabled
+
 from .core import models, solve
 from .errors import UnsupportedAttachmentError, failure
 
@@ -195,6 +197,7 @@ async def prepare(a):
             "mode": a.mode,
             "course_files": not a.dataset,
             "models": models(),
+            "heuristics": enabled(),
             "python": platform.python_version(),
             "split": a.split or ("local" if a.dataset else "course"),
             "jobs": a.jobs,
@@ -205,6 +208,8 @@ async def prepare(a):
 
 async def execute(root):
     cfg = load(root / "config.json")
+    if cfg.get("heuristics", True) != enabled():
+        raise ValueError("Restore GAIA_HEURISTICS before resume")
     if cfg["models"] != models():
         raise ValueError("Restore run models before resume")
     done = {r["task_id"] for r in records(root) if r["status"] == "ok"}
@@ -296,6 +301,8 @@ async def execute(root):
                     counts["tool"] += 1
                 if e["action"] == "tool" and not e["success"]:
                     counts["failed_tools"] += 1
+                if e["action"] == "heuristic":
+                    counts["heuristic:" + e["name"]] += 1
                 if e["action"] == "usage":
                     for field in ("prompt", "completion"):
                         if e[field] is not None:
@@ -328,6 +335,7 @@ def evaluate(root, gold=None):
 
     m = {
         "split": load(root / "config.json")["split"],
+        "heuristics": load(root / "config.json").get("heuristics", True),
         "tasks": len(times),
         "attempts": len(rows),
         "termination": Counter(r["status"] for r in latest.values()),

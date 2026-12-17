@@ -2,6 +2,8 @@
 
 import re
 
+from .heuristics import optional
+
 NOTES = "https://help.openai.com/en/articles/9624314-model-release-notes"
 MODELS = "https://developers.openai.com/api/docs/models"
 CHANGELOG = "https://developers.openai.com/api/docs/changelog"
@@ -17,6 +19,7 @@ def current_question(text: str) -> bool:
     )
 
 
+@optional(False)
 def model_question(text: str) -> bool:
     return (
         current_question(text)

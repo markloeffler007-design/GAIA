@@ -16,6 +16,7 @@ from typing import Annotated, Literal
 import httpx
 from pydantic import Field
 
+from .heuristics import optional
 from .config import model_name
 from .agent import Schema, generate
 from .processing import format_answer
@@ -374,6 +375,7 @@ def extract_video(path, folder, visual):
     return np.frombuffer(raw.stdout, dtype="<f4").copy()
 
 
+@optional(False)
 def simultaneous_species(q):
     return bool(
         re.search(r"species", q, re.IGNORECASE)

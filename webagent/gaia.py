@@ -19,6 +19,7 @@ import httpx
 from pydantic import Field
 
 from . import __version__, specialists
+from .heuristics import traced
 from .config import model_name
 from .extract import extract, profession, film_credit
 from .agent import Schema, generate
@@ -289,6 +290,7 @@ def focused_query(q, page=""):
     return ""
 
 
+@traced
 async def solve(q, context, images, search, trace, model, steps):
     choices = specialists.options(q)
     if choices:

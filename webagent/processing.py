@@ -3,6 +3,8 @@
 import re
 import subprocess
 
+from .heuristics import optional
+
 
 def pcm(raw, executable):
     result = subprocess.run(
@@ -45,6 +47,7 @@ def decode_mp3(raw):
     return np.frombuffer(pcm(raw, get_ffmpeg_exe()), dtype="<f4").copy()
 
 
+@optional(None)
 def table_counterexamples(question):
     q = question.lower()
     if not all(

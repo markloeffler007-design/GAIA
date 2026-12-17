@@ -2,6 +2,8 @@
 import re
 import unicodedata
 
+from .heuristics import optional
+
 
 def normalized(text):
     return "".join(c for c in unicodedata.normalize("NFKD", text.casefold())
@@ -79,6 +81,7 @@ async def lookup_snapshot(url, year, month=0, http=None):
     return found.replace("http://", "https://", 1)
 
 
+@optional("")
 def adjacent_subject(question):
     found = re.search(r"\bnumber\s+(?:immediately\s+)?before and after\s+(.+?)['’]s number\b",
                       question, re.I)

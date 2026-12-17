@@ -18,6 +18,7 @@ from webagent import specialists
 from webagent.agent import Schema, generate, usage_log
 from webagent.calculator import verify_result
 from webagent.config import model_name
+from webagent.heuristics import record as record_heuristic, traced
 from webagent.gaia import clean
 from webagent.processing import format_answer
 from webagent.research import fact_chars, passage
@@ -235,6 +236,7 @@ async def solve(q, trace, name="", mode="auto", llm=generate):
         usage_log.reset(token)
 
 
+@traced
 async def graph(client, q, name, limit, trace, llm):
     seen = {}
     leads = {}
@@ -869,6 +871,8 @@ async def graph(client, q, name, limit, trace, llm):
                 "text": "",
             }
             if d.tool == "web_search":
+                if "OpenAI-Dokumentation" in data.get("provider", []):
+                    record_heuristic("model_question")
                 leads[fact["id"]] = {
                     hit["url"]: str(hit.get("excerpt", ""))
                     for hit in data["hits"]
