@@ -235,3 +235,43 @@ def test_diagnostics_when_attachment_failed_before_planning(tmp_path):
     report = benchmark.diagnose(tmp_path)[0]
     assert report["http_host"] == "example.org"
     assert report["http_status"] == 404
+
+
+@pytest.mark.asyncio
+async def test_chess_image_uses_board_specialist(monkeypatch, tmp_path):
+    monkeypatch.setenv("GAIA_DATA", str(tmp_path))
+    (tmp_path / "board.png").write_bytes(b"\x89PNG fake image")
+    seen = {}
+
+    async def move(q, images, model, trace):
+        seen.update(images=images, model=model)
+        return "Rd5"
+
+    monkeypatch.setattr(specialists, "chess_move", move)
+
+    async def no_model(*args, **kwargs):
+        raise AssertionError("the planner must not guess the board")
+
+    trace = []
+    q = "Review the chess position in the image. It is black's turn. Give the winning move."
+    assert await solve(q, trace, "board.png", llm=no_model) == "Rd5"
+    assert seen["images"] and trace[-1]["method"] == "chess_engine"
+
+
+@pytest.mark.asyncio
+async def test_unreadable_chess_image_falls_back_to_planner(monkeypatch, tmp_path):
+    monkeypatch.setenv("GAIA_DATA", str(tmp_path))
+    (tmp_path / "board.png").write_bytes(b"\x89PNG fake image")
+
+    async def move(q, images, model, trace):
+        raise ValueError("Schachbrett nicht übereinstimmend erkannt")
+
+    monkeypatch.setattr(specialists, "chess_move", move)
+
+    async def offline(*args, **kwargs):
+        raise RuntimeError("offline")
+
+    trace = []
+    with pytest.raises(RuntimeError, match="offline"):
+        await solve("Chess image, black's turn. Best move?", trace, "board.png", llm=offline)
+    assert any(e["action"] == "chess_error" for e in trace)

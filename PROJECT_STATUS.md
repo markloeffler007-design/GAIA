@@ -16,6 +16,8 @@ Erledigt sind die Bestandsaufnahme, die Integration der ZIP-Adapter, ein zustand
 
 - Zählfragen mit Zeitraum („how many … between 2000 and 2009“) zählt jetzt der Code (`gaia_agent/counting.py`) in der Tabelle, deren Überschrift zur Frage passt. Das Modell liefert nur noch Lesebefehle. Wiederholte Abrufe einer Seite lesen automatisch den nächsten Teil, eine vom Beleg nicht gedeckte Antwort bricht die Aufgabe nicht mehr ab.
 
+- Schachfragen mit Bildanhang nutzen jetzt den Brett-Spezialisten (Bildmodell liest das Brett, Matt-Suche oder Stockfish wählt den Zug). Scheitert das Lesen, plant der Agent wie bisher weiter. `doctor` meldet zusätzlich yt_dlp, imageio_ffmpeg, PIL und ob `GAIA_VIDEO_DOWNLOAD=1` gesetzt ist.
+
 ## Prüfung vom 17.12.2026
 
 Unter Python 3.12.16 bestanden 278 Tests, ausgehend von 245. Der synthetische Test in `tests/test_historical_roster.py` führt Suche, Revisionsabruf, Tabellenfilter und Prüfung über FastMCP und LangGraph aus. Simulierte Modell- und HTTP-Antworten belegen die Auswahl der älteren Revision und die Ablehnung eines unbelegten Stands. `doctor` meldete 20 Werkzeuge und keinen erreichbaren Ollama-Dienst. `test-tools` prüfte Rechner und Datumsdifferenz. Ein Live-Lauf mit Qwen und die Prüfung unter Windows stehen aus.

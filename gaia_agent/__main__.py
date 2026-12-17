@@ -167,8 +167,12 @@ async def main():
                     "openpyxl",
                     "chess",
                     "youtube_transcript_api",
+                    "yt_dlp",
+                    "imageio_ffmpeg",
+                    "PIL",
                 )
             },
+            video_download=os.getenv("GAIA_VIDEO_DOWNLOAD") == "1",
             executables={
                 x: bool(
                     shutil.which(
