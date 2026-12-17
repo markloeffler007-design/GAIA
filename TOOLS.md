@@ -4,7 +4,10 @@ Start mit `python -m gaia_agent.tools` über stdio. Der Graph verwendet FastMCP 
 
 | Namen | Funktion und Voraussetzungen |
 |---|---|
-| web_search, open_source | Vorhandene Suchanbieter und öffentliche HTML- oder PDF-Quellen mit Offset. Netzwerk erforderlich. |
+| web_search | Bei weniger als drei Treffern einen weiteren Anbieter anfragen. Bis zu sechs eindeutige URLs, davon bis zu drei angereichert. `provider` ist eine Liste. `GAIA_SEARCH_REGION` hat den Standard `wt-wt`. |
+| open_source | Öffentliche HTML- oder PDF-Quelle mit Zeichenoffset. `max_chars` begrenzt den Ausschnitt innerhalb von `GAIA_FACT_CHARS` (3600). Der Lesecache hält pro Leser bis zu 32 Einträge für 600 Sekunden, getrennt nach URL und Stand. |
+| wiki_revision | Wikipedia-Titel, Datum und optional Sprache (en) sowie Zeichenoffset. ISO-Datum, Monatsname mit Jahr oder Jahr allein. Monats- und Jahresangaben schließen den letzten Tag ein. Bei fehlender Revision wird ein passender Wayback-Stand versucht. |
+| table_find | URL oder Wikipedia-Titel und Suchtext. Optional `key_column`, `date` und Zeilenoffset. Liefert bis zu 30 ganze Zeilen einschließlich exakter numerischer Nachbarn. Diakritika und Großschreibung werden beim Vergleich ignoriert. Quelle und Fortsetzung stehen in den MCP-Metadaten. |
 | reverse_text | Kehrt die Reihenfolge der Zeichen lokal um, maximal 2000 Zeichen |
 | calculate, symbolic_math | Dezimalformeln und lineare Gleichungen mit ganzzahligen Koeffizienten |
 | date_difference, age_at_date | Differenz in Tagen und vollendete Lebensjahre aus ISO-Daten |
