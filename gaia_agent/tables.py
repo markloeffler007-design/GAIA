@@ -1,0 +1,296 @@
+"""Deterministic table work: column matching, filters, extremes, ties and lookups.
+
+The model chooses sources. Code selects rows and cells, so that a value from one
+row can never be combined with a selection made on another row.
+"""
+
+import re
+from decimal import Decimal, InvalidOperation
+
+from .spans import norm, tables, terms
+
+# Common statistic names and their abbreviations in sports tables.
+METRICS = {
+    "walks": ["bb", "walks", "bases on balls", "base on balls"],
+    "at bats": ["ab", "at bats", "at-bats", "at bat"],
+    "hits": ["h", "hits"],
+    "home runs": ["hr", "home runs", "homers"],
+    "runs batted in": ["rbi", "runs batted in"],
+    "runs": ["r", "runs"],
+    "strikeouts": ["so", "k", "strikeouts"],
+    "stolen bases": ["sb", "stolen bases"],
+    "games": ["g", "gp", "games", "games played"],
+    "goals": ["g", "gls", "goals"],
+    "assists": ["a", "ast", "assists"],
+    "points": ["pts", "p", "points"],
+    "wins": ["w", "wins"],
+    "losses": ["l", "losses"],
+    "athletes": ["athletes", "competitors", "number of athletes", "no. of athletes"],
+    "saves": ["sv", "saves"],
+    "innings": ["ip", "innings pitched", "innings"],
+}
+
+# States that no longer exist, with the years they existed. Renamed states that
+# continue to exist (e.g. a new official name) are deliberately not listed.
+DEFUNCT = {
+    "soviet union": (1922, 1991), "ussr": (1922, 1991),
+    "east germany": (1949, 1990), "german democratic republic": (1949, 1990), "gdr": (1949, 1990),
+    "west germany": (1949, 1990), "federal republic of germany (west)": (1949, 1990),
+    "czechoslovakia": (1918, 1992),
+    "yugoslavia": (1918, 2003), "sfr yugoslavia": (1945, 1992), "fr yugoslavia": (1992, 2003),
+    "serbia and montenegro": (2003, 2006),
+    "south vietnam": (1955, 1975), "north vietnam": (1945, 1976),
+    "south yemen": (1967, 1990), "north yemen": (1918, 1990),
+    "zaire": (1971, 1997), "rhodesia": (1965, 1979),
+    "united arab republic": (1958, 1971), "tanganyika": (1961, 1964),
+    "austria-hungary": (1867, 1918), "ottoman empire": (1299, 1922),
+    "prussia": (1701, 1947), "kingdom of sardinia": (1720, 1861),
+    "netherlands antilles": (1954, 2010), "persia": (1501, 1935),
+}
+
+
+def number(cell):
+    text = re.sub(r"\[[^\]]*\]|[,\s\u00a0$€£%]", "", str(cell))
+    try:
+        return Decimal(text) if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", text) else None
+    except InvalidOperation:
+        return None
+
+
+def column(header, name):
+    """Index of the column that names the requested statistic, or None."""
+    wanted = norm(name).strip()
+    names = METRICS.get(wanted) or next(
+        (v for k, v in METRICS.items() if k in wanted or wanted in v), [wanted]
+    )
+    folded = [norm(h).strip(" .") for h in header]
+    for alias in names:
+        if alias in folded:
+            return folded.index(alias)
+    for i, h in enumerate(folded):
+        if len(wanted) > 3 and (wanted in h or h in names):
+            return i
+    return None
+
+
+def name_column(header):
+    for i, h in enumerate(header):
+        if re.search(r"\b(?:name|player|recipient|winner|nation|country|team|person|athlete|noc)\b", norm(h)):
+            return i
+    return 0
+
+
+def leader(facts, metric, target, extreme, scope_terms=()):
+    """Select the leading row by metric and read target in the same row.
+
+    Returns a dict with fact id, table heading, row, value and ties, or a reason.
+    """
+    best = None
+    reasons = []
+    for f in facts:
+        source = norm(" ".join(str(f.get(k, "")) for k in ("url", "title")) + " " + f.get("text", "")[:400])
+        for t in tables(f.get("text", "")):
+            m, c = column(t["header"], metric), column(t["header"], target)
+            if m is None or c is None or m == c:
+                continue
+            missing = [s for s in scope_terms if s not in source and s not in norm(t["heading"])]
+            if missing:
+                reasons.append(f"fact {f['id']}: table lacks scope {', '.join(missing)}")
+                continue
+            rows = [r for r in t["rows"] if len(r) == len(t["header"]) and number(r[m]) is not None
+                    and not re.search(r"\b(?:total|totals|team|average)\b", norm(" ".join(r[:2])))]
+            if not rows:
+                continue
+            pick = max if extreme == "max" else min
+            top = pick(number(r[m]) for r in rows)
+            ties = [r for r in rows if number(r[m]) == top]
+            result = dict(fact_id=f["id"], header=t["header"], heading=t["heading"], metric_column=t["header"][m],
+                          target_column=t["header"][c], rows=ties, metric_value=str(top),
+                          value=ties[0][c].strip() if len(ties) == 1 else "", ties=len(ties))
+            if best is None or len(rows) > best.get("_n", 0):
+                best = dict(result, _n=len(rows))
+    if best:
+        best.pop("_n")
+        return best
+    return {"reason": "; ".join(reasons) or f"no opened table has columns for {metric} and {target}"}
+
+
+ENTITY_WORDS = {
+    "country": {"country", "countries", "nation", "nations", "noc", "nocs", "committees", "participating", "team", "teams"},
+    "nation": {"country", "countries", "nation", "nations", "noc", "nocs", "committees", "participating"},
+    "team": {"team", "teams", "club", "clubs"},
+    "player": {"player", "players", "roster", "squad"},
+}
+ITEM = re.compile(r"([A-ZÀ-Þ][^\n()|]{1,60}?)\s*\((\d{1,6})(?:\s+[a-z]+)?\)")
+
+
+def counted_items(text):
+    """Pairs like 'Cuba (1)' or 'Name (12 athletes)', one per line or several in one line."""
+    out = []
+    pos = 0
+    for line in text.split("\n"):
+        found = list(ITEM.finditer(line))
+        single = re.fullmatch(r"\s*(?:[-*•|]\s*)?" + ITEM.pattern + r"\s*\|?\s*", line)
+        if single or len(found) >= 3:
+            for m in found:
+                name = re.sub(r"^\W+", "", m[1]).strip()
+                if name:
+                    out.append((name, int(m[2]), pos + m.start()))
+        pos += len(line) + 1
+    return out
+
+
+def context_of(text, pos):
+    """Nearest heading or table header line above a position."""
+    above = text[:pos]
+    heading = re.findall(r"^#{1,6} (.+)$|^\|([^\n]*)\|\s*\n\|\s*-{3}", above, re.M)
+    if not heading:
+        return ""
+    h = heading[-1]
+    return h[0] or h[1]
+
+
+def rank(facts, metric, extreme, tie="", entity=""):
+    """Filter, extreme and tie rule, in that order, over lists or tables.
+
+    Lists are grouped by their heading. When a heading names the entity or metric,
+    only those groups count, so per-sport event counts never compete with nations.
+    """
+    candidates = []
+    for f in facts:
+        text = f.get("text", "")
+        for name, value, pos in counted_items(text):
+            candidates.append((name, Decimal(value), f["id"], pos, context_of(text, pos)))
+        for t in tables(text):
+            m = column(t["header"], metric)
+            if m is None:
+                continue
+            n = name_column(t["header"])
+            for r, pos in zip(t["rows"], t["positions"]):
+                if len(r) == len(t["header"]) and number(r[m]) is not None and r[n].strip():
+                    if re.search(r"\btotal\b", norm(r[n])):
+                        continue
+                    candidates.append((r[n].strip(), number(r[m]), f["id"], pos, " ".join(t["header"])))
+    if not candidates:
+        return {"reason": f"no opened list or table gives {metric} per entry"}
+    wanted = ENTITY_WORDS.get(entity, {entity}) | terms(metric)
+    scored = [(len(terms(c[4]) & wanted), c) for c in candidates]
+    best = max(s for s, _ in scored)
+    if best:
+        candidates = [c for s, c in scored if s == best]
+    by_name = {}
+    for name, value, fid, pos, _ in candidates:
+        by_name.setdefault(norm(name), (name, value, fid, pos))
+    pick = max if extreme == "max" else min
+    top = pick(v for _, v, _, _ in by_name.values())
+    ties = sorted((x for x in by_name.values() if x[1] == top), key=lambda x: norm(x[0]))
+    if len(ties) > 1 and tie != "alphabetical":
+        return {"reason": "tie without a tie rule: " + ", ".join(x[0] for x in ties), "ties": [x[0] for x in ties]}
+    name, value, fid, pos = ties[0]
+    # A list that runs to the end of a partial read may continue in an unread part.
+    offsets = {f.get("offset") for f in facts}
+    cut = [f["id"] for f in facts
+           if f.get("next_offset") and f["next_offset"] not in offsets
+           and any(c[2] == f["id"] and c[3] > len(f.get("text", "")) - 300 for c in candidates)]
+    result = {"name": name, "value": str(value), "fact_id": fid, "position": pos,
+              "ties": [x[0] for x in ties], "entries": len(by_name)}
+    if cut:
+        result["incomplete"] = cut
+    return result
+
+
+def code_for(facts, name):
+    """A code given for a name in the opened evidence: 'Name (ABC)' or a table row."""
+    key = norm(name)
+    for f in facts:
+        text = f.get("text", "")
+        for m in re.finditer(r"([A-ZÀ-Þ][^\n()|]{1,60}?)\s*\(([A-Z]{2,3})\)", text):
+            if norm(m[1]).strip() == key:
+                return {"code": m[2], "fact_id": f["id"], "position": m.start()}
+        for t in tables(text):
+            codes = [i for i, h in enumerate(t["header"]) if re.search(r"\bcode\b", norm(h))]
+            for r, pos in zip(t["rows"], t["positions"]):
+                if len(r) != len(t["header"]):
+                    continue
+                if any(norm(c).strip() == key for c in r):
+                    for i in codes:
+                        if re.fullmatch(r"[A-Z]{2,3}", r[i].strip()):
+                            return {"code": r[i].strip(), "fact_id": f["id"], "position": pos}
+    return None
+
+
+def defunct_state(value, year=None):
+    """True when value names a state that no longer exists and existed in year."""
+    key = norm(re.sub(r"\[[^\]]*\]", "", value)).strip(" .")
+    span = DEFUNCT.get(key)
+    if not span:
+        return False
+    return year is None or span[0] <= year <= span[1]
+
+
+def defunct_rows(facts, attribute, period):
+    """Rows within the period whose attribute names a defunct state of that time."""
+    hits, checked = [], 0
+    for f in facts:
+        for t in tables(f.get("text", "")):
+            header = [norm(h) for h in t["header"]]
+            col = next((i for i, h in enumerate(header) if attribute in h or h in {"country", "nationality", "nation"}), None)
+            year_col = next((i for i, h in enumerate(header) if re.search(r"\b(?:year|season|date)\b", h)), None)
+            if col is None or year_col is None:
+                continue
+            for r, pos in zip(t["rows"], t["positions"]):
+                if len(r) != len(t["header"]):
+                    continue
+                y = re.search(r"\b(\d{4})\b", r[year_col])
+                if not y:
+                    continue
+                year = int(y[1])
+                if period and not (period[0] <= year <= period[1]):
+                    continue
+                checked += 1
+                if defunct_state(r[col], year):
+                    hits.append(dict(fact_id=f["id"], row=r, header=t["header"], year=year, position=pos,
+                                     name=r[name_column(t["header"]) if name_column(t["header"]) != col else 1]))
+    return hits, checked
+
+
+def operation_table(text):
+    """Parse a binary operation table '|*|a|b|...' with labelled rows."""
+    rows = [[c.strip() for c in line.strip().strip("|").split("|")]
+            for line in text.splitlines() if line.strip().startswith("|")]
+    rows = [r for r in rows if not all(re.fullmatch(r":?-{2,}:?", c) for c in r)]
+    if len(rows) < 3:
+        return None
+    labels = rows[0][1:]
+    if not labels or len(set(labels)) != len(labels):
+        return None
+    table = {}
+    for r in rows[1:]:
+        if len(r) != len(labels) + 1 or r[0] not in labels:
+            return None
+        table[r[0]] = dict(zip(labels, r[1:]))
+    if set(table) != set(labels):
+        return None
+    return labels, table
+
+
+def commutativity(text):
+    """Compare every unordered pair in both directions and report all operands involved."""
+    parsed = operation_table(text)
+    if not parsed:
+        return None
+    labels, table = parsed
+    pairs = []
+    for i, a in enumerate(labels):
+        for b in labels[i + 1:]:
+            if table[a][b] != table[b][a]:
+                pairs.append((a, b, table[a][b], table[b][a]))
+    involved = sorted({x for a, b, _, _ in pairs for x in (a, b)}, key=labels.index)
+    return {"elements": labels, "pairs_checked": len(labels) * (len(labels) - 1) // 2,
+            "counterexamples": [f"{a}*{b}={x}, {b}*{a}={y}" for a, b, x, y in pairs],
+            "involved": involved}
+
+
+def scope_terms(scope):
+    """Distinctive words of a scope like '1977 regular season' or 'the 2001 Giants'."""
+    return sorted(t for t in terms(scope) if t not in {"regular", "season", "postseason"})

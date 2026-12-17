@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 from fastmcp import Client
 
-from .benchmark import diagnose, evaluate, execute, folder, load, prepare
+from .benchmark import diagnose, evaluate, execute, folder, load, prepare, report
 from .core import BUDGET, models, solve
 from .tools import app
 
@@ -62,6 +62,7 @@ async def main():
         "evaluate",
         "diagnose",
         "compare",
+        "report",
     ):
         p = sub.add_parser(cmd)
         if cmd in ("ask", "benchmark"):
@@ -80,10 +81,12 @@ async def main():
             p.add_argument("--limit", type=int)
             p.add_argument("--jobs", type=int, choices=range(1, 9), default=1)
             p.add_argument("--run-id", default=uuid.uuid4().hex[:12])
-        if cmd in ("resume", "evaluate", "diagnose"):
+        if cmd in ("resume", "evaluate", "diagnose", "report"):
             p.add_argument("--run-id", required=True)
-        if cmd == "evaluate":
+        if cmd in ("evaluate", "report"):
             p.add_argument("--gold")
+        if cmd == "report":
+            p.add_argument("--baseline", help="Run-ID der Ausgangsversion")
         if cmd == "compare":
             p.add_argument("--runs", nargs="+", required=True)
     a = parser.parse_args()
@@ -110,6 +113,9 @@ async def main():
         )
     if a.cmd == "evaluate":
         return print(json.dumps(evaluate(folder(a.run_id), a.gold)))
+    if a.cmd == "report":
+        base = folder(a.baseline) if a.baseline else None
+        return print(json.dumps(report(folder(a.run_id), base, a.gold), indent=2, ensure_ascii=False))
     if a.cmd == "compare":
         return print(
             json.dumps({k: load(folder(k) / "metrics.json") for k in a.runs}, indent=2)

@@ -14,6 +14,7 @@ from webagent.rowcheck import (
     snapshot_date,
 )
 
+from .checks import phrase_in
 from .errors import PlannerFormatError
 from .pages import cutoff
 
@@ -79,9 +80,13 @@ def validate_answer(question, raw, ids, facts):
         stamp = f.get("revision_timestamp") or f.get("snapshot_date")
         return f["text"].removesuffix(f"\nSource date: {stamp}") if stamp else f["text"]
 
-    text = normalized("\n".join(evidence_text(f) for f in cited))
+    raw = "\n".join(evidence_text(f) for f in cited)
+    text = normalized(raw)
     if not re.search(r"\w", answer):
         raise PlannerFormatError("Missing answer value")
+    if phrase_in(answer, raw):
+        # Exact value equality, documented abbreviations in place, spelled-out numbers.
+        return answer
     for word in re.findall(r"\d+(?:\.\d+)?|[^\W\d_]+", normalized(answer)):
         if (
             len(word) == 1

@@ -7,7 +7,7 @@ import os
 import re
 import time
 from datetime import date
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 import httpx
 from fastmcp import Client
@@ -24,9 +24,14 @@ from webagent.processing import format_answer
 from webagent.research import fact_chars, passage
 from webagent.rowcheck import adjacent_subject, adjacent_surnames, normalized
 from webagent.server import SEARCH_SECONDS
-from webagent.workflow import SAFE, Verdict
+from webagent.workflow import SAFE, Verdict as BaseVerdict
 
 from .calculation import source_for_calculation, validate_calculation
+from .checks import ConditionCheck, adjudicate, code_checks, derive, next_step, role_terms
+from .frame import QuestionFrame, frame_question, multi_step
+from .sandbox import analyze as analyze_program
+from .spans import norm, terms, tokens, windows
+from .tables import commutativity
 from .counting import count_period, count_rows, describe, source_text
 from .errors import (
     DuplicateActionError,
@@ -40,7 +45,7 @@ from .errors import (
 from .memory import recall, schedule
 from .pages import cutoff
 from .roster import is_pitchers, linked_profiles, official_rows
-from .tools import app, local, table_text, video_id
+from .tools import app, local, sheet_profile, table_text, video_id
 from .validation import action_key, require_date, roster_check, validate_answer, validate_plan
 
 
@@ -56,6 +61,56 @@ class Decision(Schema):
 
 class ShortAnswer(Schema):
     answer: str
+
+
+class Verdict(BaseVerdict):
+    """Verifier output with one status per condition, each tied to a fact and a quote."""
+
+    conditions: list[ConditionCheck] = Field(default_factory=list, max_length=10)
+
+    @classmethod
+    def model_json_schema(cls, *args, **kwargs):
+        schema = super().model_json_schema(*args, **kwargs)
+        schema["required"] = list(cls.model_fields)
+        return schema
+
+
+class ItemDecision(Schema):
+    item: str
+    category: str
+    decision: Literal["include", "exclude", "open"]
+    reason: str
+
+
+class ItemDecisions(Schema):
+    items: list[ItemDecision] = Field(max_length=80)
+
+
+PLANNER = (
+    "Identify the exact value requested and the next missing fact. Distinguish the subject, "
+    "the intermediate entity and the target attribute (see frame). Choose one advertised tool "
+    "with a plain tool name in tool and a separate JSON object in arguments_json, or submit a "
+    "supported answer with the IDs of opened facts. Reuse an existing fact only if it resolves "
+    "the missing condition. After a failure, change the query, source or method. Never repeat "
+    "an unchanged failed call or a rejected answer. Search results are leads only. "
+    "Describe factual subgoals in plan and missing, never tool names or field names. "
+    "Names and numbers must occur in cited text. Use dependencies [parent,child] with 1-based "
+    "indices. Never send private file data to search. Calculate with decimal numbers, "
+    "parentheses and + - * / only; never copy long number lists, use a table tool. "
+    "For reversed input answer the decoded question. Use open_source with find, section, "
+    "tables_only or next_offset as offset for long pages; use section only with a listed heading. "
+    "Follow a page's links to the cited paper or record; if a link fails, search its exact title. "
+    "Answer from the question itself when it contains all required data."
+)
+VERIFIER = (
+    "Compare the proposed answer to the original question. For each required condition, give "
+    "the fact ID and an exact short quote from that fact, or mark it open or contradicted. Check "
+    "that each quote applies to the same entity, role, time and table row as the answer. A name "
+    "or number appearing in the document is insufficient; metadata, navigation and bylines do "
+    "not prove a role. Reject an intermediate result. Verify arithmetic, units, rounding and the "
+    "exact requested format. If evidence is insufficient, set supported to false and state in "
+    "feedback the smallest missing fact that would resolve the question."
+)
 
 
 def repair_arguments(raw):
@@ -85,12 +140,43 @@ class State(TypedDict, total=False):
     feedback: str
     answer: str
     rejections: int
+    rejected: dict[str, dict]
     stalls: int
     steps: int
 
 
 BUDGET = {"direct": 5, "planned": 20, "deep": 60}
-FILES = {"table_query", "pdf_find", "sheet_read", "transcribe_file", "video_frame"}
+FILES = {"table_query", "pdf_find", "sheet_read", "sheet_total", "transcribe_file", "video_frame"}
+AUDIO = (".mp3", ".wav", ".m4a", ".flac", ".ogg")
+
+
+def evidence_version(facts):
+    """Opened evidence changes the version; repeated searches do not."""
+    return sum(f.get("source") != "web_search" for f in facts)
+
+
+def split_tool(d, catalog):
+    """Accept a JSON object in the tool field only with one advertised name and no conflict."""
+    raw = d.tool.strip()
+    if not raw.startswith("{"):
+        return d, None
+    try:
+        obj = json.loads(raw)
+        args = json.loads(d.arguments_json or "{}")
+    except ValueError as exc:
+        raise PlannerFormatError("Put only the tool name in tool and its arguments in arguments_json") from exc
+    if not isinstance(obj, dict) or not isinstance(args, dict):
+        raise PlannerFormatError("Put only the tool name in tool and its arguments in arguments_json")
+    names = [obj.get(k) for k in ("name", "tool") if obj.get(k) in catalog]
+    if len(set(names)) != 1:
+        raise PlannerFormatError("Name exactly one listed tool in tool: " + ", ".join(catalog))
+    name = names[0]
+    extra = {k: v for k, v in obj.items() if not (k in ("name", "tool") and v == name)}
+    conflicts = [k for k, v in extra.items() if k in args and args[k] != v]
+    if conflicts:
+        raise PlannerFormatError("Conflicting arguments in tool and arguments_json: " + ", ".join(conflicts))
+    args.update(extra)
+    return d.model_copy(update={"tool": name, "arguments_json": json.dumps(args)}), name
 
 
 def mirrored_sentence(text):
@@ -177,7 +263,7 @@ def tool_choices(q, name="", prev=None, decoded=False):
     base = ["web_search", "open_source", "calculate"] if web else ["calculate"]
     words = (q + " " + name + " " + (" ".join(prev.missing) if prev else "")).lower()
     extra = [key for ext, key in [
-        (".pdf", "pdf_find"), (".csv", "table_query"), (".xlsx", "sheet_read"),
+        (".pdf", "pdf_find"), (".csv", "table_query"), (".xlsx", "sheet_total"), (".xlsx", "sheet_read"),
         ((".mp3", ".wav", ".mp4", ".webm"), "transcribe_file"),
         ((".mp4", ".webm"), "video_frame"),
     ] if name.lower().endswith(ext)]
@@ -260,13 +346,13 @@ async def solve(q, trace, name="", mode="auto", llm=generate):
     token = usage_log.set(trace)
     try:
         async with Client(app) as client:
-            return await graph(client, q, name, limit, trace, llm)
+            return await graph(client, q, name, limit, trace, llm, mode)
     finally:
         usage_log.reset(token)
 
 
 @traced
-async def graph(client, q, name, limit, trace, llm):
+async def graph(client, q, name, limit, trace, llm, mode="planned"):
     seen = {}
     leads = {}
     blocked = []
@@ -436,6 +522,9 @@ async def graph(client, q, name, limit, trace, llm):
                 )
                 if accepted(verdict) and observed > 0:
                     return str(observed)
+                if observed:
+                    # A sample maximum is a lower bound: report it as a draft, not a solution.
+                    trace.append(dict(action="draft", answer=str(observed), reason="lower bound from sampled frames"))
                 trace.append(
                     dict(
                         action="partial",
@@ -443,7 +532,7 @@ async def graph(client, q, name, limit, trace, llm):
                         **failure(NoProgressError("Unverified video maximum")),
                     )
                 )
-                return str(observed) if observed else ""
+                return ""
 
     if not name and is_pitchers(q):
         # Prefer the official annual registry. A player's current number is not evidence.
@@ -548,12 +637,40 @@ async def graph(client, q, name, limit, trace, llm):
                 except (ToolError, ValueError, httpx.HTTPError, OSError) as exc:
                     trace.append(dict(action="roster_error", url=url, **failure(exc)))
 
-    if not name and not decoded and embedded_data(q):
-        # Tables or code in the question are primary evidence that can be cited.
+    if name:
+        await attachment_evidence(client, q, name, p, initial, trace)
+    frame, pats = frame_question(q)
+    if not decoded and not pats and not name and not embedded_data(q) and multi_step(q, mode):
+        # One extra call only for nested questions without a recognized structure.
+        try:
+            refined = await infer(
+                "planner",
+                "Decompose the question before research. Fill target (requested value), entity, "
+                "role, period, conditions the answer must meet, intermediate steps, selection rule "
+                "and output format. Use short phrases from the question. Leave unknown fields empty.",
+                {"question": q},
+                QuestionFrame,
+            )
+            if isinstance(refined, QuestionFrame):
+                frame = refined.model_copy(update={"conditions": refined.conditions[:4]})
+                trace.append(dict(action="frame", method="model", **frame.model_dump()))
+        except (ValueError, KeyError, httpx.HTTPError) as exc:
+            trace.append(dict(action="frame_error", **failure(exc)))
+    if pats:
+        trace.append(dict(action="frame", method="code", patterns=sorted(pats), **frame.model_dump()))
+    if not name and not decoded and (embedded_data(q) or "list" in pats):
+        # Tables, code or item lists in the question are primary evidence that can be cited.
         initial.append({"id": len(initial) + 1, "source": "question", "text": q[:8000]})
         trace.append(dict(action="question_evidence", id=initial[-1]["id"]))
+        if re.search(r"commutativ", q, re.I):
+            table = commutativity(q)
+            if table:
+                initial.append(dict(id=len(initial) + 1, source="operation_table", involved=table["involved"],
+                                    text=json.dumps(table, ensure_ascii=False)))
+                trace.append(dict(action="operation_table", id=initial[-1]["id"],
+                                  pairs=table["pairs_checked"], involved=table["involved"]))
     nodes, route, stop_reason, finish_draft = graph_nodes(
-        client, q, name, limit, trace, tools, images, decoded, infer
+        client, q, name, limit, trace, tools, images, decoded, infer, frame=frame, pats=pats
     )
     g = StateGraph(State)
     for fn in nodes:
@@ -574,7 +691,7 @@ async def graph(client, q, name, limit, trace, llm):
     g.add_conditional_edges("verify", route)
     try:
         result = await g.compile().ainvoke(
-            {"facts": initial, "steps": 0, "stalls": 0, "rejections": 0,
+            {"facts": initial, "steps": 0, "stalls": 0, "rejections": 0, "rejected": {},
              "seen": seen, "leads": leads, "blocked": blocked, "automatic_reads": {}},
             {"recursion_limit": limit * 3 + 3},
         )
@@ -604,23 +721,73 @@ async def graph(client, q, name, limit, trace, llm):
             )
         )
         facts = [f for f in result["facts"] if f["source"] != "web_search"]
+        draft_answer = ""
         try:
             if not facts:
                 raise NoProgressError(
                     f"No verified answer ({reason}): no primary evidence"
                 )
             require_date(q, facts)
-            draft = await finish_draft(result["decision"], facts)
+            draft = await finish_draft(result["decision"], facts, result)
+            draft_answer = draft.answer
             answer = validate_answer(q, clean(draft.answer), draft.citations, facts)
+            draft_answer = answer
             roster_check(q, answer, facts)
+            # A draft becomes a solution only after the same checks as any other answer.
+            verdict = await nodes[3](dict(result, decision=draft.model_copy(update={"answer": answer})))
+            if not verdict.get("answer"):
+                raise NoProgressError(verdict.get("feedback") or "Draft not verified")
         except (ValueError, KeyError, httpx.HTTPError) as exc:
+            if not draft_answer and result.get("rejected"):
+                # Report the last rejected candidate as the draft, never as the solution.
+                last = next(reversed(result["rejected"]))
+                draft_answer = result["rejected"][last].get("answer") or last
+            if draft_answer:
+                trace.append(dict(action="draft", answer=draft_answer, reason=str(exc)[:300]))
             trace.append(dict(action="partial", reason=reason, **failure(exc)))
             return ""
-        trace.append(
-            dict(action="partial", reason=reason, **failure(NoProgressError(reason)))
-        )
-        return answer
+        trace.append(dict(action="late_accept", reason=reason))
+        return verdict["answer"]
     return result["answer"]
+
+
+async def attachment_evidence(client, q, name, path, initial, trace):
+    """Deterministic first reads of attachments: program run, transcript, sheet layout."""
+    ext = path.suffix.lower()
+    if ext == ".py":
+        source = path.read_text(encoding="utf-8-sig", errors="replace")
+        result = await asyncio.to_thread(analyze_program, source)
+        summary = {k: result.get(k) for k in ("ran", "deterministic", "runs", "reason")}
+        summary["stdout"] = result.get("stdout", "")[-1500:]
+        initial.append(dict(id=len(initial) + 1, source="python_run", arguments={"name": name},
+                            text=json.dumps(summary, ensure_ascii=False), stdout=result.get("stdout", ""),
+                            deterministic=bool(result.get("deterministic")), reason=result.get("reason", "")))
+        trace.append(dict(action="python_run", id=initial[-1]["id"], ran=result.get("ran"),
+                          deterministic=result.get("deterministic"), reason=result.get("reason", "")))
+    elif ext in AUDIO:
+        try:
+            data = (await client.call_tool("transcribe_file", {"name": name})).data
+        except Exception as exc:  # noqa: BLE001 - the reason decides the next step
+            detail = str(exc)[:300]
+            kind = next((k for k in ("missing_model", "broken_file", "empty_transcript") if k in detail), "error")
+            trace.append(dict(action="transcribe_error", kind=kind, detail=detail, **failure(exc)))
+            return
+        text = json.dumps(data, ensure_ascii=False)
+        initial.append(dict(id=len(initial) + 1, source="transcribe_file", arguments={"name": name},
+                            text=text if len(text) <= fact_chars() else passage(text, "", q),
+                            next_offset=data.get("next_offset")))
+        trace.append(dict(action="transcript", id=initial[-1]["id"], segments=data.get("segments"),
+                          next_offset=data.get("next_offset")))
+    elif ext == ".xlsx":
+        try:
+            profile = await asyncio.to_thread(sheet_profile, name)
+        except Exception as exc:  # noqa: BLE001 - a broken workbook is reported, not fatal
+            trace.append(dict(action="sheet_error", **failure(exc)))
+            return
+        initial.append(dict(id=len(initial) + 1, source="sheet_read", arguments={"name": name},
+                            sheets=profile["sheets"], text=json.dumps(profile, ensure_ascii=False)))
+        trace.append(dict(action="sheet_profile", id=initial[-1]["id"], rows=profile["row_count"],
+                          columns=[c["name"] for c in profile["columns"]], blocks=profile["blocks"]))
 
 
 def state_key(tool, args):
@@ -677,9 +844,18 @@ def settle_decision(d, seen, facts, trace, q=""):
     return d.model_copy(update={"answer": ""})
 
 
-def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
+def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, frame=None, pats=None):
     """Build independently callable nodes with per-question services."""
     unavailable = set()
+    if frame is None:
+        frame, pats = frame_question(q)
+    pats = pats or {}
+    frame_view = {k: v for k, v in frame.model_dump().items() if v}
+    focus_terms = ""
+    if "role_noun" in pats:
+        focus_terms = " ".join(role_terms(pats["role_noun"]["role"]))
+    elif "chain" in pats:
+        focus_terms = pats["chain"]["target"]
 
     def context(s):
         return {
@@ -695,22 +871,85 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
             "blocked_actions": s["blocked"][-8:],
             "as_of": cutoff(q),
             "remaining": limit - s["steps"],
+            **({"frame": frame_view} if frame_view else {}),
+            **({"rejected_answers": sorted(s["rejected"])[:6]} if s.get("rejected") else {}),
         }
 
-    def compact(facts):
-        # Keep every ID in the final call, even when full pages cannot all fit.
-        size = max(60, 13500 // max(1, len(facts)))
-        return [
-            dict(
+    def compact(facts, answer="", missing=()):
+        """Relevant windows of every fact, with positions, inside one shared budget.
+
+        The last fact is budgeted like the others. Windows are ordered best first, so a
+        later context_trim that keeps the start of each fact keeps the best window.
+        """
+        from webagent.agent import context_size
+
+        budget = max(2400, min(13500, int((context_size() * 0.8 - 1200) * 3.5 * 0.8)))
+        wanted = {t: 1 for t in terms(q)}
+        for t in terms(" ".join([frame.target, frame.role, frame.entity, frame.selection, *missing])):
+            wanted[t] = max(wanted.get(t, 0), 2)
+        for t in tokens(answer):
+            wanted[t] = 4
+        share = max(240, budget // max(1, len(facts)))
+        out = []
+        for f in facts:
+            text = f.get("text", "")
+            stamp = f.get("revision_timestamp") or f.get("snapshot_date")
+            suffix = f"\nSource date: {stamp}" if stamp and text.endswith(f"\nSource date: {stamp}") else ""
+            item = dict(
                 id=f["id"],
                 source=f["source"],
-                text=f["text"] if f is facts[-1] else f["text"][:size],
+                text=windows(text.removesuffix(suffix) if suffix else text, wanted, share) + suffix,
                 period=f.get("revision_timestamp") or f.get("snapshot_date") or f.get("as_of_verified", ""),
             )
-            for f in facts
-        ]
+            if f.get("url") or f.get("arguments", {}).get("url"):
+                item["url"] = f.get("url") or f["arguments"]["url"]
+            if f.get("links"):
+                item["links"] = f["links"][:5]
+            out.append(item)
+        return out
 
-    async def finish_draft(d, facts):
+    def fresh(answer, s):
+        """False for an answer already rejected on the same evidence."""
+        prior = (s.get("rejected") or {}).get(norm(answer))
+        return not prior or prior["version"] != evidence_version(s["facts"])
+
+    async def classify_items(d, facts):
+        """Decide each listed item separately; code assembles the answer."""
+        items = pats["list"]["items"]
+        result = await infer(
+            "reasoning",
+            "Decide every item of the given list separately against the question's criterion. "
+            "Give the item's category and the criterion you applied. decision is include, exclude "
+            "or open when you cannot decide. Never add items that are not in the list.",
+            {"question": q, "items": items, "evidence": compact(facts)},
+            ItemDecisions,
+        )
+        decided = {norm(i.item): i for i in getattr(result, "items", [])}
+        rows = [dict(item=x, **({"decision": decided[norm(x)].decision, "category": decided[norm(x)].category,
+                                 "reason": decided[norm(x)].reason[:120]} if norm(x) in decided
+                                else {"decision": "open", "reason": "no decision"}))
+                for x in items]
+        trace.append(dict(action="list_decisions", items=rows))
+        if any(r["decision"] == "open" for r in rows):
+            return ""
+        chosen = list(dict.fromkeys(r["item"] for r in rows if r["decision"] == "include"))
+        if pats["list"]["alphabetical"]:
+            chosen.sort(key=str.casefold)
+        return ", ".join(chosen)
+
+    async def finish_draft(d, facts, s=None):
+        derived = derive(q, pats, facts)
+        if derived:
+            trace.append(dict(action="compose", method=derived["method"], citations=derived["citations"],
+                              **({"detail": derived["detail"]} if derived.get("detail") else {})))
+            return d.model_copy(update={"tool": "", "arguments_json": "", "missing": [],
+                                        "answer": derived["answer"], "citations": derived["citations"]})
+        if "list" in pats:
+            answer = await classify_items(d, facts)
+            question_fact = [f["id"] for f in facts if f["source"] == "question"]
+            trace.append({"action": "compose", "method": "list", "citations": question_fact})
+            return d.model_copy(update={"tool": "", "arguments_json": "", "missing": [],
+                                        "answer": answer, "citations": question_fact or [f["id"] for f in facts]})
         counted = next((f for f in reversed(facts) if f.get("row_count")), None)
         if counted and count_period(q):
             trace.append({"action": "compose", "method": "row_count",
@@ -720,21 +959,33 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
                 "answer": str(counted["row_count"]["count"]),
                 "citations": [counted["id"]],
             })
-        facts = compact(facts)
+        view = compact(facts, missing=d.missing)
         # No tool field here: the planner has already seen these observations.
+        payload = {"question": q, "evidence": view}
+        if frame_view:
+            payload["frame"] = frame_view
+        if s and s.get("rejected"):
+            payload["rejected_answers"] = sorted(s["rejected"])[:6]
         answer = await infer(
             "reasoning",
             "Return only the requested format. For Roman surnames use 'Before, After'. "
-            "For counts return only the number. Answer the supplied question using the evidence. Pick the entry that meets every condition in the question, not merely one from the right list. Return only the requested value, name or phrase. Do not copy the question or add explanations. Return an empty string if evidence is insufficient.",
-            {"question": q, "evidence": facts},
+            "For counts return only the number. Answer the supplied question using the evidence. "
+            "Pick the entry that meets every condition in the question, not merely one from the right "
+            "list. Return the target value, not an intermediate entity. Never return a rejected answer. "
+            "Do not copy the question or add explanations. Return an empty string if evidence is insufficient.",
+            payload,
             ShortAnswer,
         )
         trace.append({"action": "compose", "citations": [f["id"] for f in facts]})
+        text = answer.answer
+        if s is not None and text.strip() and not fresh(text, s):
+            trace.append(dict(action="repeat_rejection", answer=text[:120]))
+            text = ""
         return d.model_copy(
             update={
                 "tool": "",
                 "arguments_json": "",
-                "answer": answer.answer,
+                "answer": text,
                 "citations": [f["id"] for f in facts],
                 "missing": [],
             }
@@ -770,6 +1021,16 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
             d = await finish_draft(prev, s["facts"])
             return dict(order=[], decision=d, steps=s["steps"] + 1, invalid=False,
                         automatic_reads=automatic_reads)
+        derived = derive(q, pats, s["facts"])
+        if derived and fresh(derived["answer"], s) and "derived:" + norm(derived["answer"]) not in automatic_reads:
+            # Code selected the row or value; the model is not asked to copy it.
+            automatic_reads["derived:" + norm(derived["answer"])] = 1
+            trace.append(dict(action="derive", method=derived["method"], citations=derived["citations"],
+                              **({"detail": derived["detail"]} if derived.get("detail") else {})))
+            d = Decision(plan=[" ".join(q.split())[:200]], missing=[], tool="", arguments_json="",
+                         answer=derived["answer"], citations=derived["citations"], dependencies=[])
+            return dict(order=[], decision=d, steps=s["steps"] + 1, invalid=False,
+                        automatic_reads=automatic_reads)
         choices = tool_choices(q, name, prev, decoded)
         catalog = {
             k: dict(tools[k].inputSchema, description=(getattr(tools[k], "description", "") or "")[:120])
@@ -782,18 +1043,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
             role = "research"
         elif prev and prev.tool in FILES | {"open_source", "wiki_revision", "table_find", "youtube_transcript"}:
             role = "extraction"
-        prompt = (
-            "Describe factual subgoals in plan and missing, never tool names or field names. "
-            "Choose exactly one listed tool with arguments_json encoding an object and EMPTY answer, "
-            "or no tool and a bare answer with IDs of opened supporting facts. Names and numbers "
-            "must occur in cited text. Search results are leads only. Use dependencies [parent,child] "
-            "with 1-based indices. Never send private file data to search. Calculate with decimal "
-            "numbers, parentheses and + - * / only. For reversed input answer the decoded question. "
-            "NEVER repeat blocked_actions. Reuse their fact IDs. Switch query, language or source, "
-            "or use open_source with find, section, tables_only, next_offset as offset. "
-            "Use section only with a heading listed in an earlier fact's sections or headings. "
-            "Answer from the question itself when it contains all required data."
-        )
+        prompt = PLANNER + " NEVER repeat blocked_actions; reuse their fact IDs."
         if re.search(r"\balbums?\b", q, re.I):
             prompt += " Use section='Studio albums' or 'Discography' for album counts."
         if adjacent_subject(q):
@@ -808,15 +1058,15 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
             execution_order=s.get("order", []),
             previous=prev.model_dump() if prev else None,
         )
+        candidate = ""
         for attempt in range(2):
             try:
-                d = settle_decision(
-                    sanitize_plan(await infer(role, prompt, payload, Decision), tools, q),
-                    seen,
-                    s["facts"],
-                    trace,
-                    q,
-                )
+                raw = await infer(role, prompt, payload, Decision)
+                candidate = raw.answer if not raw.tool else ""
+                d, split = split_tool(raw, catalog)
+                if split:
+                    trace.append(dict(action="split_tool", tool=split))
+                d = settle_decision(sanitize_plan(d, tools, q), seen, s["facts"], trace, q)
                 if d.tool:
                     repaired = repair_arguments(d.arguments_json)
                     if repaired != d.arguments_json:
@@ -832,6 +1082,13 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
                         raise PlannerFormatError(
                             f"Invalid planner response after correction: {exc}"
                         ) from exc
+                    update = {}
+                    if candidate.strip():
+                        # The same answer on the same evidence will not be checked again.
+                        rejected = dict(s.get("rejected") or {})
+                        rejected[norm(candidate)] = dict(version=evidence_version(s["facts"]),
+                                                         reason=str(exc)[:200], answer=candidate[:200])
+                        update["rejected"] = rejected
                     return dict(
                         order=[], decision=prev or Decision(
                             plan=[" ".join(q.split())[:200]], missing=[], tool="",
@@ -839,7 +1096,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
                         ),
                         steps=s["steps"] + 1, invalid=True, stalls=s["stalls"] + 1,
                         feedback=f"Rejected: {str(exc)[:200]}. Read another part or source.",
-                        automatic_reads=automatic_reads,
+                        automatic_reads=automatic_reads, **update,
                     )
                 payload = dict(payload, correction=str(exc)[:500])
                 prompt += (
@@ -979,7 +1236,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
             automatic_reads[f"reuse:{ref}"] = 1
             trace.append(dict(action="reuse_evidence", fact_id=ref,
                               citations=[f["id"] for f in primary]))
-            d = await finish_draft(d, primary)
+            d = await finish_draft(d, primary, s)
             if not d.answer.strip():
                 return dict(
                     order=[], decision=d, steps=s["steps"] + 1, invalid=True,
@@ -1114,11 +1371,15 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
             blocked.append({"tool": d.tool, "args": summary, "fact_id": None})
             if d.tool == "calculate":
                 validate_calculation(args)
+                if len(re.findall(r"\d+(?:\.\d+)?", str(args.get("expression", "")))) > 12:
+                    raise ValueError("Do not copy long number lists into calculate. Use sheet_total, "
+                                     "table_query or a table read instead.")
             params = args
             if d.tool == "open_source" and "focus" in tools[d.tool].inputSchema.get(
                 "properties", {}
             ):
-                params = {"focus": q, **args}
+                # Synonyms of the asked role steer the passage choice on long pages.
+                params = {"focus": q + (" " + focus_terms if focus_terms else ""), **args}
                 if (
                     s.get("pending")
                     and "expression" in tools[d.tool].inputSchema["properties"]
@@ -1197,6 +1458,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
                     "timestamp",
                     "permalink",
                     "as_of_verified",
+                    "links",
                 ):
                     if k in data:
                         fact[k] = data[k]
@@ -1276,6 +1538,8 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
     async def verify(s):
         d = s["decision"]
         cited = [f for f in s["facts"] if f["id"] in d.citations]
+        version = evidence_version(s["facts"])
+        answer = ""
         try:
             require_date(q, cited)
             answer = validate_answer(q, clean(d.answer), d.citations, cited)
@@ -1287,7 +1551,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
                 or (
                     name
                     and not images
-                    and not any(f["source"] in FILES | {name} for f in cited)
+                    and not any(f["source"] in FILES | {name, "python_run"} for f in cited)
                 )
             ):
                 raise ValueError("Missing or invalid primary evidence")
@@ -1295,23 +1559,47 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
                 raise ValueError(
                     "Cite the opened sources for the inputs, not just the calculator."
                 )
+            if not fresh(answer, s):
+                prior = s["rejected"][norm(answer)]
+                trace.append(dict(action="repeat_rejection", answer=answer[:120], version=version))
+                raise ValueError(f"{answer!r} was already rejected on this evidence ({prior['reason'][:160]}). "
+                                 "Find new evidence or a different answer.")
+            checks = code_checks(q, pats, answer, cited, s["facts"], name)
+            hard = [c for c in checks if c.status != "supported"]
+            if hard:
+                # Code found a missing or contradicting link: no model call can approve it.
+                trace.append(dict(action="verify", method="code", citations=d.citations, supported=False,
+                                  complete=False, conditions=[c.as_dict() for c in checks]))
+                raise ValueError(next_step(hard))
+            required = [c.condition for c in checks] + list(frame.conditions)
             v = await infer(
                 "verifier",
-                "Independently verify arithmetic, evidence, coverage and exact requested format. Check every condition in the question, such as topic, category, date and place: if the cited evidence does not show that the answer meets each one, set supported to false. Check operands, units and rounding. A calculation proves arithmetic only. Reject unsupported external claims. For numbered lists require a dated roster, the subject number, both adjacent numbers, positions and correct order. Check surname order and romanization.",
-                {"question": q, "answer": answer, "evidence": compact(cited)},
+                VERIFIER,
+                {"question": q, "answer": answer, **({"frame": frame_view} if frame_view else {}),
+                 "conditions": required[:8],
+                 "evidence": compact(cited, answer)},
                 Verdict,
             )
-            trace.append(dict(action="verify", citations=d.citations, **v.model_dump()))
-            if accepted(v):
+            model_frame = [] if pats else list(frame.conditions)
+            ok, problems, model = adjudicate(v, checks, model_frame, cited, DOUBT.search(v.feedback or ""))
+            trace.append(dict(action="verify", citations=d.citations, supported=v.supported, complete=v.complete,
+                              feedback=v.feedback, conditions=[c.as_dict() for c in checks + model]))
+            if ok:
                 return {"answer": answer}
-            if v.supported and v.complete:
+            if v.supported and v.complete and not problems:
                 trace.append(dict(action="verify_doubt", feedback=v.feedback[:300]))
-            feedback = v.feedback
+            if v.supported and v.complete and problems:
+                trace.append(dict(action="verify_override", problems=[c.as_dict() for c in problems][:4]))
+            feedback = next_step(problems) or v.feedback
         except ValueError as exc:
             trace.append(dict(action="verify_error", **failure(exc)))
-            feedback = str(exc)[:180]
-        return {"feedback": feedback, "stalls": s["stalls"] + 1,
-                "rejections": s["rejections"] + 1}
+            feedback = str(exc)[:400]
+        update = {"feedback": feedback, "stalls": s["stalls"] + 1, "rejections": s["rejections"] + 1}
+        if answer and fresh(answer, s):
+            rejected = dict(s.get("rejected") or {})
+            rejected[norm(answer)] = dict(version=version, reason=feedback[:200], answer=answer)
+            update["rejected"] = rejected
+        return update
 
     def stop_reason(s):
         if s["rejections"] >= 3:

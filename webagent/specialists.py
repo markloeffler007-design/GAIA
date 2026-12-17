@@ -410,6 +410,44 @@ def stable_species(observations, window):
     return stable
 
 
+def review_peaks(observations, window, total, end_zone=None):
+    """Keep raw counts, confirmations and exclusion reasons apart.
+
+    A frame is excluded when it recites a family (enumeration), lies in the closing
+    credits zone and would raise the maximum, or jumps over every nearby frame by more
+    than one species while some of its species are seen in no frame within two
+    seconds. A short real peak is kept when its neighbors confirm each species.
+    """
+    if end_zone is None:
+        # Closing credits only matter in videos long enough to have them.
+        end_zone = min(10, max(3, round(total * 0.05))) if total >= 60 else 0
+    clean = {i: names for i, names in observations.items() if not enumeration(names)}
+    records = {i: {"frame": i, "raw": len(names), "species": names}
+               for i, names in observations.items()}
+    for i in set(observations) - set(clean):
+        records[i]["excluded"] = "enumeration"
+    kept = {}
+    for i, names in clean.items():
+        near = [len(clean[j]) for j in clean if j != i and abs(j - i) <= window]
+        if near and len(names) > max(near) + 1:
+            # Confirm a short peak only if every species is also seen within two frames.
+            support = {j for s in names for j in clean if j != i and abs(j - i) <= 2 and s in clean[j]}
+            seen = {s for j in support for s in clean[j]}
+            if not set(names) <= seen:
+                records[i]["excluded"] = "unconfirmed_spike"
+                continue
+            records[i]["confirmed_by"] = sorted(support)
+        kept[i] = names
+    body_max = max((len(n) for j, n in kept.items() if j < total - end_zone), default=0)
+    stable = {}
+    for i, names in kept.items():
+        if i >= total - end_zone and len(names) > body_max:
+            records[i]["excluded"] = "closing_zone"
+            continue
+        stable[i] = names
+    return stable, [records[i] for i in sorted(records)]
+
+
 def species_names(labels, question):
     names = set()
     for label in labels:
@@ -540,8 +578,17 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
                     for n in names
                     if n not in {"canada goose", "canada geese", "great blue heron"}
                 ]
+        # Before discarding a spike, look at the neighboring seconds once.
+        clean = {i: n for i, n in observations.items() if not enumeration(n)}
+        spikes = [i for i, n in clean.items()
+                  if (near := [len(clean[j]) for j in clean if j != i and abs(j - i) <= window])
+                  and len(n) > max(near) + 1][:3]
+        extra = sorted({j for i in spikes for j in (i - 2, i - 1, i + 1, i + 2)
+                        if 0 <= j < len(data)} - set(observations))
+        for i in extra:
+            await inspect(i)
         raw = {i: list(names) for i, names in observations.items()}
-        stable = stable_species(observations, window)
+        stable, review = review_peaks(observations, window, len(data))
         if not stable:
             raise ValueError("No frame has consistent species observations")
         successful = sorted(stable)
@@ -551,6 +598,8 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
             "action": "sample_video",
             "window": window,
             "rejected_frames": sorted(set(raw) - set(stable)),
+            "review": [r for r in review if "excluded" in r or "confirmed_by" in r][:20],
+            "neighbors": extra,
             "raw_counts": [len(raw[i]) for i in sorted(raw)],
             "frames": successful,
             "requested": indices + fine,

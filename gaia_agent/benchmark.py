@@ -275,6 +275,10 @@ async def execute(root):
                     None,
                 )
                 row.update(status="partial" if issue else "ok", answer=answer)
+                draft = next((e for e in reversed(trace) if e["action"] == "draft"), None)
+                if draft:
+                    # Unverified drafts stay apart from solutions.
+                    row["draft"] = draft.get("answer", "")
                 if issue:
                     row.update({field: issue.get(field) for field in failure()})
             except Exception as exc:
@@ -374,6 +378,62 @@ def evaluate(root, gold=None):
         encoding="utf8",
     )
     return m
+
+
+def report(root, baseline=None, gold=None):
+    """Per-task report: status, answer change, time, calls, tokens, tool errors, repeats.
+
+    With an authorized gold file, answers are compared by local exact match only. That
+    is not the official scorer. Without gold, correctness stays unknown.
+    """
+    latest = {r["task_id"]: r for r in records(root)}
+    if not latest:
+        raise ValueError("Empty run")
+    before = {r["task_id"]: r for r in records(baseline)} if baseline else {}
+    refs = load(gold) if gold else {}
+    rows = []
+    summary = Counter()
+    for k, r in latest.items():
+        c = r.get("counts", {})
+        row = dict(
+            task_id=k, status=r["status"], answer=r.get("answer", ""), draft=r.get("draft", ""),
+            seconds=round(r.get("seconds", 0), 1), model_calls=c.get("usage", 0),
+            tokens=c.get("prompt", 0) + c.get("completion", 0), tool_errors=c.get("failed_tools", 0),
+            repeats=c.get("duplicate", 0) + c.get("repeat_rejection", 0),
+            code_rejections=c.get("verify_override", 0),
+        )
+        if k in before:
+            row["previous_answer"] = before[k].get("answer", "")
+            row["answer_changed"] = row["previous_answer"].strip() != row["answer"].strip()
+        released = r["status"] == "ok" and row["answer"].strip() != ""
+        if k in refs:
+            ref = str(refs[k]).strip()
+            if released:
+                row["grade"] = "correct_release" if row["answer"].strip() == ref else "false_release"
+            elif row["draft"].strip() == ref:
+                row["grade"] = "rejected_correct"
+            else:
+                row["grade"] = "empty_or_wrong_draft" if not row["answer"].strip() else "partial_answer"
+        else:
+            row["grade"] = "unknown"
+        summary[row["grade"]] += 1
+        summary["released"] += released
+        summary["empty"] += not row["answer"].strip()
+        rows.append(row)
+    graded = summary["correct_release"] + summary["false_release"]
+    result = dict(
+        scoring="local-exact-match" if refs else "none (no authorized reference)",
+        tasks=len(rows), released=summary["released"], empty_answers=summary["empty"],
+        correct_releases=summary["correct_release"] if refs else None,
+        false_releases=summary["false_release"] if refs else None,
+        rejected_correct=summary["rejected_correct"] if refs else None,
+        precision=summary["correct_release"] / graded if refs and graded else None,
+        seconds=round(sum(r["seconds"] for r in rows), 1),
+        model_calls=sum(r["model_calls"] for r in rows), tokens=sum(r["tokens"] for r in rows),
+        rows=rows,
+    )
+    save(root / "report.json", result)
+    return result
 
 
 def diagnose(root):

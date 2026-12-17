@@ -333,9 +333,10 @@ async def test_compose_all_facts_and_partial_status(tmp_path, monkeypatch):
     row = benchmark.records(tmp_path)[0]
     assert (row["status"], row["answer"], row["counts"]["compose"]) == (
         "partial",
-        "Evidence",
+        "",
         1,
     )
+    assert row["draft"] == "Evidence"
 
 
 def test_opposite_pair_requires_unambiguous_request():

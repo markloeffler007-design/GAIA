@@ -20,7 +20,29 @@ Erledigt sind die Bestandsaufnahme, die Integration der ZIP-Adapter, ein zustand
 
 - Lauf course5b: alle 5 ohne Fehler, aber zwei falsch. Vogelvideo „10“ (richtig 3): Das Bildmodell zählte ganze Pinguinfamilien auf und las Vorschaubilder am Videoende. Aufzählungen (mehr als drei Arten einer Familie) und Sprünge um mehr als eine Art gegenüber allen Nachbarbildern werden jetzt verworfen, Akzente vereinheitlicht. Dinosaurier „ATS“: Der Prüfer schrieb „not about a dinosaur“ und gab trotzdem frei. Zustimmende Urteile mit solchen Einwänden gelten jetzt als Ablehnung, und Prüfer sowie Antwortschritt müssen jede Bedingung der Frage prüfen.
 
-## Prüfung vom 17.12.2026
+## Auswertung von Lauf 4 (17.12.2026)
+
+20 Aufgaben mit `qwen3:8b` (Text) und `qwen2.5vl:3b` (Vision): 11 `ok`, 9 `partial`, davon 6 ohne Antworttext. Mindestens 5 der 11 Freigaben waren fachlich falsch. 233 Modellaufrufe, 572.336 gemeldete Tokens, 1.544 s Aufgabenzeit, davon 883 s für drei Aufgaben. Der exakte Commit des Laufs ist in den Protokollen nicht belegt; Referenz der Analyse ist `73b2189`.
+
+Ursachen der falschen Freigaben und Korrekturen (generisch, ohne Aufgaben-IDs oder Eigennamen):
+
+- Nominierung: Der Prüfer akzeptierte die Person, die einen Eintrag *beförderte*, als nominierende Person, aus einem Abschnitt ohne Bezug zum Thema. Jetzt muss die Rolle im selben Eintrag an die Antwort gebunden sein und der Eintrag das Thema betreffen.
+- Beruf: Der Name stammte aus den Seitenmetadaten. Die entscheidende Berufsbezeichnung stand bei Zeichen 3.309 und fiel durch die Kürzung auf 1.350 Zeichen je Fakt weg. Jetzt verbindet ein Satz im Fließtext Person und Beruf (mit Synonymen), und die Belegfenster behalten späte Passagen.
+- Zwei Serien: Ausgegeben wurde der Schauspieler (Zwischenschritt) statt seiner Rolle in der Zielserie. Jetzt widerspricht eine Antwort, die zum Namen des Zwischenschritts gehört.
+- Sportstatistik: Die Zahl stammte aus dem Fließtext über einen anderen Spieler. Jetzt wählt Code die führende Zeile der passenden Saisontabelle und liest die Zielspalte derselben Zeile; ohne Tabelle bleibt die Bedingung offen.
+- Historischer Staat: Gewählt wurde eine Zeile mit einem bestehenden Staat. Jetzt prüft Code Zeitraum und damaligen Status; bei genau einer Zeile wird die Antwort abgeleitet.
+
+Weitere Korrekturen: abgelehnte Kandidaten mit Belegversion, `partial` mit leerem Antwortfeld und getrenntem Entwurf, Fragelisten als erlaubte Eingabemenge mit Entscheidung je Element, Werkzeugname im JSON-Feld (Audio), ungefiltertes Starttranskript, Excel-Profil und `sheet_total`, begrenzte Python-Ausführung, Verknüpfungstabellen, Rangfolgen mit Gleichstand und Code, „St.“ nur als Ortsname, Links mit Linktext, Bestätigung kurzer Spitzen im Video. Details in ARCHITECTURE.md und TOOLS.md.
+
+Offline-Nachprüfung mit den Belegen aus Lauf 4 (nur lokal, nicht im Repository): Alle fünf falschen Freigaben werden jetzt im Code abgelehnt (`contradicted` bzw. `open`), eine davon wird stattdessen aus der Tabelle korrekt abgeleitet. Die übrigen Freigaben (Albenzählung, Rückwärtstext, Transkriptdialog, Register) behalten ihren Status. Die Verknüpfungstabelle der Kommutativitätsfrage liefert zwei Elemente statt aller fünf.
+
+## Prüfung vom 17.12.2026 (nach Lauf 4)
+
+Unter Python 3.12.3 bestanden 356 Tests (zuvor 306). Neu sind `tests/test_false_approvals.py` (fünf Muster mit positiver Gegenprobe, wörtlich vorkommender falscher Antwort, stets zustimmendem Modellprüfer, fehlendem zweitem Beleg und wiederholter Ablehnung) und `tests/test_tool_paths.py` (Belegfenster, Listen, Rangfolgen, Excel, Audio, Python, Video, Bericht). Simulierte Modellantworten belegen nur die Prüflogik, keine Verbesserung des Modells. `doctor` meldete 21 Werkzeuge und keinen erreichbaren Ollama-Dienst, `test-tools` bestand, `test-tools --web` war in der Cloud-Umgebung durch die Netzwerkrichtlinie blockiert.
+
+Offen: Wiederholung der 20 Aufgaben mit neuer Run-ID und echter lokaler Inferenz, isolierter Vergleich der neuen Planer- und Prüferanweisungen gegen die alten, Test unbekannter Varianten mit echtem Modell, Whisper-Transkription (Ausschluss irrelevanter Rezeptteile hängt vom Modell ab), Videospitzen mit echten Bildern und Windows-Prüfung.
+
+## Prüfung vom 17.12.2026 (vor Lauf 4)
 
 Unter Python 3.12.16 bestanden 278 Tests, ausgehend von 245. Der synthetische Test in `tests/test_historical_roster.py` führt Suche, Revisionsabruf, Tabellenfilter und Prüfung über FastMCP und LangGraph aus. Simulierte Modell- und HTTP-Antworten belegen die Auswahl der älteren Revision und die Ablehnung eines unbelegten Stands. `doctor` meldete 20 Werkzeuge und keinen erreichbaren Ollama-Dienst. `test-tools` prüfte Rechner und Datumsdifferenz. Ein Live-Lauf mit Qwen und die Prüfung unter Windows stehen aus.
 
