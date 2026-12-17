@@ -162,10 +162,15 @@ def test_planner_answer_beside_new_tool_is_dropped():
 def test_planner_answer_beside_repeated_tool_is_kept():
     invalid = core.Decision.model_validate(benchmark.load(FIX / "planner.json")[0])
     key = core.state_key("open_source", json.loads(invalid.arguments_json))
+    facts = [dict(id=3, source="open_source", text="Studio albums: 1")]
     settled = core.settle_decision(
-        invalid.model_copy(update={"citations": []}), {key: 3}, [], []
+        invalid.model_copy(update={"citations": []}), {key: 3}, facts, [], "How many?"
     )
     assert settled.tool == "" and settled.answer == "1" and settled.citations == [3]
+    # An answer the evidence does not contain is dropped and the read continues.
+    wrong = invalid.model_copy(update={"answer": "20", "citations": []})
+    kept = core.settle_decision(wrong, {key: 3}, facts, [], "How many?")
+    assert kept.tool == "open_source" and kept.answer == ""
 
 
 def test_planner_tool_names_in_plan_are_dropped():
@@ -437,3 +442,61 @@ async def test_table_in_question_is_citable_evidence():
     trace = []
     assert await core.solve(q, trace, llm=model) == "a, b"
     assert any(e["action"] == "question_evidence" for e in trace)
+
+
+MERCEDES_PAGE = (
+    "Intro text about the singer.\n" * 120
+    + "## Discography\nShe recorded forty albums.\n### Studio albums\n"
+    "| Year | Album details |\n| --- | --- |\n"
+    "| 1999 | Misa Criolla Label: Mercury |\n| 2005 | Corazón Libre Label: Edge |\n"
+    "| 2009 | Cantora 1 (w/various artists) Label: RCA |\n"
+    "| 2009 | Cantora 2 (w/various artists) Label: RCA |\n"
+    "| 2011 | Censurada Label: Philips |\n### Live albums\n"
+    "| Year | Album details |\n| --- | --- |\n| 2002 | Acústico En Vivo Label: Sony |\n"
+    + "## References\n" + "Reference line.\n" * 200
+)
+
+
+def test_count_rows_uses_only_matching_section():
+    q = "How many studio albums were published between 2000 and 2009 (included)?"
+    result = core.count_rows(q, MERCEDES_PAGE, True)
+    assert result["count"] == 3 and result["heading"] == "Studio albums"
+    assert [y for y, _ in result["rows"]] == ["2005", "2009", "2009"]
+    assert core.count_rows("Which studio albums?", MERCEDES_PAGE, True) is None
+    cut = MERCEDES_PAGE[: MERCEDES_PAGE.index("| 2011")]
+    # The section may continue beyond an unread offset. Do not count it.
+    assert core.count_rows(q, cut, False) is None
+
+
+@pytest.mark.asyncio
+async def test_album_count_is_deterministic_over_paged_reads(monkeypatch):
+    monkeypatch.setenv("GAIA_FACT_CHARS", "1500")
+
+    async def read(url, entry):
+        entry.update(revision_timestamp="2022-12-09T22:29:41Z", permalink=url)
+        return MERCEDES_PAGE
+
+    monkeypatch.setattr(tools, "read_text", read)
+    q = (
+        "How many studio albums were published by Mercedes Sosa between 2000 and "
+        "2009 (included)? You can use the latest 2022 version of english wikipedia."
+    )
+
+    async def model(model, prompt, data, schema):
+        if schema is core.Verdict:
+            assert data["answer"] == "3"
+            return schema(supported=True, complete=True, feedback="")
+        assert schema is core.Decision, "the count must not be guessed by the model"
+        # Keep requesting the same page. Offsets are continued automatically.
+        return core.Decision(
+            plan=["Read the studio album table"], missing=["Studio albums"],
+            tool="wiki_revision",
+            arguments_json=json.dumps(
+                {"title": "Mercedes Sosa", "date": "2022-12-31", "language": "en"}
+            ),
+            answer="20", citations=[],
+        )
+
+    trace = []
+    assert await core.solve(q, trace, llm=model) == "3"
+    assert any(e.get("method") == "row_count" for e in trace)
