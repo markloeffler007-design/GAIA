@@ -29,6 +29,25 @@ def model_warnings(roles, think=False):
     return warnings
 
 
+async def check_ollama(client, status):
+    tags = (await client.get("/api/tags")).raise_for_status().json()
+    status["installed"] = [m["name"] for m in tags["models"]]
+    status["ollama"] = "available"
+    model = status["roles"]["vision"]
+    status["vision"] = False
+    if model not in status["installed"]:
+        return
+    try:
+        response = await client.post("/api/show", json={"model": model}, timeout=15)
+        capabilities = response.raise_for_status().json()["capabilities"]
+        if not isinstance(capabilities, list):
+            raise ValueError("Invalid capabilities")
+        status["vision"] = "vision" in capabilities
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+        status["vision"] = None
+        status["vision_error"] = f"{type(exc).__name__}: {exc}"
+
+
 async def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -115,19 +134,10 @@ async def main():
         async with httpx.AsyncClient(
             trust_env=False, timeout=4, base_url="http://127.0.0.1:11434"
         ) as client:
-            status["installed"] = [
-                m["name"]
-                for m in (await client.get("/api/tags"))
-                .raise_for_status()
-                .json()["models"]
-            ]
-            status["vision"] = False
-            if models()["vision"] in status["installed"]:
-                status["vision"] = "vision" in (
-                    await client.post("/api/show", json={"model": models()["vision"]})
-                ).json().get("capabilities", [])
-    except (httpx.HTTPError, ValueError, KeyError):
+            await check_ollama(client, status)
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
         status["ollama"] = "unavailable"
+        status["ollama_error"] = f"{type(exc).__name__}: {exc}"
     if a.cmd == "doctor":
         data = Path(os.getenv("GAIA_DATA", "gaia-files"))
         status.update(

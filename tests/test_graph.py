@@ -123,7 +123,7 @@ async def test_context_limit(monkeypatch):
         )
 
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
-    monkeypatch.setattr(agent, "NUM_CTX", 500)
+    monkeypatch.setenv("GAIA_NUM_CTX", "500")
     numbers = {f"v{i}": {"value": "1" * 30} for i in range(40)}
     hits = [dict(HIT, excerpt="a" * 480)]
     data = {"zahlen": numbers, "treffer": hits}
@@ -141,3 +141,24 @@ async def test_context_limit(monkeypatch):
     with pytest.raises(ValueError, match="Kontextbudget"):
         await agent.generate("local", "Test", {"frage": "x" * 2000}, Verdict)
     assert len(captured) == 2
+
+
+@pytest.mark.parametrize("code", [200, 500, 408])
+async def test_vision_probe_is_independent(code):
+    import httpx
+    from gaia_agent.__main__ import check_ollama
+
+    def reply(request):
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "local"}]})
+        assert request.url.path == "/api/show"
+        if code == 408:
+            raise httpx.ReadTimeout("slow")
+        return httpx.Response(code, json={"capabilities": ["vision"]})
+
+    status = {"roles": {"vision": "local"}}
+    async with httpx.AsyncClient(base_url="http://localhost", transport=httpx.MockTransport(reply)) as client:
+        await check_ollama(client, status)
+    assert status["ollama"] == "available"
+    assert status["vision"] is (True if code == 200 else None)
+    assert ("vision_error" in status) == (code != 200)
