@@ -79,20 +79,14 @@ async def attachment_response(http, task_id, name):
         "https://huggingface.co/datasets/gaia-benchmark/GAIA/resolve/main/2023/validation/"
         + name
     )
-    hosts = {
-        "huggingface.co",
-        "cas-bridge.xethub.hf.co",
-        "us.aws.cdn.hf.co",
-        "eu.aws.cdn.hf.co",
-        "cdn-lfs.hf.co",
-        "cdn-lfs.huggingface.co",
-        "cdn-lfs-us-1.hf.co",
-        "cdn-lfs-eu-1.hf.co",
-    }
+    def hugging_face_host(host):
+        # Storage and CDN hosts change. Accept only Hugging Face owned domains.
+        return host == "huggingface.co" or host.endswith((".hf.co", ".huggingface.co"))
+
     for _ in range(5):
         if (
             url.scheme != "https"
-            or url.host not in hosts
+            or not hugging_face_host(url.host)
             or url.userinfo
             or url.port not in (None, 443)
         ):

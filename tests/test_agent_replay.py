@@ -146,17 +146,23 @@ async def test_species_uses_local_frames_and_verifier(monkeypatch, tmp_path):
 async def test_video_download_requires_opt_in(monkeypatch, tmp_path):
     monkeypatch.setenv("GAIA_DATA", str(tmp_path))
     monkeypatch.delenv("GAIA_VIDEO_DOWNLOAD", raising=False)
+
+    async def offline(*args, **kwargs):
+        raise RuntimeError("offline")
+
     trace = []
-    assert (
+    # A missing video no longer ends the task. The planner continues with other sources.
+    with pytest.raises(RuntimeError, match="offline"):
         await solve(
             "Maximum number of species simultaneously in https://www.youtube.com/watch?v=abcdefghijk",
             trace,
+            llm=offline,
         )
-        == ""
-    )
-    assert trace[-2]["action"] == "video_error"
-    assert trace[-1]["reason"] == "video_error"
-    assert trace[-1]["traceback"]
+    actions = [e["action"] for e in trace]
+    error = actions.index("video_error")
+    assert actions[error + 1] == "video_fallback"
+    assert trace[error]["traceback"]
+    assert not any(e["action"] == "partial" for e in trace)
 
 
 @pytest.mark.asyncio

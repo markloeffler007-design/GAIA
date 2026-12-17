@@ -178,10 +178,13 @@ async def ddgs_hits(query):
     from ddgs import DDGS
 
     def request():
-        return list(DDGS().text(query, region=search_region(), max_results=4))
+        return list(
+            DDGS().text(query, region=search_region(), max_results=4)
+        )
 
-    await wait_for_duck()
-    return json_hits(await asyncio.wait_for(asyncio.to_thread(request), timeout=12))
+    return json_hits(
+        await asyncio.wait_for(asyncio.to_thread(request), SLOW_PROVIDERS["DDGS"])
+    )
 
 
 async def searx_hits(http, query, base):
@@ -451,6 +454,34 @@ def error_reason(exc):
 
 SEARCH_SECONDS = 15
 PROVIDER_SECONDS = 4
+# DDGS queries several engines in turn and needs more time than one HTML request.
+SLOW_PROVIDERS = {"DDGS": 9}
+# A provider that blocks bots (HTTP 202/403/429) or times out is skipped for a while,
+# so later searches spend their deadline on working sources.
+_cooldown = {}
+
+
+def cooldown_seconds():
+    try:
+        return max(0.0, float(os.getenv("GAIA_PROVIDER_COOLDOWN", "300")))
+    except ValueError:
+        return 300.0
+
+
+def blocking_failure(reason):
+    return reason == "Timeout" or reason in {"HTTP 202", "HTTP 403", "HTTP 429"}
+
+
+def cooling(name):
+    with _cache_lock:
+        until = _cooldown.get(name, 0.0)
+    return until > time.monotonic()
+
+
+def cool(name, reason):
+    if blocking_failure(reason) and cooldown_seconds():
+        with _cache_lock:
+            _cooldown[name] = time.monotonic() + cooldown_seconds()
 
 
 @mcp.tool
@@ -485,9 +516,15 @@ async def web_search(query: str) -> dict:
                 if attempt:
                     await asyncio.sleep(0.5)
                 for name, request in providers(http, query):
+                    if cooling(name):
+                        request.close()
+                        errors.setdefault(name, "pausiert nach Sperre oder Timeout")
+                        continue
                     tried.append(name)
                     try:
-                        hits = await asyncio.wait_for(request, PROVIDER_SECONDS)
+                        hits = await asyncio.wait_for(
+                            request, SLOW_PROVIDERS.get(name, PROVIDER_SECONDS)
+                        )
                         if not hits:
                             raise ValueError("keine Treffer")
                     except ImportError as exc:
@@ -498,6 +535,7 @@ async def web_search(query: str) -> dict:
                         continue
                     except Exception as exc:  # noqa: BLE001 - isolate optional provider failures
                         errors[name] = error_reason(exc)
+                        cool(name, errors[name])
                         if merged:
                             break
                         continue

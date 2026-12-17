@@ -33,8 +33,13 @@ Eine erfolgreiche Suche belegt die Erreichbarkeit zum Testzeitpunkt. Für weiter
 Jede Suchanfrage hat insgesamt 15 Sekunden für Anbieter und ergänzende Seitenauszüge.
 Je Anbieter stehen maximal vier Sekunden zur Verfügung. Nur wenn alle verfügbaren Anbieter
 ohne Fehler leere Listen liefern, folgt innerhalb des Zeitlimits ein zweiter Durchgang.
+DDGS (Paket `ddgs`, jetzt in requirements.txt) fragt mehrere Suchmaschinen ab und erhält neun Sekunden.
+Antwortet ein Anbieter mit HTTP 202, 403, 429 oder Timeout, wird er für 300 Sekunden übersprungen.
+Die Fehlermeldung nennt ihn dann als „pausiert“. `$env:GAIA_PROVIDER_COOLDOWN = "0"` schaltet die Pause ab.
 
 ## Kursanhänge und Diagnose
+
+Für Datensatz-Downloads sind Weiterleitungen nur per HTTPS auf huggingface.co und Subdomains von hf.co oder huggingface.co erlaubt. Das Token erhält weiterhin nur huggingface.co.
 
 Fehlt ein erforderlicher Anhang, protokolliert der Runner `attachment_error` und geht ohne Modellaufruf oder Websuche zur nächsten Aufgabe über. Nach der Korrektur lässt sich der Lauf mit `resume` fortsetzen.
 

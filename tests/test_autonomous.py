@@ -19,16 +19,12 @@ async def test_recovery():
         answer="",
         citations=[],
     )
-    draft = Decision(
-        plan=[], missing=[], tool="", arguments_json="{}", answer="391", citations=[1]
-    )
     replies = iter(
         [
             httpx.ReadTimeout("timeout"),
             call,
             call,
-            draft.model_copy(update={"citations": [2]}),
-            draft,
+            ShortAnswer(answer="391"),
             Verdict(supported=True, complete=True, feedback=""),
         ]
     )
@@ -43,8 +39,9 @@ async def test_recovery():
 
     trace = []
     assert await solve("Multiply 17 by 23", trace, llm=fake) == "391"
-    assert sum(e["action"] == "replan" for e in trace) == 2
-    assert any(e.get("duplicate") for e in trace)
+    # The repeated call reuses its stored result instead of being blocked.
+    assert any(e["action"] == "reuse_evidence" for e in trace)
+    assert not any(e.get("duplicate") for e in trace)
     assert json.loads(json.dumps(trace)) == trace
 
 
@@ -301,3 +298,14 @@ async def test_repeated_search_opens_distinct_results_before_verification():
     assert trace[-1]["action"] == "partial"
     assert calls == ["web_search", "open_source", "open_source"]
     assert any(e["action"] == "verify" for e in trace)
+
+
+def test_caption_search_spans_segments_and_keeps_reply():
+    rows = [
+        dict(start=i, end=i + 1, text=t)
+        for i, t in enumerate(["It is warm.", "Isn't that", "hot?", "Extremely.", "Next"])
+    ]
+    found = tools.select(rows, "Isn't that hot?", 0, 25)
+    assert found["total"] == 1
+    assert found["hits"][0]["text"] == "Isn't that"
+    assert found["hits"][0]["following"].startswith("hot? Extremely.")

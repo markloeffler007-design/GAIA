@@ -134,6 +134,15 @@ def opposite_pair(question):
     return "", ""
 
 
+def embedded_data(q):
+    """Recognize questions that carry their own table, code or data listing."""
+    return bool(
+        re.search(r"^\s*\|.*\|\s*$\n^\s*\|[\s:|-]+\|\s*$", q, re.M)
+        or "```" in q
+        or len(re.findall(r"^\s*\|.*\|\s*$", q, re.M)) >= 3
+    )
+
+
 def mode_for(q, name):
     if len(q) > 400 or q.count("?") > 2:
         return "deep"
@@ -352,6 +361,7 @@ async def graph(client, q, name, limit, trace, llm):
                 continue
         if len(identifiers) == 1:
             identifier = identifiers.pop()
+            sample = None
             try:
                 sample = await specialists.sample_species(
                     q,
@@ -370,39 +380,44 @@ async def graph(client, q, name, limit, trace, llm):
                         **failure(exc),
                     }
                 )
+                # Without frames, continue with transcripts and web sources.
                 trace.append(
-                    dict(action="partial", reason="video_error", **failure(exc))
+                    dict(
+                        action="video_fallback",
+                        hint="Place VIDEO_ID.mp4 in GAIA_DATA or set GAIA_VIDEO_DOWNLOAD=1",
+                    )
                 )
-                return ""
-            observed = max(sample["counts"])
-            peak = sample["counts"].index(observed)
-            coverage = {
-                "sample_count": len(sample["frames"]),
-                "sampled_frames": sample["frames"],
-                "available_at_1fps": sample["available_frames"],
-                "peak_frame": sample["frames"][peak],
-                "species": sample["species"][peak],
-                "counts": sample["counts"],
-            }
-            verdict = await infer(
-                "verifier",
-                "Check the requested species count against the observations. They are samples at most once per second in the first five minutes. Reject ambiguous labels, inadequate coverage or unsupported claims. A sample maximum is a lower bound, not proof of an exact total.",
-                {"question": q, "observations": coverage, "answer": observed},
-                Verdict,
-            )
-            trace.append(
-                {"action": "verify", "video": identifier, **verdict.model_dump()}
-            )
-            if verdict.supported and verdict.complete and observed > 0:
-                return str(observed)
-            trace.append(
-                dict(
-                    action="partial",
-                    reason="video_coverage",
-                    **failure(NoProgressError("Unverified video maximum")),
+                sample = None
+            if sample:
+                observed = max(sample["counts"])
+                peak = sample["counts"].index(observed)
+                coverage = {
+                    "sample_count": len(sample["frames"]),
+                    "sampled_frames": sample["frames"],
+                    "available_at_1fps": sample["available_frames"],
+                    "peak_frame": sample["frames"][peak],
+                    "species": sample["species"][peak],
+                    "counts": sample["counts"],
+                }
+                verdict = await infer(
+                    "verifier",
+                    "Check the requested species count against the observations. They are samples at most once per second in the first five minutes. Reject ambiguous labels, inadequate coverage or unsupported claims. A sample maximum is a lower bound, not proof of an exact total.",
+                    {"question": q, "observations": coverage, "answer": observed},
+                    Verdict,
                 )
-            )
-            return str(observed) if observed else ""
+                trace.append(
+                    {"action": "verify", "video": identifier, **verdict.model_dump()}
+                )
+                if verdict.supported and verdict.complete and observed > 0:
+                    return str(observed)
+                trace.append(
+                    dict(
+                        action="partial",
+                        reason="video_coverage",
+                        **failure(NoProgressError("Unverified video maximum")),
+                    )
+                )
+                return str(observed) if observed else ""
 
     if not name and is_pitchers(q):
         # Prefer the official annual registry. A player's current number is not evidence.
@@ -507,6 +522,10 @@ async def graph(client, q, name, limit, trace, llm):
                 except (ToolError, ValueError, httpx.HTTPError, OSError) as exc:
                     trace.append(dict(action="roster_error", url=url, **failure(exc)))
 
+    if not name and not decoded and embedded_data(q):
+        # Tables or code in the question are primary evidence that can be cited.
+        initial.append({"id": len(initial) + 1, "source": "question", "text": q[:8000]})
+        trace.append(dict(action="question_evidence", id=initial[-1]["id"]))
     nodes, route, stop_reason, finish_draft = graph_nodes(
         client, q, name, limit, trace, tools, images, decoded, infer
     )
@@ -582,6 +601,50 @@ def state_key(tool, args):
     return ":".join(action_key(tool, args))
 
 
+def sanitize_plan(d, tools, q):
+    """Drop plan lines that only name tools or fields instead of rejecting the plan."""
+    reserved = set(tools) | set(type(d).model_fields) | {
+        "query", "url", "offset", "find", "section", "tables_only", "focus",
+        "name", "expression",
+    }
+
+    def factual(line):
+        words = re.findall(r"\w+", line.casefold())
+        return bool(line.strip()) and not all(w in reserved for w in words)
+
+    plan = [line for line in d.plan if factual(line)]
+    missing = [line for line in d.missing if factual(line)]
+    if plan == d.plan and missing == d.missing:
+        return d
+    if not plan:
+        plan = [" ".join(q.split())[:200]]
+    return d.model_copy(update={"plan": plan, "missing": missing})
+
+
+def settle_decision(d, seen, facts, trace):
+    """Resolve a tool call that also carries an answer.
+
+    A repeated action cannot add evidence, so its answer is kept and the action
+    is dropped. Otherwise the new action runs first and the answer is discarded.
+    """
+    if not (d.tool and d.answer):
+        return d
+    try:
+        args = json.loads(d.arguments_json)
+        key = state_key(d.tool, args) if isinstance(args, dict) else None
+    except (ValueError, TypeError, AttributeError, KeyError):
+        key = None
+    if key is not None and key in seen:
+        ref = seen[key]
+        citations = d.citations or ([ref] if ref else [f["id"] for f in facts])
+        trace.append(dict(action="settle_decision", kept="answer", fact_id=ref))
+        return d.model_copy(
+            update={"tool": "", "arguments_json": "", "citations": citations}
+        )
+    trace.append(dict(action="settle_decision", kept="tool"))
+    return d.model_copy(update={"answer": ""})
+
+
 def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
     """Build independently callable nodes with per-question services."""
     unavailable = set()
@@ -636,6 +699,26 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
             }
         )
 
+    def repeated_result(d, seen, catalog):
+        """Return the fact ID of an identical earlier call, as act() would key it."""
+        if not d.tool or d.tool not in catalog:
+            return None
+        try:
+            args = json.loads(d.arguments_json)
+            if not isinstance(args, dict):
+                return None
+            if cutoff(q) and d.tool in {"wiki_revision", "table_find"}:
+                args["date"] = cutoff(q)
+            if (
+                cutoff(q)
+                and d.tool == "open_source"
+                and "as_of" in catalog[d.tool].get("properties", {})
+            ):
+                args["as_of"] = cutoff(q)
+            return seen.get(state_key(d.tool, args))
+        except (ValueError, TypeError, AttributeError, KeyError):
+            return None
+
     async def plan(s):
         seen, leads = s["seen"], s["leads"]
         automatic_reads = dict(s["automatic_reads"])
@@ -661,9 +744,13 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
             "numbers, parentheses and + - * / only. For reversed input answer the decoded question. "
             "NEVER repeat blocked_actions. Reuse their fact IDs. Switch query, language or source, "
             "or use open_source with find, section, tables_only, next_offset as offset. "
-            "Use section='Studio albums' or 'Discography' for album counts. "
-            "Use historical rosters at as_of. Verify number, both adjacent roles and surnames."
+            "Use section only with a heading listed in an earlier fact's sections or headings. "
+            "Answer from the question itself when it contains all required data."
         )
+        if re.search(r"\balbums?\b", q, re.I):
+            prompt += " Use section='Studio albums' or 'Discography' for album counts."
+        if adjacent_subject(q):
+            prompt += " Use historical rosters at as_of. Verify number, both adjacent roles and surnames."
         if cutoff(q):
             prompt += " Cite a historical revision or archived snapshot at or before as_of. Never cite a current page for a dated question."
         if s.get("stalls"):
@@ -676,7 +763,12 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
         )
         for attempt in range(2):
             try:
-                d = await infer(role, prompt, payload, Decision)
+                d = settle_decision(
+                    sanitize_plan(await infer(role, prompt, payload, Decision), tools, q),
+                    seen,
+                    s["facts"],
+                    trace,
+                )
                 if d.tool:
                     repaired = repair_arguments(d.arguments_json)
                     if repaired != d.arguments_json:
@@ -812,6 +904,21 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
                             }
                         )
         trace.append(dict(action="plan", **d.model_dump()))
+        ref = repeated_result(d, seen, catalog)
+        primary = [f for f in s["facts"] if f["source"] != "web_search"]
+        if ref and primary and f"reuse:{ref}" not in automatic_reads:
+            # The same call cannot add evidence. Answer once from what it returned.
+            automatic_reads[f"reuse:{ref}"] = 1
+            trace.append(dict(action="reuse_evidence", fact_id=ref,
+                              citations=[f["id"] for f in primary]))
+            d = await finish_draft(d, primary)
+            if not d.answer.strip():
+                return dict(
+                    order=[], decision=d, steps=s["steps"] + 1, invalid=True,
+                    stalls=s["stalls"] + 1, automatic_reads=automatic_reads,
+                    feedback=f"Fact {ref} does not answer the question. "
+                    "Use a different source, query or section.",
+                )
         if decoded and d.tool == "calculate" and (word := opposite_pair(q)[1]):
             # A directional word is already grounded in the decoded evidence.
             d = d.model_copy(update={
@@ -1077,6 +1184,11 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer):
             }
         except Exception as exc:
             detail = str(exc)[:500] or type(exc).__name__
+            if d.tool == "calculate" and not isinstance(exc, DuplicateActionError):
+                detail += (
+                    " calculate only evaluates numeric arithmetic. For symbols, "
+                    "letters or tables reason over the cited facts and answer directly."
+                )
             event.update(error=type(exc).__name__, detail=detail, **failure(exc))
             return {**memory, "stalls": s["stalls"] + 1, "feedback": detail}
         finally:

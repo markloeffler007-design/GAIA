@@ -196,7 +196,7 @@ Bei erkannten geschlossenen Listen darf das Modell nur Positionen der Eingabelis
 
 ### Video
 
-Für unterstützte YouTube-Fragen liest der Agent zuerst gaia-files/VIDEO_ID.mp4. Andernfalls versucht er über yt-dlp eine temporäre Kopie zu laden. Nur für Videos nutzen, für die das erlaubt ist. Mit $env:GAIA_VIDEO_DOWNLOAD = "0" lässt sich der Download deaktivieren. Bei gesperrten Abrufen kann eine eigene lokale MP4 verwendet werden. Die Dialogprüfung gleicht die gesprochene Antwort mit der vorangehenden Frage im Transkript ab. Falls die Dialoganalyse scheitert, bleibt die Textrecherche verfügbar.
+Für unterstützte YouTube-Fragen liest der Agent zuerst gaia-files/VIDEO_ID.mp4. Mit $env:GAIA_VIDEO_DOWNLOAD = "1" lädt er sonst über yt-dlp eine temporäre Kopie. Nur für Videos nutzen, für die das erlaubt ist. Ohne Video setzt der Agent die Aufgabe mit Untertiteln und Websuche fort. Bei gesperrten Abrufen kann eine eigene lokale MP4 verwendet werden. Die Dialogprüfung gleicht die gesprochene Antwort mit der vorangehenden Frage im Transkript ab. Falls die Dialoganalyse scheitert, bleibt die Textrecherche verfügbar.
 
 Die visuelle Artenzählung analysiert standardmäßig bis zu 24 Stichproben innerhalb der ersten fünf Minuten. Das Maximum der Bilder kann kurze Szenen übersehen. Für mehr Bilder vor dem Start z. B. $env:GAIA_VIDEO_FRAMES = "60" setzen. Obergrenze sind 300 Bilder. Die Auswertung nutzt VISION_MODEL und kann lange dauern.
 

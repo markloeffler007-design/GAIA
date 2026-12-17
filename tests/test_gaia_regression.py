@@ -8,7 +8,7 @@ import pytest
 
 from gaia_agent import benchmark, core, pages, roster, tools
 from gaia_agent.errors import PlannerFormatError
-from gaia_agent.validation import action_key, validate_answer
+from gaia_agent.validation import action_key, validate_answer, validate_plan
 from webagent import server, specialists
 
 FIX = Path(__file__).parent / "fixtures"
@@ -136,6 +136,8 @@ async def test_repeat(monkeypatch):
     async def fake(model, prompt, data, schema):
         if schema is core.ShortAnswer:
             return schema(answer="Category")
+        if schema is core.Verdict:
+            return schema(supported=True, complete=True, feedback="")
         if data["facts"]:
             assert data["blocked_actions"][0]["fact_id"] == 1
         return schema.model_validate(again if data["facts"] else before)
@@ -144,23 +146,34 @@ async def test_repeat(monkeypatch):
     trace = []
     assert await core.solve("Category?", trace, llm=fake) == "Category"
     assert any(e["action"] == "strategy_change" for e in trace)
-    assert any("Reuse fact 1" in e.get("reason", "") for e in trace)
-    assert trace[-1]["action"] == "partial"
+    # A repeated read is answered from the stored fact instead of looping to no_progress.
+    assert any(e["action"] == "reuse_evidence" for e in trace)
+    assert trace[-1]["action"] == "verify"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("index", [0, 1])
-async def test_bad_planner(index):
-    invalid = benchmark.load(FIX / "planner.json")[index]
-    seen = []
+def test_planner_answer_beside_new_tool_is_dropped():
+    invalid = core.Decision.model_validate(benchmark.load(FIX / "planner.json")[0])
+    trace = []
+    settled = core.settle_decision(invalid, {}, [], trace)
+    assert settled.tool == "open_source" and settled.answer == ""
+    assert trace[-1] == {"action": "settle_decision", "kept": "tool"}
 
-    async def model(model, prompt, data, schema):
-        seen.append(data)
-        return schema.model_validate(invalid)
 
-    with pytest.raises(PlannerFormatError):
-        await core.solve("Read example", [], llm=model)
-    assert len(seen) == 2 and seen[1]["correction"]
+def test_planner_answer_beside_repeated_tool_is_kept():
+    invalid = core.Decision.model_validate(benchmark.load(FIX / "planner.json")[0])
+    key = core.state_key("open_source", json.loads(invalid.arguments_json))
+    settled = core.settle_decision(
+        invalid.model_copy(update={"citations": []}), {key: 3}, [], []
+    )
+    assert settled.tool == "" and settled.answer == "1" and settled.citations == [3]
+
+
+def test_planner_tool_names_in_plan_are_dropped():
+    invalid = core.Decision.model_validate(benchmark.load(FIX / "planner.json")[1])
+    tools = {"web_search": None, "open_source": None}
+    clean = core.sanitize_plan(invalid, tools, "Who nominated it?")
+    assert clean.plan == ["Who nominated it?"] and clean.missing == []
+    validate_plan(clean, tools, "Who nominated it?", [])
 
 
 @pytest.mark.asyncio
@@ -402,3 +415,25 @@ async def test_featured_log_without_intro_is_a_lead():
         assert hits[0]["excerpt"] == hits[0]["title"]
         regular = await server.wiki_hits(client, "March 2019", "en")
         assert regular[0]["excerpt"] == "Text"
+
+
+@pytest.mark.asyncio
+async def test_table_in_question_is_citable_evidence():
+    q = (
+        "Given this table defining * on S = {a, b}\n\n|*|a|b|\n|---|---|---|\n"
+        "|a|a|b|\n|b|a|b|\n\nprovide the subset of S involved in counter-examples."
+    )
+
+    async def model(model, prompt, data, schema):
+        if schema is core.Verdict:
+            assert data["evidence"][0]["source"] == "question"
+            return schema(supported=True, complete=True, feedback="")
+        assert data["facts"][0]["source"] == "question"
+        return core.Decision(
+            plan=["Compare a*b with b*a"], missing=[], tool="",
+            arguments_json="", answer="a, b", citations=[1],
+        )
+
+    trace = []
+    assert await core.solve(q, trace, llm=model) == "a, b"
+    assert any(e["action"] == "question_evidence" for e in trace)

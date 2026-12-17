@@ -5,3 +5,4 @@ httpx[socks]==0.29.0
 pydantic==2.14.4
 beautifulsoup4==4.15.0
 regex>=2024.11.6
+ddgs>=9.16,<10

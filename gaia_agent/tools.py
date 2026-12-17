@@ -204,8 +204,38 @@ def select(rows, needle, offset, limit):
     if offset < 0:
         raise ValueError("negative offset")
     n = clip(limit, 1, 30)
-    key = needle.strip().casefold()
-    hits = [r for r in rows if key in r["text"].casefold()]
+
+    def words(text):
+        # Captions drop punctuation and split sentences across segments.
+        return re.findall(r"\w+", text.casefold().replace("\u2019", "").replace("'", ""))
+
+    key = " ".join(words(needle))
+    if not key:
+        hits = list(rows)
+    else:
+        hits = []
+        for i, r in enumerate(rows):
+            # Join with the next segment so a phrase split across captions is found once.
+            here = " ".join(words(r["text"]))
+            joined = " ".join(words(" ".join(x["text"] for x in rows[i : i + 2])))
+            if key in here or (key in joined and key not in " ".join(words(rows[i + 1]["text"]))):
+                hits.append(r)
+        if not hits and len(key.split()) >= 3:
+            wanted = set(key.split())
+            scored = [
+                (len(wanted & set(words(" ".join(x["text"] for x in rows[i : i + 2])))) / len(wanted), i)
+                for i in range(len(rows))
+            ]
+            best = max((score for score, _ in scored), default=0)
+            if best >= 0.6:
+                hits = [rows[i] for score, i in scored if score == best]
+        if hits and all("start" in r for r in rows):
+            # The reply to a quoted line follows it. Keep the next segments as context.
+            position = {id(r): i for i, r in enumerate(rows)}
+            hits = [
+                dict(r, following=" ".join(x["text"] for x in rows[position[id(r)] + 1 : position[id(r)] + 4]))
+                for r in hits
+            ]
     return {
         "total": len(hits),
         "next_offset": offset + n if len(hits) > offset + n else None,
@@ -391,6 +421,14 @@ def board_fen(
     """Convert 8 visual rows top-down, left-right, dots for empty, uppercase white. orientation=white/black at bottom. turn=w/b. Supply castling and en passant explicitly, '-' if excluded."""
     import chess
 
+    def square_row(row):
+        # Accept FEN digits, spaces, dashes and underscores as empty squares.
+        row = re.sub(r"[1-8]", lambda m: "." * int(m[0]), row.strip("/"))
+        return re.sub(r"[ _\-]", ".", row)
+
+    ranks = [square_row(r) for r in ranks]
+    if len(ranks) == 1 and ranks[0].count("/") == 7:
+        ranks = [square_row(r) for r in ranks[0].split("/")]
     if len(ranks) != 8 or any(
         not re.fullmatch(r"[prnbqkPRNBQK.]{8}", s) for s in ranks
     ):
