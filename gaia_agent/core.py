@@ -18,7 +18,7 @@ from webagent import specialists
 from webagent.agent import Schema, generate, usage_log
 from webagent.calculator import verify_result
 from webagent.config import model_name
-from webagent.heuristics import record as record_heuristic, traced
+from webagent.heuristics import enabled as heuristics_enabled, record as record_heuristic, traced
 from webagent.gaia import clean
 from webagent.processing import format_answer
 from webagent.research import fact_chars, passage
@@ -318,6 +318,17 @@ async def graph(client, q, name, limit, trace, llm):
                 }
             )
 
+    if images and heuristics_enabled() and re.search(r"\bchess\b", q, re.I):
+        # Read the diagram with the vision specialist and let the engine choose the move.
+        record_heuristic("chess_image")
+        try:
+            move = await specialists.chess_move(q, images, roles["vision"], trace)
+        except Exception as exc:  # noqa: BLE001 - fall back to the planner
+            trace.append(dict(action="chess_error", error=type(exc).__name__, **failure(exc)))
+        else:
+            trace.append({"action": "verify", "method": "chess_engine", "answer": move,
+                          "supported": True, "complete": True})
+            return move
 
     async def infer(role, prompt, data, schema):
         model = roles["vision" if images else role]
