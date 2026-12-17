@@ -500,3 +500,36 @@ async def test_album_count_is_deterministic_over_paged_reads(monkeypatch):
     trace = []
     assert await core.solve(q, trace, llm=model) == "3"
     assert any(e.get("method") == "row_count" for e in trace)
+
+
+def test_approving_verdict_with_mismatch_is_rejected():
+    doubt = core.Verdict(
+        supported=True, complete=True,
+        feedback="Supported: 'Ike Altgens' was nominated by ATS. However, "
+        "'Ike Altgens' is not about a dinosaur.",
+    )
+    assert not core.accepted(doubt)
+    assert core.accepted(core.Verdict(
+        supported=True, complete=True,
+        feedback="The answer is correct. The opposite of left is right.",
+    ))
+
+
+def test_recited_species_lists_and_spikes_are_ignored():
+    # Frames and labels from a real run where the vision model listed whole families.
+    observed = {
+        89: ["emperor penguin"],
+        94: ["adelie penguin", "albatross", "emperor penguin"],
+        96: ["albatross", "emperor penguin"],
+        99: ["adelie penguin", "chinstrap penguin", "emperor penguin", "gentoo penguin",
+             "kerguelen penguin", "macaroni penguin", "rockhopper penguin"],
+        101: ["adelie penguin", "emperor penguin"],
+        110: ["emperor penguin"],
+        120: ["american crow", "american robin", "eastern bluebird", "eastern towhee"],
+    }
+    stable = specialists.stable_species(observed, 10)
+    assert 99 not in stable and 120 not in stable
+    assert max(len(names) for names in stable.values()) == 3
+    assert specialists.species_names(["Adélie penguin", "adelie penguins"], "") == {
+        "adelie penguin"
+    }
