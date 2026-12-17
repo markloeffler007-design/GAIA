@@ -136,33 +136,85 @@ class Output(TypedDict):
 
 usage_log = ContextVar("usage_log", default=None)
 NUM_CTX = 8192
+CJK = re.compile(r"[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef\U00020000-\U000323af]")
 
 
-def prompt_content(prompt, data):
-    # values() returns variables in relevance order. Preserve IDs and graph state.
+def context_size():
+    return int(os.getenv("GAIA_NUM_CTX", NUM_CTX))
+
+
+def tokens(text):
+    cjk = len(CJK.findall(text))
+    return (len(text) - cjk) / 3.5 + cjk / 1.5
+
+
+def prompt_content(prompt, data, num_ctx=None):
     payload = dict(data)
-    budget = int(NUM_CTX * 0.8 * 3.5) - len(prompt)
-    content = json.dumps(payload, ensure_ascii=False)
-    if len(content) <= budget:
+    trace = usage_log.get()
+    last = next((e["action"] for e in reversed(trace or [])
+                 if e["action"] in {"usage", "context_overflow"}), "")
+    ratio = 0.65 if last == "context_overflow" else 0.8
+    budget = (num_ctx or context_size()) * ratio - tokens(prompt)
+
+    def encode():
+        return json.dumps(payload, ensure_ascii=False)
+
+    content = encode()
+    before = tokens(content)
+    if before <= budget:
         return content
+
+    for key in ("facts", "evidence"):
+        if not payload.get(key):
+            continue
+        facts = payload[key] = list(payload[key])
+        for i, fact in enumerate(facts[:-1]):
+            if tokens(content) <= budget:
+                break
+            facts[i] = {k: fact[k] for k in ("id", "source", "arguments", "revision_timestamp",
+                                             "snapshot_date") if k in fact}
+            facts[i]["text"] = fact.get("text", "")[:300]
+            content = encode()
+    if tokens(content) > budget and payload.get("tools"):
+        payload["tools"] = {
+            name: {"description": spec.get("description", "")[:100],
+                   "required": spec.get("required", [])}
+            for name, spec in payload["tools"].items()
+        }
+        content = encode()
+    for key in ("previous", "feedback", "blocked_actions"):
+        if tokens(content) > budget and payload.get(key):
+            payload[key] = str(payload[key])[:250]
+            content = encode()
+    for key in ("facts", "evidence"):
+        while tokens(content) > budget and len(payload.get(key, [])) > 1:
+            payload[key].pop(0)
+            content = encode()
+    if tokens(content) > budget:
+        for key in ("previous", "feedback", "blocked_actions"):
+            payload.pop(key, None)
+        content = encode()
 
     if payload.get("zahlen"):
         numbers = dict(payload["zahlen"])
         payload["zahlen"] = numbers
-        while len(content) > budget and len(numbers) > 2:
+        while tokens(content) > budget and len(numbers) > 2:
             numbers.popitem()
             content = json.dumps(payload, ensure_ascii=False)
-    if len(content) > budget and payload.get("treffer"):
+    if tokens(content) > budget and payload.get("treffer"):
         hits = [dict(hit) for hit in payload["treffer"]]
         payload["treffer"] = hits
-        while len(content) > budget:
+        while tokens(content) > budget:
             longest = max(hits, key=lambda hit: len(hit["excerpt"]))
             length = len(longest["excerpt"])
             if length <= 80:
                 break
             longest["excerpt"] = longest["excerpt"][: max(80, length - 40)]
             content = json.dumps(payload, ensure_ascii=False)
-    if len(content) > budget:
+    if trace is not None:
+        trace.append(dict(action="context_trim", before=round(before), after=round(tokens(content)),
+                          budget=int(budget), ratio=ratio))
+    if tokens(content) > budget:
         raise ValueError("Kontextbudget trotz Kürzung überschritten.")
     return content
 
@@ -171,42 +223,57 @@ async def generate(model: str, prompt: str, data: dict, schema: type[Schema], *,
     # Keep model prompts on loopback, including on machines using HTTP proxies.
     if "cloud" in model.lower() or "/" in model or "@" in model:
         raise ValueError("Nur lokale Ollama-Modelle verwenden.")
-    content = prompt_content(prompt, data)
+    cpu_vision = bool(images) and os.getenv("GAIA_VISION_CPU") == "1"
+    num_ctx = min(4096, context_size()) if cpu_vision else context_size()
+    content = prompt_content(prompt, data, num_ctx)
     async with httpx.AsyncClient(trust_env=False, timeout=180) as http:
         payload={
                 "model": model,
                 "stream": False,
                 "think": False,
                 "format": schema.model_json_schema(),
-                "options": {"temperature": 0, "num_ctx": NUM_CTX, "num_predict": 1200},
+                "options": {"temperature": 0, "num_ctx": num_ctx, "num_predict": 1200},
                 "messages": [
                     {"role": "system", "content": prompt},
                     {"role": "user", "content": content, **({"images": images} if images else {})},
                 ],
             }
         url="http://127.0.0.1:11434/api/chat"
-        cpu_vision = bool(images) and os.getenv("GAIA_VISION_CPU") == "1"
         if cpu_vision:
             url = "http://127.0.0.1:11435/api/chat"
-            payload["options"].update(num_gpu=0, num_ctx=4096)
+            payload["options"].update(num_gpu=0)
         if images and set(schema.model_fields) in ({"species"}, {"placement"}, {"pieces"}):
             payload["options"]["num_predict"] = 384
             payload["messages"][-1]["content"] += (
                 "\nReturn only compact JSON matching this schema: "
                 + json.dumps(payload["format"])
             )
-        r = await http.post(url, json=payload)
+        async def send():
+            response = await http.post(url, json=payload)
+            trace = usage_log.get()
+            if response.is_success and trace is not None:
+                body = response.json()
+                count = body.get("prompt_eval_count")
+                size = payload["options"]["num_ctx"]
+                trace.append(dict(action="usage", model=model, prompt=count,
+                                  completion=body.get("eval_count")))
+                if count is not None and count >= size * 0.95:
+                    trace.append(dict(action="context_overflow", model=model,
+                                      prompt_eval_count=count, num_ctx=size))
+            return response
+
+        r = await send()
         if images:
             repeat = r.is_error and "token repeat limit" in r.text.lower()
             truncated = r.is_success and r.json().get("done_reason") == "length"
             if repeat or truncated:
                 payload["options"].update(temperature=0.25, repeat_penalty=1.1, seed=42)
                 payload["messages"][-1]["content"] += "\nUse short values. No explanations."
-                r = await http.post(url, json=payload)
+                r = await send()
             elif not cpu_vision and r.status_code == 500:
-                payload["options"]["num_ctx"] = 4096
+                payload["options"]["num_ctx"] = min(num_ctx, 4096)
                 payload.pop("think", None)
-                r = await http.post(url, json=payload)
+                r = await send()
         if r.is_error and images:
             try:
                 detail=r.json().get("error") or r.text
@@ -215,8 +282,6 @@ async def generate(model: str, prompt: str, data: dict, schema: type[Schema], *,
             raise ValueError(f"Ollama {model} HTTP {r.status_code} – {str(detail)[:500]}")
         r.raise_for_status()
         body = r.json()
-        if usage_log.get() is not None:
-            usage_log.get().append(dict(action="usage", model=model, prompt=body.get("prompt_eval_count"), completion=body.get("eval_count")))
         if body.get("done_reason") == "length":
             raise ValueError("Unvollständige Modellantwort")
         return schema.model_validate_json(body["message"]["content"])

@@ -490,8 +490,8 @@ async def graph(client, q, name, limit, trace, llm):
             dict(
                 id=f["id"],
                 source=f["source"],
-                text=f["text"][:size],
-                period=f.get("as_of_verified", ""),
+                text=f["text"] if f is facts[-1] else f["text"][:size],
+                period=f.get("revision_timestamp") or f.get("snapshot_date") or f.get("as_of_verified", ""),
             )
             for f in facts
         ]
@@ -566,7 +566,10 @@ async def graph(client, q, name, limit, trace, llm):
                 for k in choices
                 if k not in ("web_search", "open_source", "wiki_revision", "table_find", "youtube_transcript")
             ]
-        catalog = {k: tools[k].inputSchema for k in choices[:6] if k not in unavailable}
+        catalog = {
+            k: dict(tools[k].inputSchema, description=(getattr(tools[k], "description", "") or "")[:120])
+            for k in choices[:6] if k not in unavailable and k in tools
+        }
         role = "planner" if not s["facts"] else "reasoning"
         if not prev and os.getenv("ANALYZER_MODEL"):
             role = "analyzer"
