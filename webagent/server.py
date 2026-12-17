@@ -176,7 +176,7 @@ async def searx_hits(http, query, base):
 
 async def wiki_hits(http, query, language="de"):
     response = await http.get(
-        WIKI if language == "de" else WIKI_EN,
+        f"https://{language}.wikipedia.org/w/api.php",
         params={
             "action": "query",
             "generator": "search",
@@ -386,6 +386,12 @@ async def official_hits(http, query):
 
 
 def providers(http, query):
+    explicit = re.search(r"(?:(en|de|ja)\.)?wikipedia(?:\.org)?\b", query, re.I)
+    if explicit:
+        lang = (explicit[1] or "en").lower()
+        terms = re.sub(r"(?:site:)?"+re.escape(explicit[0]), "", query, flags=re.I).strip()
+        if terms:
+            yield f"Wikipedia ({lang})", wiki_hits(http, terms, lang)
     if model_question(query) and "site:" not in query:
         yield "OpenAI-Dokumentation", official_hits(http, query)
     yield "DuckDuckGo", duck_search(http, query, DUCK, duck_hits)
@@ -424,27 +430,31 @@ async def web_search(query: str) -> dict:
     tried = []
     errors = {}
     async with httpx.AsyncClient(headers=HEADERS, timeout=12) as http:
-        for name, request in providers(http, query):
-            tried.append(name)
-            try:
-                hits = await request
-                if not hits:
-                    raise ValueError("keine Treffer")
-            except ImportError as exc:
-                if name == "DDGS":
-                    tried.pop()
-                else:
+        for attempt in range(2):
+            if attempt:
+                await asyncio.sleep(0.5)
+            for name, request in providers(http, query):
+                tried.append(name)
+                try:
+                    hits = await request
+                    if not hits:
+                        raise ValueError("keine Treffer")
+                except ImportError as exc:
+                    if name == "DDGS":
+                        tried.pop()
+                    else:
+                        errors[name] = error_reason(exc)
+                    continue
+                except Exception as exc:  # noqa: BLE001 - isolate optional provider failures
                     errors[name] = error_reason(exc)
-                continue
-            except Exception as exc:  # noqa: BLE001 - isolate optional provider failures
-                errors[name] = error_reason(exc)
-                continue
-            if name != "OpenAI-Dokumentation":
-                await asyncio.gather(*(enrich(hit, query) for hit in hits[:2]))
-            result = {"provider": name, "hits": hits, "tried": tried, "errors": errors}
-            with _cache_lock:
-                _cache[query] = (time.monotonic() + 600, deepcopy(result))
-            return result
+                    continue
+                errors.pop(name, None)
+                if name != "OpenAI-Dokumentation":
+                    await asyncio.gather(*(enrich(hit, query) for hit in hits[:2]))
+                result = {"provider": name, "hits": hits, "tried": tried, "errors": errors}
+                with _cache_lock:
+                    _cache[query] = (time.monotonic() + 600, deepcopy(result))
+                return result
     raise ToolError("; ".join(f"{name}: {reason}" for name, reason in errors.items()))
 
 

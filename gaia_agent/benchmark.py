@@ -18,6 +18,7 @@ from webagent.gaia import API
 
 from .calculation import validate_calculation
 from .core import models, solve
+from .errors import UnsupportedAttachmentError, failure
 
 
 def folder(run):
@@ -136,7 +137,7 @@ async def ensure_course_file(http, task):
         ".webm",
         ".mp4",
     }:
-        raise ValueError("Unsupported attachment type")
+        raise UnsupportedAttachmentError("Unsupported attachment type")
     root.mkdir(exist_ok=True, parents=True)
     async with attachment_response(http, task_id, name) as (response, source):
         if "text/html" in response.headers.get("content-type", "").lower():
@@ -217,41 +218,78 @@ async def execute(root):
             label = f"[{index}/{len(cfg['tasks'])}] {k}"
             print(label, "start", file=sys.stderr, flush=True)
             trace = []
-            row = {"task_id": k, "level": t["level"]}
+            name = t.get("file_name") or ""
+            row = dict(
+                task_id=k, level=t.get("level", "unknown"), answer="", **failure()
+            )
             start = time.monotonic()
-            try:
-                if t["file_name"] and cfg.get("course_files"):
-                    async with httpx.AsyncClient(timeout=30) as http:
-                        source = await asyncio.wait_for(ensure_course_file(http, t), 90)
-                    trace.append({"action": "attachment", "source": source})
-                answer = await asyncio.wait_for(
-                    solve(t["question"], trace, t["file_name"], cfg["mode"]), 1800
+
+            def log(event):
+                append(
+                    root / "events.jsonl",
+                    {"task_id": k, "event": {**failure(), **event}},
                 )
-                row.update(status="ok", answer=answer)
+
+            log(
+                dict(
+                    action="start",
+                    file_name=name,
+                    file_type=Path(name).suffix.lower(),
+                    level=row["level"],
+                    question=t.get("question", ""),
+                )
+            )
+            try:
+                if name and cfg.get("course_files"):
+                    try:
+                        async with httpx.AsyncClient(timeout=30) as http:
+                            source = await asyncio.wait_for(
+                                ensure_course_file(http, t), 90
+                            )
+                        trace.append({"action": "attachment", "source": source})
+                    except Exception as exc:
+                        trace.append(
+                            dict(
+                                action="attachment_error",
+                                file_name=name,
+                                **failure(exc),
+                            )
+                        )
+                        if isinstance(exc, httpx.HTTPStatusError):
+                            row.update(
+                                http_status=exc.response.status_code,
+                                http_host=exc.request.url.host,
+                            )
+                        name = ""
+                answer = await asyncio.wait_for(
+                    solve(t["question"], trace, name, cfg["mode"]), 1800
+                )
+                issue = next(
+                    (
+                        e
+                        for e in reversed(trace)
+                        if e["action"] in ("partial", "attachment_error")
+                    ),
+                    None,
+                )
+                row.update(status="partial" if issue else "ok", answer=answer)
+                if issue:
+                    row.update({field: issue.get(field) for field in failure()})
             except Exception as exc:
                 if isinstance(exc, httpx.HTTPStatusError):
-                    row["http_status"] = exc.response.status_code
-                    row["http_host"] = exc.request.url.host
-                    if t["file_name"] and not trace:
-                        print(
-                            label,
-                            "HTTP",
-                            row["http_status"],
-                            row["http_host"],
-                            "Anhang lokal unter GAIA_DATA ablegen:",
-                            t["file_name"],
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                if trace and trace[-1]["action"] == "video_error":
-                    print(label, str(exc), file=sys.stderr, flush=True)
+                    row.update(
+                        http_status=exc.response.status_code,
+                        http_host=exc.request.url.host,
+                    )
+                trace.append(dict(action="task_error", **failure(exc)))
                 row.update(
                     status="timeout" if isinstance(exc, TimeoutError) else "error",
                     error=type(exc).__name__,
+                    **failure(exc),
                 )
             counts = Counter(e["action"] for e in trace)
             for e in trace:
-                append(root / "events.jsonl", {"task_id": k, "event": e})
+                log(e)
                 for flag in ("duplicate", "cached"):
                     counts[flag] += int(bool(e.get(flag)))
                 if e["action"] == "tool" and not e["success"]:
@@ -350,7 +388,7 @@ def diagnose(root):
                 continue
             e = record["event"]
             action = e["action"]
-            if action == "analyze":
+            if action in ("start", "analyze"):
                 last_plan.pop(k, None)
                 summaries[k] = {
                     "task_id": k,
@@ -365,6 +403,9 @@ def diagnose(root):
             item = summaries[k]
             if "plans" not in item:
                 continue
+            if action in ("attachment_error", "task_error"):
+                item["error"] = e["error_type"]
+                item["error_message"] = e["error_message"]
             if action == "replan" and e.get("reason", "").startswith(
                 "Invalid tool or cyclic dependencies"
             ):

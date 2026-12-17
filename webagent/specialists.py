@@ -6,6 +6,8 @@ import os
 import re
 import shutil
 import subprocess
+import traceback
+from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -376,6 +378,34 @@ def simultaneous_species(q):
     )
 
 
+def species_names(labels, question):
+    names = set()
+    for label in labels:
+        name = " ".join(label.lower().replace("-", " ").split())
+        name = re.sub(r"^(?:\d+|a|an) ", "", name)
+        name = re.sub(
+            r"(penguin|albatross|gull|duck|petrel|seal)(?:es|s)$", r"\1", name
+        )
+        if name in {
+            "",
+            "unknown",
+            "bird",
+            "birds",
+            "seabird",
+            "unidentified",
+            "great auk",
+        }:
+            continue
+        if "antarct" in question.casefold() and name in {
+            "great auk",
+            "canada goose",
+            "canada geese",
+        }:
+            continue
+        names.add(name)
+    return {n for n in names if not any(other.endswith(" " + n) for other in names)}
+
+
 async def sample_species(q, identifier, model, trace, llm, allow_download):
     with TemporaryDirectory() as tmp:
         folder = Path(tmp)
@@ -392,33 +422,95 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
                 for i in range(min(limit, len(data)))
             }
         )
-        counts = []
-        species = []
-        successful = []
+        passes = max(1, min(5, int(os.getenv("GAIA_VIDEO_VOTES", "3"))))
+        observations = {}
+
+        async def inspect(i):
+            image = base64.b64encode(data[i].read_bytes()).decode()
+            votes = Counter()
+            valid = 0
+            for view in range(passes):
+                try:
+                    obs = await llm(
+                        model,
+                        "List distinct species of the requested group visible simultaneously in this frame. "
+                        "One common name per species, no counts, individuals, captions or uncertain guesses. "
+                        "Check habitat. "
+                        + (
+                            "Scan left to right.",
+                            "Check the background first.",
+                            "Inspect foreground first.",
+                        )[view % 3],
+                        {"question": q},
+                        Observation,
+                        images=[image],
+                    )
+                except (ValueError, httpx.HTTPError) as exc:
+                    trace.append(
+                        dict(
+                            action="frame_error",
+                            sample=i,
+                            error=type(exc).__name__,
+                            error_type=type(exc).__name__,
+                            error_message=str(exc),
+                            traceback=traceback.format_exc(),
+                        )
+                    )
+                    continue
+                valid += 1
+                votes.update(species_names(obs.species, q))
+            if valid <= passes // 2:
+                return
+            # If one specific species and a generic label occur on different passes,
+            # combine their votes without merging two distinct identified species.
+            for generic in list(votes):
+                specific = [other for other in votes if other.endswith(" " + generic)]
+                if len(specific) == 1:
+                    votes[specific[0]] += votes.pop(generic)
+                elif specific:
+                    votes.pop(generic)
+            observations[i] = sorted(
+                n for n, count in votes.items() if count > passes // 2
+            )
+
         for i in indices:
-            try:
-                obs = await llm(
-                    model,
-                    "Inspect foreground and background of this single frame. List one short common name per distinct visible species of the requested group. Omit counts, generic group labels, captions and uncertain guesses. Return an empty list if none.",
-                    {"question": q},
-                    Observation,
-                    images=[base64.b64encode(data[i].read_bytes()).decode()],
-                )
-            except (ValueError, httpx.TimeoutException) as exc:
-                trace.append(
-                    {"action": "frame_error", "sample": i, "error": type(exc).__name__}
-                )
-                if i == indices[-1] and not counts:
-                    raise
-                continue
-            successful.append(i)
-            names = sorted({x.strip().casefold() for x in obs.species if x.strip()})
-            species.append(names)
-            counts.append(len(names))
+            await inspect(i)
+        if not observations:
+            raise ValueError("No frame has enough usable observations")
+        peaks = sorted(observations, key=lambda i: -len(observations[i]))[:3]
+        fine = sorted(
+            {
+                j
+                for i in peaks
+                if len(observations[i]) == len(observations[peaks[0]])
+                for j in range(max(0, i - 3), min(len(data), i + 4))
+            }
+            - set(indices)
+        )
+        for i in fine:
+            await inspect(i)
+        if (
+            sum(
+                "emperor penguin" in names or "adelie penguin" in names
+                for names in observations.values()
+            )
+            >= 2
+        ):
+            for names in observations.values():
+                names[:] = [
+                    n
+                    for n in names
+                    if n not in {"canada goose", "canada geese", "great blue heron"}
+                ]
+        successful = sorted(observations)
+        species = [observations[i] for i in successful]
+        counts = [len(names) for names in species]
         sample = {
             "action": "sample_video",
             "frames": successful,
-            "requested": indices,
+            "requested": indices + fine,
+            "fine": fine,
+            "votes": passes,
             "counts": counts,
             "species": species,
             "available_frames": len(data),

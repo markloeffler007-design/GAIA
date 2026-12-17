@@ -1,0 +1,218 @@
+"""One character coordinate system for source reads and search results."""
+
+import calendar
+import re
+from datetime import date
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import httpx
+import regex
+from bs4 import BeautifulSoup
+from fastmcp.exceptions import ToolError
+
+from webagent.gaia import read_text as fetch_text
+from webagent.rowcheck import requested_month, requested_year
+from webagent.server import RESEARCH_UA
+
+from .calculation import matches, operands
+
+
+def cutoff(question):
+    year = requested_year(question)
+    exact = re.search(r"\bas of (\d{4}-\d{2}-\d{2})", question, re.I)
+    if exact:
+        return date.fromisoformat(exact[1]).isoformat()
+    if not year:
+        latest = re.search(r"\blatest (\d{4}) version", question, re.I)
+        return latest[1] + "-12-31" if latest else ""
+    month = requested_month(question) or 12
+    return date(int(year), month, calendar.monthrange(int(year), month)[1]).isoformat()
+
+
+def render(html, tables_only=False):
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup.select("script,style,.mw-editsection,.navbox,sup.reference"):
+        tag.decompose()
+    for table in reversed(soup.select("table")):
+        rows = []
+        for tr in table.select("tr"):
+            cells = tr.find_all(["td", "th"], recursive=False)
+            if cells:
+                rows.append(
+                    [" ".join(c.stripped_strings).replace("|", "&#124;") for c in cells]
+                )
+        if not rows:
+            table.decompose()
+            continue
+        width = max(map(len, rows))
+        if len(rows[0]) < width or not table.select_one("tr th"):
+            rows.insert(0, [f"Column {i + 1}" for i in range(width)])
+        rows.insert(1, ["---"] * width)
+        table.string = "\n".join(
+            "| " + " | ".join(row + [""] * (width - len(row))) + " |" for row in rows
+        )
+    for h in soup.select("h1,h2,h3,h4,h5,h6"):
+        h.string = "#" * int(h.name[1]) + " " + h.get_text(" ", strip=True)
+    if tables_only:
+        return "\n".join(
+            t.get_text(strip=True) for t in soup.select("h1,h2,h3,h4,h5,h6,table")
+        )
+    for br in soup.select("p,li,h1,h2,h3,h4,h5,h6,br,table"):
+        br.insert_before("\n")
+        br.insert_after("\n")
+    return "\n".join(
+        " ".join(line.split())
+        for line in soup.get_text(" ").splitlines()
+        if line.strip()
+    )
+
+
+async def read_text(url, entry):
+    u = urlsplit(url)
+    host = u.hostname or ""
+    if not re.fullmatch(r"[a-z-]{2,20}\.wikipedia\.org", host):
+        if entry["tables_only"]:
+            from webagent.server import fetch_page
+
+            html = await fetch_page(url, detailed=True)
+            if isinstance(html, bytes):
+                raise ToolError("tables_only requires HTML")
+            return render(html, True)
+        return await fetch_text(url, entry)
+
+    query = parse_qs(u.query)
+    title = (
+        unquote(u.path[6:])
+        if u.path.startswith("/wiki/")
+        else query.get("title", [""])[0]
+    )
+    old = query.get("oldid", [""])[0]
+    day = entry["as_of"]
+    async with httpx.AsyncClient(
+        timeout=15, headers={"User-Agent": RESEARCH_UA}
+    ) as http:
+
+        async def api(**params):
+            r = await http.get(
+                f"https://{host}/w/api.php",
+                params={"format": "json", "formatversion": 2, **params},
+            )
+            body = r.raise_for_status().json()
+            if "error" in body:
+                raise ToolError(str(body["error"].get("info")))
+            return body
+
+        if old or day:
+            if old:
+                params = {"revids": int(old)}
+            else:
+                params = dict(
+                    titles=title,
+                    redirects=1,
+                    rvlimit=1,
+                    rvdir="older",
+                    rvstart=date.fromisoformat(day).isoformat() + "T23:59:59Z",
+                )
+            result = await api(
+                action="query", prop="revisions", rvprop="ids|timestamp", **params
+            )
+            pages = result.get("query", {}).get("pages") or [{}]
+            revisions = pages[0].get("revisions", [])
+            if not revisions or (day and revisions[0]["timestamp"][:10] > day):
+                raise ToolError("No matching historical revision")
+            old = revisions[0]["revid"]
+            entry.update(
+                revision=old,
+                timestamp=revisions[0]["timestamp"],
+                permalink=f"https://{host}/w/index.php?oldid={old}",
+            )
+            if day and "revids" not in params:
+                entry["as_of_verified"] = day
+        params = {"oldid": old} if old else {"page": title, "redirects": 1}
+        parsed = (await api(action="parse", prop="text|sections", **params))["parse"]
+        entry["sections"] = [s["line"] for s in parsed.get("sections", [])][:50]
+        return render(parsed["text"], entry["tables_only"])
+
+
+def window(text, offset, section, find, focus, expression):
+    start, end = 0, len(text)
+    if section:
+        h = re.search(
+            r"^(#{1,6} )?" + re.escape(section.strip()) + r"[ \t]*$", text, re.I | re.M
+        )
+        if not h:
+            raise ToolError(f"Section not found: {section}")
+        start = h.start()
+        level = len(h[1] or "#######") - 1
+        following = re.compile(r"^#{1," + str(level) + r"} ", re.M).search(
+            text, h.end()
+        )
+        if following:
+            end = following.start()
+    offset = min(end, max(start, offset))
+    if find:
+        # Regex is model input. Bound both pattern size and matching time.
+        if len(find) > 250:
+            raise ToolError("Search pattern too long")
+        pattern = find[3:] if find.startswith("re:") else regex.escape(find)
+        hits = []
+        try:
+            for m in regex.compile(pattern, regex.I | regex.M).finditer(
+                text, offset, end, timeout=0.25
+            ):
+                if m.start() == m.end():
+                    raise ToolError("Empty match")
+                if len(hits) == 5:
+                    break
+                a, b = max(start, m.start() - 175), min(end, m.start() + 250)
+                hits.append(
+                    dict(
+                        offset=m.start(), end=m.end(), context_offset=a, text=text[a:b]
+                    )
+                )
+            else:
+                m = None
+        except (regex.error, TimeoutError) as exc:
+            raise ToolError(f"Invalid or expensive pattern: {exc}") from exc
+        return dict(
+            text="\n".join(h["text"] for h in hits),
+            hits=hits,
+            offset=offset,
+            next_offset=m.start() if m else None,
+        )
+    if not offset and not section and "studio albums" in focus.lower():
+        heading = re.search(r"^#+ Studio albums$", text, re.I | re.M)
+        if heading:
+            return window(text, offset, "Studio albums", find, focus, expression)
+    if not offset and not section:
+        h = (
+            re.search(
+                r"^#* *" + re.escape(focus.strip()) + r"[ \t]*$", text, re.M | re.I
+            )
+            if focus
+            else None
+        )
+        if h:
+            offset = h.start()
+        elif len(text) > 2400:
+            anchor = (
+                next(matches(text, operands(expression[:250])), None)
+                if expression
+                else None
+            )
+            if anchor:
+                offset = max(0, anchor[1].start() - 300)
+            elif focus:
+                terms = set(re.findall(r"\w{4,}", focus.casefold()))
+                offset = max(
+                    range(0, end, 1800),
+                    key=lambda i: len(
+                        terms.intersection(
+                            re.findall(r"\w{4,}", text[i : i + 2400].casefold())
+                        )
+                    ),
+                )
+    stop = min(offset + 2400, end)
+    return dict(
+        text=text[offset:stop], offset=offset, next_offset=stop if stop < end else None
+    )

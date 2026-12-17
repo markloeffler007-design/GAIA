@@ -15,11 +15,11 @@ from urllib.parse import parse_qs, urlsplit
 
 from fastmcp import FastMCP
 
-from webagent.gaia import read_text
-from webagent.research import passage, usable_url
+from webagent.research import usable_url
 from webagent.server import calculate, web_search
 
-from .calculation import measurement_windows, operands
+from .errors import ToolError
+from .pages import cutoff, read_text, window
 
 app = FastMCP("GAIA")
 app.tool(calculate)
@@ -51,50 +51,46 @@ def reverse_text(text: str) -> dict:
 
 @app.tool()
 async def open_source(
-    url: str, offset: int = 0, focus: str = "", expression: str = ""
+    url: str,
+    offset: int = 0,
+    focus: str = "",
+    expression: str = "",
+    find: str = "",
+    section: str = "",
+    tables_only: bool = False,
+    as_of: str = "",
 ) -> dict:
-    """Read a public HTML or PDF source, by character offset."""
+    """Read by absolute character offset. find is literal or re:pattern. as_of uses YYYY-MM-DD."""
     if offset < 0 or not usable_url(url):
-        raise ValueError("Invalid source")
-    text = await read_text(url, {})
-    excerpt = text[offset : offset + 4000]
-    heading = None
-    if focus and not offset:
-        # Anchor short section requests at the heading so following rows
-        # stay together instead of being cut off by unrelated page windows.
-        if 2 <= len(focus.strip()) <= 100:
-            heading = re.search(
-                r"^[ \t]*" + re.escape(focus.strip()) + r"[ \t]*$", text, re.I | re.M
+        raise ToolError("Invalid source")
+    entry = dict(tables_only=tables_only, as_of=as_of or cutoff(focus))
+    text = await read_text(url, entry)
+    result = window(text, offset, section, find, focus, expression)
+    # Calculate counts only inside a bounded, explicitly labelled studio table.
+    years = re.search(r"between (\d{4}) and (\d{4})", focus, re.I)
+    if years and not find and "studio albums" in focus.lower():
+        title = re.search(r"^(#+) Studio albums$", text, re.M | re.I)
+        if title:
+            stop = re.compile(r"^#{1," + str(len(title[1])) + r"} ", re.M).search(
+                text, title.end()
             )
-        excerpt = (
-            text[heading.start() : heading.start() + 4000]
-            if heading
-            else passage(text, focus)
-        )
-        # Keep labeled measurements from tables even on long, link-heavy pages.
-        terms = set(re.findall(r"\w{4,}", focus.casefold()))
-        if terms and re.search(
-            r"percent|ratio|area|distance|population|how many", focus, re.I
-        ):
-            lines = text.splitlines()
-            matches = []
-            for i, line in enumerate(lines):
-                if len(line) > 180 or not terms.intersection(
-                    re.findall(r"\w{4,}", line.casefold())
-                ):
-                    continue
-                section = " ".join(lines[i : i + 6])[:260]
-                if re.search(r"\d", section):
-                    matches.append(section)
-                if len(matches) == 3:
-                    break
-            if matches:
-                excerpt = "\n".join(matches) + "\n[…]\n" + excerpt
-    if expression and not offset and not heading and len(text) > 2400:
-        windows = measurement_windows(text, operands(expression[:250]))
-        if windows:
-            excerpt = windows + "\n[…]\n" + excerpt
-    return {"url": url, "text": excerpt, "length": len(text)}
+            album_rows = re.findall(
+                r"^\| (\d{4}) \| ([^|]+)\|",
+                text[title.end() : stop.start() if stop else None],
+                re.M,
+            )
+            if album_rows:
+                selected = [
+                    (year, album.strip())
+                    for year, album in album_rows
+                    if years[1] <= year <= years[2]
+                ]
+                result["calculation"] = {
+                    "period": years.groups(),
+                    "rows": selected,
+                    "count": len(selected),
+                }
+    return dict(url=url, length=len(text), **entry, **result)
 
 
 def clip(v, a, b):

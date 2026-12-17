@@ -12,7 +12,7 @@ def draft(tool, arguments, answer="", citations=None):
     return Decision(
         plan=[],
         dependencies=[],
-        missing=["url"],
+        missing=[],
         tool=tool,
         arguments_json=json.dumps(arguments),
         answer=answer,
@@ -49,11 +49,11 @@ async def test_repeated_source_with_missing_fields(monkeypatch, accept):
 
     async def model(model, prompt, data, schema):
         if schema is Decision:
+            if data["facts"]:
+                return draft("", {}, "Jules", [1])
             d = draft(
                 "open_source",
                 {"url": url, "focus": "Editors", "expression": "2010-2012"},
-                "The editor is Jules.",
-                [1],
             )
             d.arguments_json += "'}"
             return d
@@ -68,10 +68,10 @@ async def test_repeated_source_with_missing_fields(monkeypatch, accept):
     if accept:
         assert await attempt == "Jules"
     else:
-        with pytest.raises(ValueError, match="No verified"):
-            await attempt
+        assert await attempt == "Jules"
+        assert trace[-1]["action"] == "partial"
     assert reads == [url]
-    assert [e["action"] for e in trace].count("repair_arguments") == 2
+    assert [e["action"] for e in trace].count("repair_arguments") == 1
     assert any(e["action"] == "verify" for e in trace)
 
 
@@ -113,7 +113,9 @@ async def test_species_uses_local_frames_and_verifier(monkeypatch, tmp_path):
         return [video] * 4
 
     monkeypatch.setattr(specialists, "extract_video", extract)
-    observations = iter([["duck"], ["Duck", "duck", "Gull"]])
+    observations = iter(
+        [["duck"]] * 3 + [["Duck", "duck", "Gull"]] * 3 + [["duck"]] * 6
+    )
 
     async def model(model, prompt, data, schema, **kwargs):
         if schema is specialists.Observation:
@@ -126,14 +128,17 @@ async def test_species_uses_local_frames_and_verifier(monkeypatch, tmp_path):
         return schema(supported=True, complete=False, feedback="Partial coverage")
 
     trace = []
-    with pytest.raises(ValueError, match="No verified"):
+    assert (
         await solve(
             "How many species appear at once in https://youtu.be/abcdefghijk?",
             trace,
             llm=model,
         )
-    assert trace[-2]["counts"] == [1, 2]
-    assert trace[-1]["complete"] is False
+        == "2"
+    )
+    assert trace[-3]["counts"] == [1, 1, 1, 2]
+    assert trace[-2]["complete"] is False
+    assert trace[-1]["action"] == "partial"
 
 
 @pytest.mark.asyncio
@@ -141,12 +146,16 @@ async def test_video_download_requires_opt_in(monkeypatch, tmp_path):
     monkeypatch.setenv("GAIA_DATA", str(tmp_path))
     monkeypatch.delenv("GAIA_VIDEO_DOWNLOAD", raising=False)
     trace = []
-    with pytest.raises(ValueError, match="abcdefghijk.mp4"):
+    assert (
         await solve(
             "Maximum number of species simultaneously in https://www.youtube.com/watch?v=abcdefghijk",
             trace,
         )
-    assert trace[-1]["action"] == "video_error"
+        == ""
+    )
+    assert trace[-2]["action"] == "video_error"
+    assert trace[-1]["reason"] == "video_error"
+    assert trace[-1]["traceback"]
 
 
 @pytest.mark.asyncio
@@ -161,8 +170,8 @@ async def test_unavailable_transcript_removed(monkeypatch):
         return draft("youtube_transcript", {"video": "abcdefghijk"})
 
     trace = []
-    with pytest.raises(ValueError, match="verified"):
-        await solve("Describe https://youtu.be/abcdefghijk", trace, llm=model)
+    assert await solve("Describe https://youtu.be/abcdefghijk", trace, llm=model) == ""
+    assert trace[-1]["action"] == "partial"
     assert sum(e["action"] == "tool" for e in trace) == 1
 
 

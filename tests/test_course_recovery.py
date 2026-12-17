@@ -45,8 +45,8 @@ async def test_named_tool_prefix(monkeypatch, tool, params, q):
         return call(tool, **params)
 
     trace = []
-    with pytest.raises(ValueError, match="verified"):
-        await solve(q, trace, llm=model)
+    assert await solve(q, trace, llm=model) == ""
+    assert trace[-1]["action"] == "partial"
     assert calls == [(tool.split("/")[-1], params)]
 
 
@@ -80,17 +80,19 @@ async def test_heading_and_read_limit(monkeypatch):
 
     monkeypatch.setattr(tools, "read_text", read)
 
-    async def model(*args):
+    async def model(model, prompt, data, schema):
+        if schema is not Decision:
+            return schema(answer="")
         return call("open_source", url="https://example.org/items", focus="Records")
 
     trace = []
-    with pytest.raises(ValueError, match="no_progress"):
-        await solve("List available records", trace, mode="planned", llm=model)
-    assert sum(e["action"] == "continue_read" for e in trace) == 2
+    assert await solve("List available records", trace, mode="planned", llm=model) == ""
+    assert trace[-1]["reason"] == "no_progress"
+    assert sum(e["action"] == "continue_read" for e in trace) == 1
     assert next(e["evidence"]["text"] for e in trace if e.get("evidence")).startswith(
         "Records\nYear"
     )
-    assert trace[-1]["steps"] < 20
+    assert next(e["steps"] for e in trace if e["action"] == "stop") < 20
 
 
 @pytest.mark.asyncio

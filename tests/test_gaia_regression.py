@@ -1,0 +1,320 @@
+"""Offline regression cases from the five-task run and a dated NPB registration."""
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from gaia_agent import benchmark, core, pages, roster, tools
+from gaia_agent.errors import PlannerFormatError
+from gaia_agent.validation import action_key, validate_answer
+from webagent import server, specialists
+
+FIX = Path(__file__).parent / "fixtures"
+QUESTION = (
+    "Who are the pitchers with the number before and after Taishō Tamai's number as of "
+    "July 2023? Give them to me in the form Pitcher Before, Pitcher After, use their last "
+    "names only, in Roman characters."
+)
+
+
+@pytest.mark.asyncio
+async def test_tamai_mcp(monkeypatch):
+    profiles = {
+        "13115138": "Yoshida,Kosei",
+        "91295134": "Tamai,Taisho",
+        "41345132": "Uehara,Kenta",
+    }
+    url = "https://npb.jp/bis/eng/players/91295134.html"
+
+    async def search(*args):
+        return [dict(url=url, excerpt="Pitcher", title=profiles["91295134"])]
+
+    async def no_enrich(*args):
+        return None
+
+    async def page(link, detailed):
+        if link == "https://npb.jp/announcement/2023/registered_f.html":
+            return (FIX / "npb.html").read_text(encoding="utf8")
+        name = profiles[Path(link).stem]
+        return f'<title>{name}（NPB）</title><a href="/bis/eng/players/active/rst_f.html">Roster</a>'
+
+    monkeypatch.setattr(server, "_cache", {})
+    monkeypatch.setattr(server, "duck_search", search)
+    monkeypatch.setattr(server, "enrich", no_enrich)
+    monkeypatch.setattr(roster, "fetch_page", page)
+
+    async def unexpected(*args):
+        pytest.fail("No Ollama calls for a fully established registration")
+
+    trace = []
+    assert await core.solve(QUESTION, trace, llm=unexpected) == "Yoshida, Uehara"
+    fact = trace[-2]["evidence"]
+    assert fact["as_of_verified"] == "2023-07-31"
+    assert [r["number"] for r in fact["profiles"]] == [18, 19, 20]
+    assert all(r["role"] == "投手" for r in fact["profiles"])
+    for wrong in ("Uehara, Yoshida", "Kosei, Kenta"):
+        with pytest.raises(PlannerFormatError):
+            core.roster_check(QUESTION, wrong, [fact])
+    for changed in (
+        dict(as_of_verified="2024-07-31"),
+        dict(text=fact["text"].replace("20 Pitcher", "20 Catcher")),
+    ):
+        with pytest.raises(PlannerFormatError):
+            core.roster_check(QUESTION, "Yoshida, Uehara", [{**fact, **changed}])
+
+
+@pytest.mark.asyncio
+async def test_mercedes(monkeypatch):
+    url = "https://en.wikipedia.org/wiki/Mercedes_Sosa"
+    html = (
+        "<p>"
+        + "Biografía " * 3900
+        + "</p>"
+        + (FIX / "mercedes.html").read_text(encoding="utf8")
+    )
+
+    def reply(request):
+        params = request.url.params
+        if params["action"] == "query":
+            assert params["rvstart"] == "2022-12-31T23:59:59Z"
+            return httpx.Response(
+                200,
+                json={
+                    "query": {
+                        "pages": [
+                            {
+                                "revisions": [
+                                    {"revid": 42, "timestamp": "2022-11-01T00:00:00Z"}
+                                ]
+                            }
+                        ]
+                    }
+                },
+            )
+        assert params["oldid"] == "42" and params["prop"] == "text|sections"
+        return httpx.Response(200, json={"parse": {"text": html, "sections": []}})
+
+    cls = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: cls(transport=httpx.MockTransport(reply), **kw),
+    )
+    q = "How many studio albums between 2000 and 2009? Use the latest 2022 version."
+    result = await tools.open_source(url, section="Studio albums", focus=q)
+    assert result["calculation"]["count"] == 3
+    assert "Acústico" not in result["text"] and "| Year |" in result["text"]
+    assert result["offset"] > 38000 and result["next_offset"] is None
+    assert result["permalink"].endswith("oldid=42")
+    match = await tools.open_source(url, find=r"re:Can[t]ora", as_of="2022-12-31")
+    assert len(match["hits"]) == 2 and match["hits"][0]["offset"] == pages.render(
+        html
+    ).index("Cantora")
+    tables = await tools.open_source(url, tables_only=True, as_of="2022-12-31")
+    assert "Biografía" not in tables["text"] and "Album details" in tables["text"]
+    first = await tools.open_source(url, as_of="2022-12-31")
+    second = await tools.open_source(
+        url, as_of="2022-12-31", offset=first["next_offset"]
+    )
+    assert first["text"] + second["text"] == pages.render(html)[: second["next_offset"]]
+
+
+@pytest.mark.asyncio
+async def test_repeat(monkeypatch):
+    before, again = benchmark.load(FIX / "repeat.json")
+    assert action_key(
+        "open_source", dict(url="https://EXAMPLE.org/x/?b=2&a=1#test")
+    ) == action_key("open_source", dict(url="https://example.org/x?a=1&b=2", offset=0))
+
+    async def read(url, entry):
+        return "Category only"
+
+    monkeypatch.setattr(tools, "read_text", read)
+
+    async def fake(model, prompt, data, schema):
+        if schema is core.ShortAnswer:
+            return schema(answer="Category")
+        if data["facts"]:
+            assert data["blocked_actions"][0]["fact_id"] == 1
+        return schema.model_validate(again if data["facts"] else before)
+
+    monkeypatch.setenv("GAIA_DIRECT_STEPS", "4")
+    trace = []
+    assert await core.solve("Category?", trace, llm=fake) == "Category"
+    assert any(e["action"] == "strategy_change" for e in trace)
+    assert any("Reuse fact 1" in e.get("reason", "") for e in trace)
+    assert trace[-1]["action"] == "partial"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index", [0, 1])
+async def test_bad_planner(index):
+    invalid = benchmark.load(FIX / "planner.json")[index]
+    seen = []
+
+    async def model(model, prompt, data, schema):
+        seen.append(data)
+        return schema.model_validate(invalid)
+
+    with pytest.raises(PlannerFormatError):
+        await core.solve("Read example", [], llm=model)
+    assert len(seen) == 2 and seen[1]["correction"]
+
+
+@pytest.mark.asyncio
+async def test_missing_and_next_task(tmp_path, monkeypatch):
+    monkeypatch.setenv("GAIA_DATA", str(tmp_path))
+    tasks = [
+        benchmark.load(FIX / "missing.json"),
+        dict(task_id="next", level="1", question="1+2", file_name=""),
+    ]
+    benchmark.save(
+        tmp_path / "config.json",
+        dict(models=core.models(), tasks=tasks, mode="auto", jobs=1, split="fixture"),
+    )
+
+    async def offline(*args, **kwargs):
+        raise RuntimeError("offline")
+
+    original = benchmark.solve
+
+    async def run(*args):
+        assert (tmp_path / "events.jsonl").exists()
+        return await original(*args, llm=offline)
+
+    monkeypatch.setattr(benchmark, "solve", run)
+    await benchmark.execute(tmp_path)
+    rows = benchmark.records(tmp_path)
+    events = [
+        json.loads(l)["event"]
+        for l in (tmp_path / "events.jsonl").read_text().splitlines()
+    ]
+    assert events[0]["action"] == "start" and events[0]["file_type"] == ".png"
+    assert any(
+        e["error_type"] == "FileNotFoundError" and e["traceback"] for e in events
+    )
+    assert rows[0]["error_type"] == "RuntimeError" and rows[0]["traceback"]
+    assert rows[1]["answer"] == "3"
+
+
+def test_names_and_numbers():
+    facts = [dict(id=1, source="open_source", text="There were 21 runs with Smith")]
+    for value in ("1", "Jones"):
+        with pytest.raises(PlannerFormatError):
+            validate_answer("Value?", value, [1], facts)
+    assert specialists.species_names(
+        [
+            "Penguin",
+            "Emperor penguin",
+            "Adelie penguin",
+            "Albatross",
+            "black-footed albatross",
+            "Canada goose",
+            "Great auk",
+        ],
+        "Antarctica",
+    ) == {"emperor penguin", "adelie penguin", "black footed albatross"}
+
+
+@pytest.mark.asyncio
+async def test_majority_and_peak(monkeypatch, tmp_path):
+    frames = []
+    for i in range(13):
+        path = tmp_path / str(i)
+        path.write_bytes(bytes([i]))
+        frames.append(path)
+    monkeypatch.setattr(specialists, "video_file", lambda *a: frames[0])
+    monkeypatch.setattr(specialists, "extract_video", lambda *a: frames)
+    monkeypatch.setenv("GAIA_VIDEO_FRAMES", "3")
+    monkeypatch.setenv("GAIA_VIDEO_VOTES", "3")
+    calls = {}
+
+    async def vision(model, prompt, data, schema, images):
+        import base64
+
+        frame = base64.b64decode(images[0])[0]
+        calls[frame] = calls.get(frame, 0) + 1
+        names = ["penguin", "emperor penguin"]
+        if frame in (6, 7):
+            names += ["black-footed albatross", "albatross"]
+        if frame == 7:
+            names.append("adelie penguin")
+        if calls[frame] == 1:
+            names.append("duck")
+        return schema(species=names)
+
+    result = await specialists.sample_species(
+        "bird species", "id", "vision", [], vision, False
+    )
+    assert result["fine"] == [3, 4, 5, 7, 8, 9]
+    assert set(calls.values()) == {3}
+    assert max(result["counts"]) == 3
+    assert result["frames"][result["counts"].index(3)] == 7
+
+
+@pytest.mark.asyncio
+async def test_empty_provider_retry(monkeypatch):
+    calls = []
+
+    async def response():
+        calls.append(True)
+        return (
+            []
+            if len(calls) == 1
+            else [{"url": "https://example.org", "excerpt": "Test"}]
+        )
+
+    async def no_enrich(*args):
+        pass
+
+    monkeypatch.setattr(server, "_cache", {})
+    monkeypatch.setattr(server, "enrich", no_enrich)
+    monkeypatch.setattr(server, "providers", lambda *_: iter([("fake", response())]))
+    assert (await server.web_search("empty then success"))["hits"]
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_compose_all_facts_and_partial_status(tmp_path, monkeypatch):
+    async def read(url, entry):
+        return "Evidence for " + url.rsplit("/", 1)[1]
+
+    async def llm(model, prompt, data, schema):
+        if schema is core.ShortAnswer:
+            assert [f["id"] for f in data["evidence"]] == list(range(1, 8))
+            return schema(answer="Evidence")
+        return schema(
+            plan=[],
+            missing=[],
+            tool="open_source",
+            answer="",
+            citations=[],
+            arguments_json=json.dumps(
+                {"url": "https://example.org/" + str(7 - data["remaining"])}
+            ),
+        )
+
+    original = benchmark.solve
+
+    async def run(*args):
+        return await original(*args, llm=llm)
+
+    monkeypatch.setattr(benchmark, "solve", run)
+    monkeypatch.setattr(tools, "read_text", read)
+    monkeypatch.setenv("GAIA_DIRECT_STEPS", "7")
+    task = dict(task_id="budget", level="1", file_name="", question="Value?")
+    benchmark.save(
+        tmp_path / "config.json",
+        dict(
+            models=core.models(), tasks=[task], mode="direct", jobs=1, split="fixture"
+        ),
+    )
+    await benchmark.execute(tmp_path)
+    row = benchmark.records(tmp_path)[0]
+    assert (row["status"], row["answer"], row["counts"]["compose"]) == (
+        "partial",
+        "Evidence",
+        1,
+    )

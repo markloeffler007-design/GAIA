@@ -7,7 +7,7 @@ import pytest
 from fastmcp import Client
 
 from gaia_agent import tools
-from gaia_agent.core import Decision, Verdict, graph
+from gaia_agent.core import Decision, Verdict, ShortAnswer, graph
 
 
 class SearchFixture:
@@ -67,6 +67,8 @@ async def test_ground_calculated_answer(monkeypatch, outcome):
     )
 
     async def model(model, prompt, data, schema):
+        if schema is ShortAnswer:
+            return schema(answer="")
         if schema is Verdict:
             assert outcome in ("accepted", "rejected")
             calc, part, total = data["evidence"]
@@ -84,7 +86,7 @@ async def test_ground_calculated_answer(monkeypatch, outcome):
             missing=[],
             tool=name,
             arguments_json=json.dumps(args),
-            answer="20%" if name == "calculate" else "",
+            answer="",
             citations=[2, 1] if name == "calculate" else [],
         )
 
@@ -102,8 +104,8 @@ async def test_ground_calculated_answer(monkeypatch, outcome):
         if outcome == "accepted":
             assert await run == "20%"
         else:
-            with pytest.raises(ValueError, match="verified"):
-                await run
+            assert await run == ""
+            assert trace[-1]["action"] == "partial"
     assert client.calls.count("calculate") == 1
     assert pages == ["https://example.org/part"] + (
         [] if outcome == "budget" else ["https://example.org/total"]
@@ -121,6 +123,16 @@ async def test_answer_on_repeated_calculation_reuses_result():
             assert [f["id"] for f in data["evidence"]] == [1]
             return Verdict(supported=True, complete=True, feedback="")
         calls += 1
+        if calls == 3:
+            assert "answer must be empty" in data["correction"]
+            return Decision(
+                plan=[],
+                missing=[],
+                tool="",
+                arguments_json="",
+                answer="42",
+                citations=[1],
+            )
         return Decision(
             plan=[],
             missing=[],

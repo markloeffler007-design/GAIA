@@ -6,7 +6,7 @@ import pytest
 
 from gaia_agent import benchmark as b
 from gaia_agent import tools
-from gaia_agent.core import Decision, Verdict, solve
+from gaia_agent.core import Decision, Verdict, ShortAnswer, solve
 
 
 @pytest.mark.asyncio
@@ -114,6 +114,8 @@ async def test_file_guard(tmp_path, monkeypatch):
     (tmp_path / "a.txt").write_text("private")
 
     async def fake(model, prompt, data, schema):
+        if schema is ShortAnswer:
+            return schema(answer="")
         assert "web_search" not in data["tools"]
         return Decision(
             plan=[],
@@ -125,8 +127,8 @@ async def test_file_guard(tmp_path, monkeypatch):
         )
 
     trace = []
-    with pytest.raises(ValueError, match="verified"):
-        await solve("read", trace, "a.txt", llm=fake)
+    assert await solve("read", trace, "a.txt", llm=fake) == ""
+    assert trace[-1]["action"] == "partial"
     assert not any(e["action"] == "tool" for e in trace)
     assert len([e for e in trace if e["action"] == "plan"]) == 4
 
@@ -180,16 +182,20 @@ async def test_search_citation_requires_open_page(supported):
             return SimpleNamespace(data={"text": "Paris is the capital of France."})
 
     async def model(model, prompt, data, schema):
+        if schema is ShortAnswer:
+            return schema(answer="Paris")
         if schema is Verdict:
             assert [f["source"] for f in data["evidence"]] == ["open_source"]
             return Verdict(supported=supported, complete=True, feedback="check")
         return Decision(
             plan=[],
             missing=[],
-            tool="" if data["facts"] else "web_search",
-            arguments_json='{"query":"capital"}',
-            answer="Paris",
-            citations=[1],
+            tool=["web_search", "open_source", ""][len(data["facts"])],
+            arguments_json='{"url":"https://example.org/capital"}'
+            if data["facts"]
+            else '{"query":"capital"}',
+            answer="Paris" if len(data["facts"]) == 2 else "",
+            citations=[2] if len(data["facts"]) == 2 else [],
         )
 
     trace = []
@@ -197,8 +203,8 @@ async def test_search_citation_requires_open_page(supported):
     if supported:
         assert await run == "Paris"
     else:
-        with pytest.raises(ValueError, match="verified"):
-            await run
+        assert await run == "Paris"
+        assert trace[-1]["action"] == "partial"
     assert [e["tool"] for e in trace if e["action"] == "tool"] == [
         "web_search",
         "open_source",
@@ -225,7 +231,7 @@ async def test_long_page_measurement(monkeypatch):
 @pytest.mark.asyncio
 async def test_repeat_advances_offset(monkeypatch):
     async def read(url, entry):
-        return "Some text " * 900
+        return "Some text " * 240 + "Example " * 600
 
     monkeypatch.setattr(tools, "read_text", read)
 
@@ -237,13 +243,15 @@ async def test_repeat_advances_offset(monkeypatch):
             missing=[],
             tool="open_source" if len(data["facts"]) < 2 else "",
             arguments_json='{"url":"https://en.wikipedia.org/wiki/Example","offset":0}',
-            answer="Example",
+            answer="Example" if len(data["facts"]) >= 2 else "",
             citations=[2],
         )
 
     trace = []
     assert await solve("Read example", trace, llm=model) == "Example"
-    assert [e["offset"] for e in trace if e["action"] == "continue_read"] == [2000]
+    assert [e["offset"] for e in trace if e["action"] == "continue_read"] == [
+        next(e["evidence"]["next_offset"] for e in trace if e.get("evidence"))
+    ]
 
 
 @pytest.mark.asyncio
@@ -274,20 +282,22 @@ async def test_repeated_search_opens_distinct_results_before_verification():
             )
 
     async def model(model, prompt, data, schema):
+        if schema is ShortAnswer:
+            return schema(answer="")
         if schema is Verdict:
             assert [e["id"] for e in data["evidence"]] == [2, 3]
             return Verdict(supported=False, complete=False, feedback="Wrong percentage")
         return Decision(
             plan=[],
             missing=[],
-            tool="web_search",
+            tool="web_search" if len(data["facts"]) < 3 else "",
             arguments_json='{"query":"region and country area"}',
-            answer="25%",
-            citations=[1],
+            answer="20%" if len(data["facts"]) >= 3 else "",
+            citations=[2, 3],
         )
 
     trace = []
-    with pytest.raises(ValueError, match="verified"):
-        await graph(Client(), "Region percentage?", "", 5, trace, model)
+    assert await graph(Client(), "Region percentage?", "", 5, trace, model) == ""
+    assert trace[-1]["action"] == "partial"
     assert calls == ["web_search", "open_source", "open_source"]
     assert any(e["action"] == "verify" for e in trace)

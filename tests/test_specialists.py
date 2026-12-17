@@ -213,7 +213,7 @@ async def test_partial_frames(monkeypatch, tmp_path):
     monkeypatch.setenv("GAIA_VIDEO_FRAMES", "24")
     monkeypatch.setattr(sp, "video_file", lambda *args: frame)
     monkeypatch.setattr(sp, "extract_video", lambda *args: [frame] * 3)
-    results = iter([None, ["duck"], ["duck", "gull"]])
+    results = iter([None]*3 + [["duck"]]*3 + [["duck", "gull"]]*3)
 
     async def observe(*args, **kwargs):
         value = next(results)
