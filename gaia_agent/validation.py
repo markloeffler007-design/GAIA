@@ -143,7 +143,7 @@ def roster_check(q, answer, facts):
     sources = []
     day = cutoff(q)
     for f in facts:
-        if f["source"] not in {"open_source", "wiki_revision"}:
+        if f["source"] not in {"open_source", "wiki_revision", "table_find"}:
             continue
         url = f.get("url") or f["arguments"]["url"]
         period = evidence_day(f) or (f.get("as_of_verified") if f.get("profiles") else "")

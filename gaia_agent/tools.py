@@ -14,6 +14,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 from fastmcp import FastMCP
+from fastmcp.tools import ToolResult
+
+from webagent.rowcheck import NUMBER_HEADERS, normalized, snapshot_date
 
 from webagent.research import usable_url
 from webagent.server import calculate, web_search
@@ -113,6 +116,74 @@ async def wiki_revision(title: str, date: str, language: str = "en", offset: int
     entry.pop("revision_only", None)
     return {"url": entry.get("permalink", url), "length": len(text), **entry,
             **window(text, offset, "", "", "", "")}
+
+
+def matching_rows(text, needle, key_column):
+    """Use the pipe tables from pages.render. Never cross a table boundary."""
+    target = normalized(needle.strip())
+    for block in re.split(r"(?m)(?=^\| .+\n\| --- )", text):
+        lines = [line[2:-2].split(" | ") for line in block.splitlines()
+                 if line.startswith("| ") and line.endswith(" |")]
+        if len(lines) < 3 or lines[1][0] != "---":
+            continue
+        header = lines[0]
+        keys = {normalized(key_column)} if key_column else NUMBER_HEADERS
+        key = next((h for h in header if normalized(h) in keys), None)
+        rows = [dict(zip(header, row)) for row in lines[2:]]
+        matches = {i for i, row in enumerate(rows)
+                   if any(target in normalized(cell) for cell in row.values())}
+
+        def number(row):
+            value = row.get(key, "").lstrip("#").strip()
+            return int(value) if re.fullmatch(r"[+-]?\d{1,15}", value) else None
+
+        neighbors = {n + delta for i in matches if (n := number(rows[i])) is not None
+                     for delta in (-1, 1)}
+        for i, row in enumerate(rows):
+            if i in matches or number(row) in neighbors:
+                yield row
+
+
+async def table_result(source, needle, key_column, date, offset):
+    if offset < 0 or not needle.strip():
+        raise ValueError("Expected a needle and nonnegative offset")
+    url = source if "://" in source else wiki_url(source, "en")
+    if not usable_url(url):
+        raise ValueError("Invalid source")
+    entry = dict(tables_only=True, as_of=end_date(date) if date else "", url=url)
+    text = await read_text(url, entry)
+    stamp = entry.get("revision_timestamp") or snapshot_date(url) or entry.get("snapshot_date")
+    if date and not (stamp and stamp[:10] <= entry["as_of"]):
+        raise ToolError("No matching historical table")
+    rows = list(matching_rows(text, needle, key_column))
+    entry["next_offset"] = offset + 30 if len(rows) > offset + 30 else None
+    return rows[offset : offset + 30], entry
+
+
+async def table_find(source: str, needle: str, key_column: str = "", date: str = "",
+                     offset: int = 0) -> list[dict]:
+    rows, _ = await table_result(source, needle, key_column, date, offset)
+    return rows
+
+
+@app.tool(name="table_find")
+async def table_tool(source: str, needle: str, key_column: str = "", date: str = "",
+                     offset: int = 0) -> ToolResult:
+    """Find table rows by text and exact numeric neighbors in a URL or Wikipedia title."""
+    rows, entry = await table_result(source, needle, key_column, date, offset)
+    return ToolResult(content=rows, structured_content={"result": rows},
+                      meta={"fastmcp": {"wrap_result": True}, "source": entry})
+
+
+def table_text(rows):
+    lines = []
+    previous = None
+    for row in rows:
+        if list(row) != previous:
+            previous = list(row)
+            lines.append("| " + " | ".join(row) + " |")
+        lines.append("| " + " | ".join(row.values()) + " |")
+    return "\n".join(lines)
 
 
 def clip(v, a, b):

@@ -34,7 +34,7 @@ from .errors import (
 from .memory import recall, schedule
 from .pages import cutoff
 from .roster import is_pitchers, linked_profiles, official_rows
-from .tools import app, local, video_id
+from .tools import app, local, table_text, video_id
 from .validation import action_key, require_date, roster_check, validate_answer, validate_plan
 
 
@@ -541,6 +541,11 @@ async def graph(client, q, name, limit, trace, llm):
         ]:
             if re.search(pattern, words):
                 choices.insert(0, key)
+        if not decoded and (
+            re.search(r"\b(?:before and after|next to|adjacent)\b", words)
+            or re.search(r"\b(?i:number of)\s+[A-ZÀ-Þ]\w+", q)
+        ):
+            choices.insert(0, "table_find")
         if cutoff(q) and not decoded:
             choices.insert(0, "wiki_revision")
         if name:
@@ -557,7 +562,7 @@ async def graph(client, q, name, limit, trace, llm):
             choices = [
                 k
                 for k in choices
-                if k not in ("web_search", "open_source", "wiki_revision", "youtube_transcript")
+                if k not in ("web_search", "open_source", "wiki_revision", "table_find", "youtube_transcript")
             ]
         catalog = {k: tools[k].inputSchema for k in choices[:6] if k not in unavailable}
         role = "planner" if not s["facts"] else "reasoning"
@@ -565,7 +570,7 @@ async def graph(client, q, name, limit, trace, llm):
             role = "analyzer"
         elif prev and prev.tool == "web_search":
             role = "research"
-        elif prev and prev.tool in FILES | {"open_source", "youtube_transcript"}:
+        elif prev and prev.tool in FILES | {"open_source", "wiki_revision", "table_find", "youtube_transcript"}:
             role = "extraction"
         prompt = (
             "Describe factual subgoals in plan and missing, never tool names or field names. "
@@ -802,7 +807,7 @@ async def graph(client, q, name, limit, trace, llm):
                 and "as_of" in tools[d.tool].inputSchema.get("properties", {})
             ):
                 args["as_of"] = cutoff(q)
-            if d.tool == "wiki_revision" and cutoff(q):
+            if d.tool in {"wiki_revision", "table_find"} and cutoff(q):
                 args["date"] = cutoff(q)
             key = action_key(d.tool, args)
             if key in seen:
@@ -832,6 +837,8 @@ async def graph(client, q, name, limit, trace, llm):
                     ]
             result = await asyncio.wait_for(client.call_tool(d.tool, params), 90)
             data = result.data
+            if d.tool == "table_find" and data:
+                data = {**result.meta["source"], "text": table_text(data)}
             if (
                 d.tool == "youtube_transcript"
                 and isinstance(data, dict)
@@ -863,9 +870,9 @@ async def graph(client, q, name, limit, trace, llm):
                     for hit in data["hits"]
                     if isinstance(hit, dict) and isinstance(hit.get("url"), str)
                 }
-            if d.tool in {"open_source", "wiki_revision"} and not data.get("text", "").strip():
+            if d.tool in {"open_source", "wiki_revision", "table_find"} and not data.get("text", "").strip():
                 raise ToolError("Empty source")
-            if d.tool in {"open_source", "wiki_revision"}:
+            if d.tool in {"open_source", "wiki_revision", "table_find"}:
                 fact["length"] = data.get("length", 0)
                 fact["text"] = data["text"]
                 for k in (

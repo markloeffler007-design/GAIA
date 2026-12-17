@@ -89,6 +89,14 @@ async def read_text(url, entry):
         if entry["tables_only"]:
             from webagent.server import fetch_page
 
+            if entry["as_of"] and not captured:
+                day = entry["as_of"]
+                snapshot = await lookup_snapshot(url, day[:4], int(day[5:7]))
+                if not snapshot or not snapshot_date(snapshot) or snapshot_date(snapshot) > day:
+                    raise ToolError("No matching historical table")
+                entry.update(permalink=snapshot, url=snapshot)
+                return await read_text(snapshot, entry)
+
             html = await fetch_page(url, detailed=True)
             if isinstance(html, bytes):
                 raise ToolError("tables_only requires HTML")
