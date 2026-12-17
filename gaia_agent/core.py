@@ -76,6 +76,7 @@ class State(TypedDict, total=False):
     facts: list[dict]
     feedback: str
     answer: str
+    rejections: int
     stalls: int
     steps: int
 
@@ -702,16 +703,8 @@ async def graph(client, q, name, limit, trace, llm):
             or d.answer == q
         ):
             d = await finish_draft(d, initial)
-        try:
-            if d.tool and d.tool not in catalog:
-                raise ValueError("Select an available tool")
-            order = schedule(d.plan, d.dependencies)
-        except ValueError:
-            reason = (
-                "Choose exactly one of " + ", ".join(catalog) + " or leave tool empty."
-                if d.tool and d.tool not in catalog
-                else "Invalid or cyclic dependencies. Revise plan."
-            )
+        if d.tool and d.tool not in catalog:
+            reason = "Choose exactly one of " + ", ".join(catalog) + " or leave tool empty."
             return dict(
                 order=[],
                 decision=d,
@@ -720,6 +713,12 @@ async def graph(client, q, name, limit, trace, llm):
                 stalls=s["stalls"] + 1,
                 invalid=True,
             )
+        try:
+            order = schedule(d.plan, d.dependencies)
+        except ValueError:
+            order = list(range(1, len(d.plan) + 1))
+            trace.append(dict(action="dependencies_dropped", dependencies=d.dependencies, order=order))
+            d = d.model_copy(update={"dependencies": []})
         return dict(order=order, decision=d, steps=s["steps"] + 1, invalid=False)
 
     async def ground(s):
@@ -984,10 +983,20 @@ async def graph(client, q, name, limit, trace, llm):
         except ValueError as exc:
             trace.append(dict(action="verify_error", **failure(exc)))
             feedback = str(exc)[:180]
-        return {"feedback": feedback, "stalls": s["stalls"] + 1}
+        return {"feedback": feedback, "stalls": s["stalls"] + 1,
+                "rejections": s["rejections"] + 1}
+
+    def stop_reason(s):
+        if s["rejections"] >= 3:
+            return "verify_rejections"
+        if s["steps"] >= limit:
+            return "step_limit"
+        if s["stalls"] >= 4:
+            return "no_progress"
+        return ""
 
     def route(s):
-        if s.get("answer") or s["steps"] >= limit or s["stalls"] >= 4:
+        if s.get("answer") or stop_reason(s):
             return END
         if s["stalls"]:
             trace.append({"action": "replan", "reason": s["feedback"]})
@@ -1012,7 +1021,7 @@ async def graph(client, q, name, limit, trace, llm):
     g.add_conditional_edges("verify", route)
     try:
         result = await g.compile().ainvoke(
-            {"facts": initial, "steps": 0, "stalls": 0},
+            {"facts": initial, "steps": 0, "stalls": 0, "rejections": 0},
             {"recursion_limit": limit * 3 + 3},
         )
     except httpx.ConnectError as exc:
@@ -1030,13 +1039,14 @@ async def graph(client, q, name, limit, trace, llm):
         )
         return answer
     if not result.get("answer"):
-        reason = "step_limit" if result["steps"] >= limit else "no_progress"
+        reason = stop_reason(result)
         trace.append(
             dict(
                 action="stop",
                 reason=reason,
                 steps=result["steps"],
                 stalls=result["stalls"],
+                rejections=result["rejections"],
             )
         )
         facts = [f for f in result["facts"] if f["source"] != "web_search"]
