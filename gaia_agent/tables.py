@@ -260,7 +260,8 @@ def code_for(facts, name, system=""):
     word = "" if word in {"country", "code"} else word
     for f in facts:
         text = f.get("text", "")
-        head = norm(str(f.get("url", "")).replace("_", " ") + " " + text[:200])
+        url = f.get("url") or (f.get("arguments") or {}).get("url", "")
+        head = norm(str(url).replace("_", " ") + " " + text[:200])
         for m in re.finditer(r"([A-ZÀ-Þ][^\n()|]{1,60}?)\s*\(([A-Z]{2,3})\)", text):
             if norm(m[1]).strip() != key:
                 continue
@@ -281,6 +282,18 @@ def code_for(facts, name, system=""):
                     for i in codes:
                         if re.fullmatch(r"[A-Z]{2,3}", r[i].strip()):
                             return {"code": r[i].strip(), "fact_id": f["id"], "position": pos}
+        # A window cut from a code list loses its header: then the page itself must be a list
+        # of codes of the requested system, and the row's first cell is the code.
+        if "code" in head.split() or "codes" in head.split():
+            if word and word not in head.split():
+                continue
+            pos = 0
+            for line in text.split("\n"):
+                cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                if len(cells) >= 2 and re.fullmatch(r"[A-Z]{2,3}", cells[0]) \
+                        and any(norm(c).strip() == key for c in cells[1:3]):
+                    return {"code": cells[0], "fact_id": f["id"], "position": pos}
+                pos += len(line) + 1
     return None
 
 

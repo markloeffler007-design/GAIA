@@ -134,3 +134,63 @@ def test_unopened_hits_newest_search_first():
     seen = {core.state_key("open_source", {"url": "https://a.example/1"}): 2}
     hits = core.unopened_hits(facts, leads, seen, "plain question")
     assert hits == [{"url": "https://b.example/1"}, {"url": "https://a.example/2"}]
+
+
+# Run 7: stuck repeats, irrelevant hits, header-less code lists --------------------------
+
+import pytest  # noqa: E402
+
+from gaia_agent.tables import code_for  # noqa: E402
+from tests.test_work_orders import approving, decision, web  # noqa: E402
+
+JUNK = "https://encyclopedia.example/wiki/Unrelated_Topic"
+DOWN = "https://stats.example/ask/blue-heron-survey-1988"
+GOOD = "https://records.example/blue-heron-survey-1988"
+
+
+@pytest.mark.asyncio
+async def test_repeated_failed_search_opens_relevant_earlier_hits(monkeypatch):
+    opened = web(monkeypatch, {DOWN: None, GOOD: "Blue heron survey 1988. The specimens were deposited in Lund."}, {
+        "blue heron survey 1988 specimens": [
+            dict(url=JUNK, title="Unrelated topic", excerpt="Something else entirely"),
+            dict(url=DOWN, title="Blue heron survey 1988 specimens", excerpt="survey specimens 1988"),
+            dict(url=GOOD, title="Blue heron survey 1988", excerpt="specimens of the survey"),
+        ]})
+
+    def plan(data):
+        if not data["facts"]:
+            return decision("web_search", query="blue heron survey 1988 specimens")
+        if not any(f.get("source") == "open_source" for f in data["facts"]):
+            # The planner insists on a search that never returns anything.
+            return decision("web_search", query="heron paper title")
+        return decision(answer="Lund", citations=[f["id"] for f in data["facts"] if f.get("source") == "open_source"])
+
+    model, _ = approving(plan)
+    trace = []
+    await core.solve("Where were the specimens of the 1988 blue heron survey deposited?", trace, llm=model)
+    assert GOOD in opened and JUNK not in opened
+
+
+def test_hits_must_share_the_query_terms():
+    q = "Carla Moss Sky Weekly March 3 2021"
+    assert not core.relevant_hit(q, "https://en.wikipedia.org/wiki/Sky_Sports", "Sky Sports is a group of channels")
+    assert core.relevant_hit(q, "https://skyweekly.example/articles/x", "By Carla Moss, March 3, 2021")
+    search = dict(id=1, source="web_search", arguments={"query": q})
+    junk = {"1": {"https://a.example/Sky_Sports": "Sky Sports", "https://b.example/Venus": "Venus planet"}}
+    assert core.relevant_leads(search, junk) == ["https://a.example/Sky_Sports"]  # only the provider's top hit
+
+
+def test_failed_hosts_go_last():
+    facts = [dict(id=1, source="web_search", text="x", arguments={"query": "heron survey"})]
+    leads = {"1": {"https://a.example/heron-survey": "heron survey", "https://b.example/heron-survey": "heron survey"}}
+    seen = {core.state_key("open_source", {"url": "https://a.example/other"}): None}
+    assert core.unopened_hits(facts, leads, seen, "q")[0]["url"] == "https://b.example/heron-survey"
+
+
+def test_code_from_a_window_of_a_code_list_page():
+    window = "| [43] |\n| ABX | Alphaland | | [44] |\n| BCY | Betaland | BCZ (1964) | [45] |"
+    fact = dict(id=3, source="open_source", text=window, url="https://wiki.example/List_of_IOC_country_codes")
+    assert code_for([fact], "Betaland", "IOC")["code"] == "BCY"
+    other = dict(fact, url="https://wiki.example/List_of_airport_codes")
+    assert code_for([other], "Betaland", "IOC") is None
+    assert code_for([dict(fact, url="https://wiki.example/Betaland")], "Betaland", "IOC") is None
