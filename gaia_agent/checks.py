@@ -526,6 +526,10 @@ def check_leader(p, answer, cited, facts):
     if found["ties"] > 1:
         return Check(condition, "open", found["fact_id"], reason=f"{found['ties']} rows tie on {found['metric_column']}",
                      next_step="find the tie rule or a more specific table")
+    if found.get("incomplete"):
+        return Check(condition, "open", found["fact_id"],
+                     reason=f"only {found['compared']} complete rows were read; the table goes on or rows are cut",
+                     next_step=f"read the rest of the table (next_offset of fact {found['fact_ids'][-1]})")
     row = found["rows"][0]
     quote = "| " + " | ".join(row) + " |"
     if same_number(answer.replace(",", ""), found["value"].replace(",", "")) or norm(answer) == norm(found["value"]):
@@ -614,6 +618,26 @@ def check_list(p, question, answer):
         return Check(condition, "contradicted", reason="duplicate items")
     if p["alphabetical"] and [norm(x) for x in items] != sorted(norm(x) for x in items):
         return Check(condition, "contradicted", reason="items are not in alphabetical order")
+    if p.get("exclude") or p.get("botanical"):
+        # Membership in the input list says nothing about the category: every item needs a
+        # recorded decision with the property that decides it.
+        decisions = {norm(d["item"]): d for d in p.get("decisions") or []}
+        if not decisions:
+            return Check(condition, "open", reason="no per-item decision with the deciding property",
+                         next_step="decide each item by the property the exclusion names")
+        chosen = {norm(x) for x in items}
+        wrong = [d["item"] for k, d in decisions.items() if k in chosen and d["decision"] != "include"]
+        left = [d["item"] for k, d in decisions.items() if k not in chosen and d["decision"] == "include"]
+        unsure = [d["item"] for d in decisions.values() if d["decision"] == "open"]
+        if wrong or left:
+            why = "; ".join(x for x in (
+                "listed although excluded: " + ", ".join(f"{d} ({decisions[norm(d)]['property']})" for d in wrong)
+                if wrong else "",
+                "left out although included: " + ", ".join(left) if left else "") if x)
+            return Check(condition, "contradicted", reason=why[:200], next_step="list exactly the included items")
+        if unsure:
+            return Check(condition, "open", reason="undecided: " + ", ".join(unsure)[:160],
+                         next_step="decide the open items one by one")
     return Check(condition, "supported", quote=", ".join(items)[:240])
 
 
@@ -787,33 +811,102 @@ def check_award(p, answer, cited):
 SPOKEN = {"youtube_transcript", "audio_transcribe", "transcribe_audio"}
 
 
+VIDEO_ID = re.compile(r"(?:[?&]v=|youtu\.be/|/shorts/|/embed/)([\w-]{11})")
+NON_SPEECH = re.compile(r"^\s*[\[(][^\])]*[\])]\s*$|^\s*$")
+REPLY_GAP = 8.0
+
+
+def _video_of(f, data):
+    for value in (data.get("video"), (f.get("arguments") or {}).get("video"),
+                  *(h.get("url", "") for h in data.get("hits") or [] if isinstance(h, dict))):
+        value = str(value or "")
+        if re.fullmatch(r"[\w-]{11}", value):
+            return value
+        m = VIDEO_ID.search(value)
+        if m:
+            return m[1]
+    return ""
+
+
+def _replies(rows, want, answer, consecutive=True):
+    """(said, reply text, line segment, reply segment) for each segment that speaks the quoted line."""
+    out = []
+    for i, r in enumerate(rows):
+        if len(want & terms(str(r.get("text", "")))) < 0.6 * len(want):
+            continue
+        if "following" in r:
+            following = str(r.get("following", ""))
+            # Search hits carry the next segments as context: the reply must open them.
+            m = re.search(re.escape(answer.strip()), following, re.I) if answer.strip() else None
+            said = bool(following) and phrase_in(answer, following) and (m is None or m.start() <= 80)
+            out.append((said, following, r, None))
+            continue
+        nxt = next((x for x in rows[i + 1:] if not NON_SPEECH.match(str(x.get("text", "")))), None)
+        if nxt is None or not consecutive:
+            # Filtered search hits are not neighbours: the next hit is not the reply.
+            out.append((False, "", r, None))
+            continue
+        gap = float(nxt.get("start", 0) or 0) - float(r.get("end", r.get("start", 0)) or 0)
+        first = str(nxt.get("text", ""))
+        k = rows.index(nxt)
+        second = next((x for x in rows[k + 1:] if not NON_SPEECH.match(str(x.get("text", "")))), None)
+        both = first + " " + str(second.get("text", "")) if second else first
+        said = gap <= REPLY_GAP and (phrase_in(answer, first) or (
+            second is not None and phrase_in(answer, both) and not phrase_in(answer, str(second.get("text", "")))))
+        out.append((said, first if gap <= REPLY_GAP else "", r, nxt))
+    return out
+
+
 def check_reply(p, answer, cited):
-    """The answer is spoken right after the quoted line in a timestamped transcript."""
+    """The answer is spoken right after the quoted line, in the asked video's transcript.
+
+    Two formats: search hits with the following segments attached, and a complete,
+    time-ordered transcript where the reply is the next spoken segment (automatic captions
+    may overlap). The video ID must match the question's, a long pause breaks the link,
+    and a line said twice with different replies stays open.
+    """
     condition = f"the answer is the reply that follows \"{p['line']}\" in the transcript"
     want = terms(p["line"])
-    heard = None
+    if not want:
+        return None
+    asked = p.get("video", "")
+    found, other_video = [], False
     for f in primary(cited):
         try:
             data = json.loads(f["text"])
         except (TypeError, ValueError):
             continue
-        hits = data.get("hits") if isinstance(data, dict) else None
-        for h in hits or []:
-            if not isinstance(h, dict) or not want:
-                continue
-            if len(want & terms(str(h.get("text", "")))) < 0.6 * len(want):
-                continue
-            following = str(h.get("following", ""))
-            if following and phrase_in(answer, following):
-                pos = max(0, f["text"].find(following[:40]))
-                return Check(condition, "supported", f["id"], pos, following[:240])
-            heard = heard or (f, following)
-    if heard:
-        f, following = heard
-        return Check(condition, "open", f["id"], quote=following[:200],
-                     reason="the words after the quoted line do not contain the answer",
-                     next_step="read the transcript segment right after the quoted line")
-    return None
+        if not isinstance(data, dict) or not isinstance(data.get("hits"), list):
+            continue
+        vid = _video_of(f, data)
+        if asked and vid and vid != asked:
+            other_video = True
+            continue
+        rows = [h for h in data["hits"] if isinstance(h, dict)]
+        needle = str((f.get("arguments") or {}).get("needle", "")).strip()
+        consecutive = data["consecutive"] if isinstance(data.get("consecutive"), bool) else not needle
+        found += [(f, *r) for r in _replies(rows, want, answer, consecutive)]
+    if not found:
+        if other_video:
+            return Check(condition, "open", reason="the transcript belongs to another video",
+                         next_step="read the transcript of the video named in the question")
+        return None
+    good = [x for x in found if x[1]]
+    replies = {norm(x[2]) for x in found if x[2]}
+    if good and len(good) == len(found):
+        f, _, reply, line, nxt = good[0]
+        pos = max(0, f["text"].find(reply[:40]))
+        when = f" at {nxt.get('start')}s after the line at {line.get('start')}s" if nxt else ""
+        return Check(condition, "supported", f["id"], pos, reply[:240], f"reply{when}")
+    f, _, reply, line, _ = (good or found)[0]
+    if good and len(replies) > 1:
+        return Check(condition, "open", f["id"], quote=reply[:200],
+                     reason=f"the line is said {len(found)} times with different replies",
+                     next_step="read the context of each occurrence to tell which one the question means")
+    return Check(condition, "open", f["id"], quote=reply[:200],
+                 reason="the words right after the quoted line do not contain the answer"
+                 if reply else "no spoken reply follows the quoted line closely",
+                 next_step="read the transcript segment right after the quoted line")
 
 
 ADDRESS = re.compile(r"\b(?:address|e-?mail|correspond\w*|affiliation|tel\.?|fax)\b", re.I)
@@ -904,8 +997,8 @@ def derive(question, p, facts):
         lp = p["leader"]
         scope = scope_terms(lp["scope"]) + [t for t in terms(lp["member"]) if not t.isdigit()][:1]
         found = leader(pf, lp["metric"], lp["target"], lp["extreme"], scope)
-        if found.get("value") and found["ties"] == 1:
-            return dict(answer=found["value"], citations=[found["fact_id"]], method="table_leader",
+        if found.get("value") and found["ties"] == 1 and not found.get("incomplete"):
+            return dict(answer=found["value"], citations=found["fact_ids"], method="table_leader",
                         detail={k: found[k] for k in ("metric_column", "target_column", "metric_value")})
     if "rank" in p and not p["rank"]["code"]:
         rp = p["rank"]

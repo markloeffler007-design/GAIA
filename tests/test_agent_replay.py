@@ -153,23 +153,26 @@ async def test_species_uses_local_frames_and_observation_ids(monkeypatch, tmp_pa
 async def test_video_download_requires_opt_in(monkeypatch, tmp_path):
     monkeypatch.setenv("GAIA_DATA", str(tmp_path))
     monkeypatch.delenv("GAIA_VIDEO_DOWNLOAD", raising=False)
+    calls = []
 
     async def offline(*args, **kwargs):
+        calls.append(args)
         raise RuntimeError("offline")
 
     trace = []
-    # A missing video no longer ends the task. The planner continues with other sources.
-    with pytest.raises(RuntimeError, match="offline"):
-        await solve(
-            "Maximum number of species simultaneously in https://www.youtube.com/watch?v=abcdefghijk",
-            trace,
-            llm=offline,
-        )
+    # Without frames, an on-camera count ends empty with the reason and a hint; no text research.
+    assert await solve(
+        "Maximum number of species simultaneously in https://www.youtube.com/watch?v=abcdefghijk",
+        trace,
+        llm=offline,
+    ) == ""
     actions = [e["action"] for e in trace]
     error = actions.index("video_error")
-    assert actions[error + 1] == "video_fallback"
     assert trace[error]["traceback"]
-    assert not any(e["action"] == "partial" for e in trace)
+    assert actions[error + 1] == "video_unavailable"
+    assert "GAIA_VIDEO_DOWNLOAD=1" in trace[error + 1]["hint"]
+    assert trace[-1]["action"] == "partial" and trace[-1]["reason"] == "video_unavailable"
+    assert not calls  # no planner or verifier call could approve a text number
 
 
 @pytest.mark.asyncio

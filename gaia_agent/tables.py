@@ -80,37 +80,115 @@ def name_column(header):
     return 0
 
 
+def joined_pages(facts):
+    """Consecutive reads of one page (offset chunks) joined into one text, overlap removed,
+    so a table that crosses a chunk boundary is parsed as one table. Other facts pass through."""
+    groups, out = {}, []
+    for f in facts:
+        args = f.get("arguments") or {}
+        url = f.get("url") or args.get("url")
+        if f.get("source") != "open_source" or not url:
+            out.append(f)
+            continue
+        key = (url, bool(args.get("tables_only")), args.get("find", ""), args.get("section", ""))
+        groups.setdefault(key, []).append(f)
+    for chunks in groups.values():
+        chunks.sort(key=lambda f: int((f.get("arguments") or {}).get("offset") or f.get("offset") or 0))
+        text, end, ids = "", None, []
+        for f in chunks:
+            start = int((f.get("arguments") or {}).get("offset") or f.get("offset") or 0)
+            part = f.get("text", "")
+            if end is not None and start < end:
+                part = part[end - start:]  # remove the part read twice
+            elif end is not None and start > end:
+                part = "\n" + part  # a gap: never glue two distant rows together
+            text += part
+            end = start + len(f.get("text", "")) if end is None or start + len(f.get("text", "")) > end else end
+            ids.append(f["id"])
+        last = chunks[-1]
+        out.append(dict(chunks[0], text=text, ids=ids, next_offset=last.get("next_offset")))
+    return out
+
+
+SEASON = re.compile(r"\b(?:season|year|yr)\b", re.I)
+RANK_HEAD = re.compile(r"^(?:#|rk|rank|no\.?|)$", re.I)
+
+
+def _ordered_by_rank(t, m, extreme):
+    """The table lists rows by rank (1, 2, 3 ...) and the metric never improves down the list:
+    then the first row leads even if later rows were not read."""
+    if not t["rows"] or not RANK_HEAD.match(norm(t["header"][0]).strip(" .")):
+        return False
+    ranks = [number(r[0]) for r in t["rows"]]
+    values = [number(r[m]) if m < len(r) else None for r in t["rows"]]
+    if any(v is None for v in ranks) or ranks[0] != 1 or ranks != sorted(ranks):
+        return False
+    known = [v for v in values if v is not None]
+    worse = (lambda a, b: a >= b) if extreme == "max" else (lambda a, b: a <= b)
+    return all(worse(a, b) for a, b in zip(known, known[1:]))
+
+
 def leader(facts, metric, target, extreme, scope_terms=()):
     """Select the leading row by metric and read target in the same row.
 
+    Consecutive chunks of a page are joined first. Rows of another season are left out,
+    total rows never compete, and a maximum over an incomplete row set (cut rows, unread
+    continuation) is reported as incomplete unless the table proves its order by rank.
     Returns a dict with fact id, table heading, row, value and ties, or a reason.
     """
     best = None
     reasons = []
-    for f in facts:
+    years = [s for s in scope_terms if re.fullmatch(r"1[89]\d\d|20\d\d", s)]
+    for f in joined_pages(facts):
         source = norm(" ".join(str(f.get(k, "")) for k in ("url", "title")) + " " + f.get("text", "")[:400])
-        for t in tables(f.get("text", "")):
+        found = tables(f.get("text", ""))
+        for t in found:
             m, c = column(t["header"], metric), column(t["header"], target)
             if m is None or c is None or m == c:
                 continue
+            # Rows split off by a gap in the text form a "table" whose header is a data row:
+            # the table above is then only partly visible.
+            fragments = [u for u in found if u is not t and u["start"] > t["start"]
+                         and sum(number(x) is not None for x in u["header"]) >= 2]
             missing = [s for s in scope_terms if s not in source and s not in norm(t["heading"])]
             if missing:
                 reasons.append(f"fact {f['id']}: table lacks scope {', '.join(missing)}")
                 continue
-            rows = [r for r in t["rows"] if len(r) == len(t["header"]) and number(r[m]) is not None
-                    and not re.search(r"\b(?:total|totals|team|average)\b", norm(" ".join(r[:2])))]
-            if not rows:
+            season = next((i for i, h in enumerate(t["header"]) if SEASON.search(norm(h))), None)
+            complete, cut, other = [], 0, 0
+            for r in t["rows"]:
+                if re.search(r"\b(?:total|totals|team|average|league)\b", norm(" ".join(r[:3]))):
+                    continue
+                if len(r) != len(t["header"]):
+                    # A data row with missing cells (cut at a chunk end) leaves its value unknown.
+                    cut += len(r) < len(t["header"]) and any(number(x) is not None for x in r)
+                    continue
+                if season is not None and years and not any(y in r[season] for y in years):
+                    other += 1
+                    continue
+                if number(r[m]) is not None:
+                    complete.append(r)
+            if not complete:
                 continue
             pick = max if extreme == "max" else min
-            top = pick(number(r[m]) for r in rows)
-            ties = [r for r in rows if number(r[m]) == top]
-            result = dict(fact_id=f["id"], header=t["header"], heading=t["heading"], metric_column=t["header"][m],
+            top = pick(number(r[m]) for r in complete)
+            ties = [r for r in complete if number(r[m]) == top]
+            ordered = _ordered_by_rank(dict(t, rows=[r for r in t["rows"] if len(r) == len(t["header"])]),
+                                       m, extreme)
+            text = f.get("text", "")
+            last = t["positions"][-1] if t["positions"] else t["start"]
+            at_end = not text[last:].split("\n", 1)[-1].strip() if "\n" in text[last:] else True
+            # The table may go on beyond what was read: the page continues right after its last row.
+            unread = f.get("next_offset") is not None and at_end
+            incomplete = (cut > 0 or unread or bool(fragments)) and not ordered
+            result = dict(fact_id=f["id"], fact_ids=f.get("ids") or [f["id"]], header=t["header"], heading=t["heading"], metric_column=t["header"][m],
                           target_column=t["header"][c], rows=ties, metric_value=str(top),
-                          value=ties[0][c].strip() if len(ties) == 1 else "", ties=len(ties))
-            if best is None or len(rows) > best.get("_n", 0):
-                best = dict(result, _n=len(rows))
+                          value=ties[0][c].strip() if len(ties) == 1 else "", ties=len(ties),
+                          compared=len(complete), other_season=other, cut_rows=cut,
+                          incomplete=bool(incomplete), ordered=ordered)
+            if best is None or (not result["incomplete"], len(complete)) > (not best["incomplete"], best["compared"]):
+                best = result
     if best:
-        best.pop("_n")
         return best
     return {"reason": "; ".join(reasons) or f"no opened table has columns for {metric} and {target}"}
 

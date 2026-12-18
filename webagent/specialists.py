@@ -449,6 +449,22 @@ def review_peaks(observations, window, total, end_zone=None):
     return stable, [records[i] for i in sorted(records)]
 
 
+# Animals that are never birds. A question about bird species does not count them.
+NOT_BIRDS = {"seal", "sea lion", "walrus", "whale", "dolphin", "orca", "porpoise", "fish", "shark", "krill",
+             "squid", "crab", "lobster", "shrimp", "starfish", "jellyfish", "human", "person", "people", "man",
+             "woman", "child", "dog", "cat", "fox", "bear", "polar bear", "deer", "reindeer", "rabbit", "mouse",
+             "rat", "squirrel", "otter", "beaver", "horse", "cow", "sheep", "goat", "pig", "frog", "toad",
+             "snake", "lizard", "turtle", "tortoise", "insect", "butterfly", "bee", "spider", "bat"}
+
+
+def not_in_group(name, question):
+    """The labelled animal is outside the asked group (only birds are checked)."""
+    if not re.search(r"\bbirds?\b", question, re.I):
+        return False
+    words = name.split()
+    return any(" ".join(words[i:]) in NOT_BIRDS for i in range(len(words)))
+
+
 def species_names(labels, question):
     names = set()
     for label in labels:
@@ -457,6 +473,8 @@ def species_names(labels, question):
         name = re.sub(
             r"(penguin|albatross|gull|duck|petrel|seal)(?:es|s)$", r"\1", name
         )
+        if not_in_group(name, question):
+            continue
         if name in {
             "",
             "unknown",

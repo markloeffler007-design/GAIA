@@ -151,21 +151,31 @@ def abbreviation_before(line, end):
     return False
 
 
+SEPARATOR = re.compile(r"\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?")
+
+
 def units(text):
     """Split rendered text into sentences, table rows, headings and page markers."""
     out = []
     table = -1
     previous_row = False
     pos = 0
-    for line in text.split("\n"):
+    lines = text.split("\n")
+    for n, line in enumerate(lines):
         start, end = pos, pos + len(line)
         pos = end + 1
         stripped = line.strip()
         if not stripped:
             previous_row = False
             continue
-        if stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 3:
-            if re.fullmatch(r"\|(?:\s*:?-{2,}:?\s*\|)+", stripped):
+        bounded = stripped.startswith("|") and stripped.endswith("|")
+        # Some renderers drop the outer bars ("1 | | Name | 75"); such lines count as rows
+        # only inside a table that started with a bounded line or a separator, or as a header
+        # right above a separator line.
+        above_separator = n + 1 < len(lines) and bool(SEPARATOR.fullmatch(lines[n + 1].strip()))
+        if stripped.count("|") >= 2 and (bounded or stripped.startswith("|") or previous_row or above_separator) \
+                and (stripped.count("|") >= 3 or above_separator or SEPARATOR.fullmatch(stripped)):
+            if SEPARATOR.fullmatch(stripped):
                 previous_row = True
                 continue
             if not previous_row:
@@ -206,8 +216,36 @@ def cells(line):
     return [c.strip() for c in line.strip().strip("|").split("|")]
 
 
+GENERIC_HEADER = re.compile(r"^(?:column\s*\d+|col\s*\d+|)$", re.I)
+
+
+def _is_label_row(row):
+    """A header-like row: three or more filled cells, none of them a number."""
+    filled = [c for c in row if c.strip()]
+    return len(filled) >= 3 and not any(re.fullmatch(r"[+-]?[\d.,%]+", c.strip()) for c in filled)
+
+
+def _align(row, header):
+    """Rows rendered without outer bars may carry extra empty cells (rank, picture) up front.
+    Drop exactly that many leading empty cells so values stay under their headers."""
+    extra = len(row) - len(header)
+    if extra <= 0:
+        return row
+    out, dropped = [], 0
+    for i, c in enumerate(row):
+        if dropped < extra and not c.strip() and i < extra + 2:
+            dropped += 1
+            continue
+        out.append(c)
+    return out if dropped == extra else row
+
+
 def tables(text):
-    """Markdown tables as dicts with header, rows and the absolute row positions."""
+    """Markdown tables as dicts with header, rows and the absolute row positions.
+
+    Generic headers ("Column 1 … Column N") give way to the first label row below them;
+    title rows (one filled cell) and repeated header rows are skipped; empty cells stay.
+    """
     found = {}
     for u in units(text):
         if u.kind == "header":
@@ -216,6 +254,13 @@ def tables(text):
         elif u.kind == "row" and u.table in found:
             t = found[u.table]
             row = cells(u.text)
+            if all(GENERIC_HEADER.match(h.strip()) for h in t["header"]):
+                if _is_label_row(row):
+                    t["header"], t["rows"], t["positions"] = row, [], []
+                continue
+            if row == t["header"] or (len(t["header"]) >= 3 and sum(1 for c in row if c.strip()) <= 1):
+                continue
+            row = _align(row, t["header"])
             key = tuple(row)
             # Overlapping reads repeat rows. Keep the first copy only.
             if key in {tuple(r) for r in t["rows"]}:

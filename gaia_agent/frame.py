@@ -114,7 +114,8 @@ def patterns(q, name=""):
                       r"to\s+(?:the\s+)?(?:question\s+|line\s+|remark\s+)?[\"\u201c]([^\"\u201d]{3,120}?)[\"\u201d]",
                       text, re.I)
     if reply:
-        found["reply"] = {"line": reply[1].strip(" ?!.")}
+        video = re.search(r"(?:[?&]v=|youtu\.be/|/shorts/|/embed/)([\w-]{11})", text)
+        found["reply"] = {"line": reply[1].strip(" ?!."), "video": video[1] if video else ""}
     where = re.match(r"\s*where\s+(?:was|were|is|are|had|has|have)\s+.+\b(\w{4,}ed)\b[^?]*\?", text, re.I)
     if where:
         word = where[1].lower()
@@ -192,8 +193,16 @@ def patterns(q, name=""):
                                        r"without (?:adjectives|descriptions|attributes)", text, re.I))}
     items = input_list(q)
     if items and re.search(r"\b(?:list|which|only|just|alphabeti[sz]e|categor)", text, re.I):
+        category = re.search(r"\b(?:list|lists) of (?:just |only )?(?:the )?([a-z]+)|"
+                             r"\b(?:just|only) the ([a-z]+)\b", text, re.I)
+        exclude = re.search(r"\b(?:no|not any|never|without|except|excluding|exclude)\s+"
+                            r"((?:botanical|culinary|[a-z]+)\s+)?([a-z]+s)\b(?=[^.?!]*\b(?:list|end up|on|in)\b)",
+                            text, re.I)
         found["list"] = {"items": items,
-                         "alphabetical": bool(re.search(r"alphabeti", text, re.I))}
+                         "alphabetical": bool(re.search(r"alphabeti", text, re.I)),
+                         "category": ((category[1] or category[2]) if category else "").lower(),
+                         "exclude": " ".join(" ".join(x for x in (exclude.groups() if exclude else ()) if x).split()).lower(),
+                         "botanical": bool(re.search(r"\bbotan", text, re.I))}
     return found
 
 
