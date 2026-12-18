@@ -126,18 +126,20 @@ def test_compact_query_keeps_names_codes_and_labels():
     assert "01/02/2023" not in words and "the" not in words and len(words) <= 12
 
 
-def test_unopened_hits_newest_search_first():
+def test_unopened_hits_best_match_first_newest_search_on_ties():
     facts = [dict(id=1, source="web_search", text="x"), dict(id=2, source="open_source", text="y"),
              dict(id=3, source="web_search", text="z")]
-    leads = {"1": {"https://a.example/1": "A", "https://a.example/2": "B"},
-             "3": {"https://b.example/1": "C"}}
+    leads = {"1": {"https://a.example/1": "heron survey", "https://a.example/2": "heron survey",
+                   "https://a.example/3": "heron survey 1988 specimens"},
+             "3": {"https://b.example/1": "heron survey"}}
     seen = {core.state_key("open_source", {"url": "https://a.example/1"}): 2}
-    hits = core.unopened_hits(facts, leads, seen, "plain question")
-    assert hits == [{"url": "https://b.example/1"}, {"url": "https://a.example/2"}]
+    hits = core.unopened_hits(facts, leads, seen, "Where are the specimens of the 1988 heron survey?")
+    assert hits == [{"url": "https://a.example/3"}, {"url": "https://b.example/1"}, {"url": "https://a.example/2"}]
 
 
 # Run 7: stuck repeats, irrelevant hits, header-less code lists --------------------------
 
+import httpx  # noqa: E402
 import pytest  # noqa: E402
 
 from gaia_agent.tables import code_for  # noqa: E402
@@ -171,13 +173,15 @@ async def test_repeated_failed_search_opens_relevant_earlier_hits(monkeypatch):
     assert GOOD in opened and JUNK not in opened
 
 
-def test_hits_must_share_the_query_terms():
-    q = "Carla Moss Sky Weekly March 3 2021"
-    assert not core.relevant_hit(q, "https://en.wikipedia.org/wiki/Sky_Sports", "Sky Sports is a group of channels")
-    assert core.relevant_hit(q, "https://skyweekly.example/articles/x", "By Carla Moss, March 3, 2021")
-    search = dict(id=1, source="web_search", arguments={"query": q})
-    junk = {"1": {"https://a.example/Sky_Sports": "Sky Sports", "https://b.example/Venus": "Venus planet"}}
-    assert core.relevant_leads(search, junk) == ["https://a.example/Sky_Sports"]  # only the provider's top hit
+def test_hits_are_ranked_by_shared_terms_and_noise_is_dropped():
+    q = "Who wrote the 2021 Sky Weekly article by Carla Moss?"
+    search = dict(id=1, source="web_search", arguments={"query": "Carla Moss Sky Weekly 2021"})
+    leads = {"1": {"https://a.example/Venus": "Venus planet",
+                   "https://b.example/Polska_strona": "Strona (Moss)",
+                   "https://c.example/articles/x": "Sky Weekly, by Carla Moss, 2021"}}
+    assert core.relevant_leads(search, leads, q) == ["https://c.example/articles/x", "https://b.example/Polska_strona"]
+    junk = {"1": {"https://a.example/Venus": "Venus planet", "https://b.example/Mars": "Mars planet"}}
+    assert core.relevant_leads(search, junk, q) == ["https://a.example/Venus"]  # only the provider's top hit
 
 
 def test_failed_hosts_go_last():
@@ -194,3 +198,70 @@ def test_code_from_a_window_of_a_code_list_page():
     other = dict(fact, url="https://wiki.example/List_of_airport_codes")
     assert code_for([other], "Betaland", "IOC") is None
     assert code_for([dict(fact, url="https://wiki.example/Betaland")], "Betaland", "IOC") is None
+
+
+# Run 8: noise-only searches, failing pages, repeats after automatic reads ---------------
+
+NOISE = [dict(url="https://wiki.example/Planet", title="Planet", excerpt="A planet is a large body"),
+         dict(url="https://wiki.example/Film_series", title="Film series", excerpt="A film series")]
+ARTICLE = "https://news.example/2021/03/heron-survey-results"
+
+
+@pytest.mark.asyncio
+async def test_noise_only_search_runs_once_more_after_other_evidence(monkeypatch):
+    rounds = []
+    opened = web(monkeypatch, {"https://wiki.example/Planet": "A planet is a large body.",
+                               "https://wiki.example/Film_series": "A film series.",
+                               ARTICLE: "Heron survey results 2021. The specimens were deposited in Lund."})
+    from webagent import server
+
+    def providers(http, query):
+        rounds.append(query)
+        first = rounds.count(query) == 1
+
+        async def paused():
+            raise httpx.ReadTimeout("paused")
+
+        async def found():
+            if first:
+                return NOISE  # the first round of every query only reaches a full-text index
+            return [dict(url=ARTICLE, title="Heron survey results 2021", excerpt="heron survey specimens")]
+        if first:
+            yield "main", paused()
+        yield "fulltext", found()
+
+    monkeypatch.setattr(server, "providers", providers)
+
+    def plan(data):
+        opened_ids = [f["id"] for f in data["facts"] if f.get("source") == "open_source"]
+        if any("Lund" in str(f) for f in data["facts"]):
+            return decision(answer="Lund", citations=opened_ids)
+        return decision("web_search", query="heron survey results 2021 specimens")
+
+    model, _ = approving(plan)
+    trace = []
+    await core.solve("Where were the specimens of the 2021 heron survey deposited?", trace, mode="planned",
+                     llm=model)
+    assert ARTICLE in opened
+    assert any(e["action"] == "retry_search" for e in trace)
+
+
+@pytest.mark.asyncio
+async def test_failing_new_pages_do_not_stop_while_found_pages_remain(monkeypatch):
+    urls = [f"https://site{i}.example/heron-survey-specimens" for i in range(5)]
+    pages = {u: None for u in urls[:4]}
+    pages[urls[4]] = "Heron survey. The specimens were deposited in Lund."
+    opened = web(monkeypatch, pages, {"heron survey specimens": [
+        dict(url=u, title="Heron survey specimens", excerpt="heron survey specimens") for u in urls]})
+
+    def plan(data):
+        if any("Lund" in str(f) for f in data["facts"]):
+            return decision(answer="Lund", citations=[f["id"] for f in data["facts"] if f.get("source") == "open_source"])
+        if not data["facts"]:
+            return decision("web_search", query="heron survey specimens")
+        return decision("open_source", url=urls[0])  # the planner keeps naming the first, failing hit
+
+    model, _ = approving(plan)
+    trace = []
+    await core.solve("Where were the heron survey specimens deposited?", trace, mode="planned", llm=model)
+    assert urls[4] in opened

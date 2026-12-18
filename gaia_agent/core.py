@@ -969,40 +969,40 @@ def failed_hosts(seen):
     return out
 
 
-def relevant_hit(query, url, text):
-    """A hit shares at least 30 % (and two) of the query's terms in its title, excerpt or URL."""
-    want = terms(query)
-    if not want:
-        return True
+def hit_score(url, text, query, q=""):
+    """Terms of the question or the search query that a hit's title, excerpt or URL repeats."""
     have = terms(text + " " + re.sub(r"[/_:.?=&%-]+", " ", url))
-    return len(want & have) >= max(1, -(-3 * len(want) // 10))
+    return len((terms(query) | terms(q)) & have)
 
 
 def search_query(fact):
     return str((fact.get("arguments") or {}).get("query", ""))
 
 
-def relevant_leads(fact, leads):
-    """URLs of a search worth opening: the hits that share the query's terms, else only the top hit."""
+def relevant_leads(fact, leads, q=""):
+    """URLs of a search worth opening, best match first: hits sharing no term of the question or
+    query are dropped (full-text search noise); if no hit shares any, only the provider's top hit."""
     hits = leads.get(str(fact.get("id")), {})
     if fact.get("source") != "web_search":
         return list(hits)
-    good = [url for url, text in hits.items() if relevant_hit(search_query(fact), url, text)]
+    scored = [(hit_score(url, text, search_query(fact), q), i, url) for i, (url, text) in enumerate(hits.items())]
+    good = [url for score, _, url in sorted(scored, key=lambda x: (-x[0], x[1])) if score > 0]
     return good or list(hits)[:1]
 
 
 def unopened_hits(facts, leads, seen, q):
-    """Relevant search hits not opened yet, newest search first; hosts that already failed go last."""
+    """Unopened hits of all searches, best match first (newer search on ties); failed hosts last."""
     out = []
-    for f in reversed(facts):
-        if f.get("source") != "web_search":
-            continue
-        for url in relevant_leads(f, leads):
+    searches = [f for f in facts if f.get("source") == "web_search"]
+    for age, f in enumerate(reversed(searches)):
+        for rank_, url in enumerate(relevant_leads(f, leads, q)):
             args = {"url": url, **({"as_of": cutoff(q)} if cutoff(q) else {})}
-            if state_key("open_source", args) not in seen and {"url": url} not in out:
-                out.append({"url": url})
+            if state_key("open_source", args) in seen or any(u == url for *_, u in out):
+                continue
+            out.append((-hit_score(url, leads[str(f["id"])][url], search_query(f), q), age, rank_, url))
     bad = failed_hosts(seen)
-    return [a for a in out if host(a["url"]) not in bad] + [a for a in out if host(a["url"]) in bad]
+    ordered = [{"url": u} for *_, u in sorted(out)]
+    return [a for a in ordered if host(a["url"]) not in bad] + [a for a in ordered if host(a["url"]) in bad]
 
 
 def sanitize_plan(d, tools, q):
@@ -1445,18 +1445,21 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 key = state_key(d.tool, args)
             except (TypeError, AttributeError, KeyError, ValueError):
                 key = None
-            if key in seen and (key not in automatic_reads or d.tool == "web_search"):
+            if key in seen and (key not in automatic_reads or d.tool == "web_search"
+                                or unopened_hits(s["facts"], leads, seen, q)):
                 ref = seen[key]
                 prior = s["facts"][ref - 1] if ref else {}
                 alternatives = [
                     {"url": url}
-                    for url in (relevant_leads(prior, leads) if prior else leads.get(str(ref), {}))
+                    for url in (relevant_leads(prior, leads, q) if prior else leads.get(str(ref), {}))
                     if state_key(
                         "open_source",
                         {"url": url, **({"as_of": cutoff(q)} if cutoff(q) else {})},
                     )
                     not in seen
                 ]
+                bad = failed_hosts(seen)
+                alternatives.sort(key=lambda a: host(a["url"]) in bad)
                 if ref and d.tool == "open_source":
                     read = sum(1 for f in s["facts"] if f["source"] == "open_source"
                                and (f.get("arguments") or {}).get("url") == args.get("url"))
@@ -1659,6 +1662,12 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 args["date"] = cutoff(q)
             key = state_key(d.tool, args)
             summary = key.partition(":")[2][:260]
+            later = seen.get("retry_after:" + key)
+            if key in seen and later is not None and len(s["facts"]) > later:
+                seen.pop("retry_after:" + key)
+                seen["retried:" + key] = None
+                seen.pop(key)
+                trace.append(dict(action="retry_search", after_facts=later))
             if key in seen:
                 ref = seen[key]
                 event.update(duplicate=True, cached=bool(ref), fact_id=ref)
@@ -1701,6 +1710,10 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                         raise
                     event.update(transient=True, retry=retry)
                     if retry + 1 == attempts:
+                        if search and "retried:" + key not in seen:
+                            # Paused or rate-limited providers: the same search may run once more,
+                            # after other calls have added evidence.
+                            seen["retry_after:" + key] = len(s["facts"])
                         raise
                     seen.pop(key, None)
                     trace.append(dict(**event, **failure(exc), error=type(exc).__name__))
@@ -1747,6 +1760,13 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                     for hit in data["hits"]
                     if isinstance(hit, dict) and isinstance(hit.get("url"), str)
                 }
+                want = terms(args.get("query", ""))
+                best = max((hit_score(u, t, args.get("query", "")) for u, t in leads[str(fact["id"])].items()),
+                           default=0)
+                if want and best < 0.3 * len(want) and "retried:" + key not in seen:
+                    # Only full-text noise came back (other providers paused): the same search may run
+                    # once more after other calls have added evidence.
+                    seen["retry_after:" + key] = len(s["facts"]) + 1
             if d.tool in {"open_source", "wiki_revision", "table_find"} and not data.get("text", "").strip():
                 raise ToolError("Empty source")
             if d.tool in {"open_source", "wiki_revision", "table_find"}:
@@ -1831,7 +1851,13 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                     "letters or tables reason over the cited facts and answer directly."
                 )
             event.update(error=type(exc).__name__, detail=detail, **failure(exc))
-            return {**memory, "stalls": s["stalls"] + 1, "feedback": detail}
+            stalls = s["stalls"] + 1
+            if (d.tool == "open_source" and not isinstance(exc, DuplicateActionError)
+                    and unopened_hits(s["facts"], s.get("leads") or {}, seen, q)):
+                # A new page that fails while other found pages remain unread is exploration,
+                # not a stall; the step limit still bounds it.
+                stalls = max(1, s["stalls"])
+            return {**memory, "stalls": stalls, "feedback": detail}
         finally:
             trace.append(
                 dict(**event, duration_ms=round((time.monotonic() - start) * 1000))
