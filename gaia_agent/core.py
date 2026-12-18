@@ -952,17 +952,57 @@ def compact_query(q):
     return " ".join(out[:12])
 
 
+def host(url):
+    return re.sub(r"^www\.", "", re.sub(r"^\w+://", "", str(url)).split("/")[0].lower())
+
+
+def failed_hosts(seen):
+    """Hosts where an open_source call already failed (key seen, no fact)."""
+    out = set()
+    for key, ref in seen.items():
+        tool, _, raw = key.partition(":")
+        if tool == "open_source" and ref is None:
+            try:
+                out.add(host(json.loads(raw).get("url", "")))
+            except (ValueError, AttributeError):
+                continue
+    return out
+
+
+def relevant_hit(query, url, text):
+    """A hit shares at least 30 % (and two) of the query's terms in its title, excerpt or URL."""
+    want = terms(query)
+    if not want:
+        return True
+    have = terms(text + " " + re.sub(r"[/_:.?=&%-]+", " ", url))
+    return len(want & have) >= max(1, -(-3 * len(want) // 10))
+
+
+def search_query(fact):
+    return str((fact.get("arguments") or {}).get("query", ""))
+
+
+def relevant_leads(fact, leads):
+    """URLs of a search worth opening: the hits that share the query's terms, else only the top hit."""
+    hits = leads.get(str(fact.get("id")), {})
+    if fact.get("source") != "web_search":
+        return list(hits)
+    good = [url for url, text in hits.items() if relevant_hit(search_query(fact), url, text)]
+    return good or list(hits)[:1]
+
+
 def unopened_hits(facts, leads, seen, q):
-    """Search hits not opened yet, newest search first, best two per search."""
+    """Relevant search hits not opened yet, newest search first; hosts that already failed go last."""
     out = []
     for f in reversed(facts):
         if f.get("source") != "web_search":
             continue
-        for url in list(leads.get(str(f["id"]), {}))[:2]:
+        for url in relevant_leads(f, leads):
             args = {"url": url, **({"as_of": cutoff(q)} if cutoff(q) else {})}
             if state_key("open_source", args) not in seen and {"url": url} not in out:
                 out.append({"url": url})
-    return out
+    bad = failed_hosts(seen)
+    return [a for a in out if host(a["url"]) not in bad] + [a for a in out if host(a["url"]) in bad]
 
 
 def sanitize_plan(d, tools, q):
@@ -1410,7 +1450,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 prior = s["facts"][ref - 1] if ref else {}
                 alternatives = [
                     {"url": url}
-                    for url in leads.get(str(ref), {})
+                    for url in (relevant_leads(prior, leads) if prior else leads.get(str(ref), {}))
                     if state_key(
                         "open_source",
                         {"url": url, **({"as_of": cutoff(q)} if cutoff(q) else {})},
@@ -1431,6 +1471,9 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                             alternatives.append(
                                 dict(url=args["url"], find=target[:120])
                             )
+                if not alternatives and "open_source" in catalog:
+                    # A repeated call that cannot add evidence: open what earlier searches found instead.
+                    alternatives = unopened_hits(s["facts"], leads, seen, q)
                 if alternatives and "open_source" in catalog:
                     automatic_reads[key] = automatic_reads.get(key, 0) + 1
                     replacement = alternatives[0]
@@ -1700,7 +1743,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 if "OpenAI-Dokumentation" in data.get("provider", []):
                     record_heuristic("model_question")
                 leads[str(fact["id"])] = {
-                    hit["url"]: str(hit.get("excerpt", ""))
+                    hit["url"]: " ".join(str(hit.get(k) or "") for k in ("title", "excerpt")).strip()
                     for hit in data["hits"]
                     if isinstance(hit, dict) and isinstance(hit.get("url"), str)
                 }

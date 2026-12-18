@@ -20,6 +20,19 @@ Erledigt sind die Bestandsaufnahme, die Integration der ZIP-Adapter, ein zustand
 
 - Lauf course5b: alle 5 ohne Fehler, aber zwei falsch. Vogelvideo „10“ (richtig 3): Das Bildmodell zählte ganze Pinguinfamilien auf und las Vorschaubilder am Videoende. Aufzählungen (mehr als drei Arten einer Familie) und Sprünge um mehr als eine Art gegenüber allen Nachbarbildern werden jetzt verworfen, Akzente vereinheitlicht. Dinosaurier „ATS“: Der Prüfer schrieb „not about a dinosaur“ und gab trotzdem frei. Zustimmende Urteile mit solchen Einwänden gelten jetzt als Ablehnung, und Prüfer sowie Antwortschritt müssen jede Bedingung der Frage prüfen.
 
+## Auswertung von Lauf 7 (18.12.2026)
+
+Basis `404a65d`, gleiche 20 Aufgaben und Modelle: 15 `ok`, 5 leere Antworten, keine falsche Freigabe in der Offline-Nachprüfung. Die späte Freigabe nach Stopp (`late_accept`) bei der Rollenkette ist belegt: Code- und Modellprüfung zitieren die Besetzungszeile, die Kurzform des Vornamens ist über die Identitätsprüfung mit dem Darsteller aus der zweiten Quelle verbunden. Ursachen der leeren Antworten und Korrekturen:
+
+- Wiederholte Aufrufe ohne Ergebnis: Der Planer wiederholte eine gescheiterte Suche oder eine Seite mit HTTP-Fehler, obwohl eine frühere Suche passende, nie geöffnete Treffer hatte (zwei Aufgaben ohne Primärbeleg). Ein blockierter Wiederholungsaufruf öffnet jetzt den nächsten passenden Treffer früherer Suchen, neueste Suche zuerst, Hosts mit bereits gescheiterten Abrufen zuletzt.
+- Unpassende Treffer: Ein Suchanbieter lieferte Volltexttreffer ohne Bezug zur Anfrage, die nacheinander geöffnet wurden. Treffer müssen jetzt mindestens 30 % der Suchbegriffe in Titel, Auszug oder URL teilen; passt keiner, wird nur der oberste geöffnet.
+- Statistikseite mit HTTP 422: Der Agent blieb danach bei Seiten ohne die gesuchten Spalten. Durch die Trefferreihenfolge nach gescheiterten Hosts kommt jetzt die Statistikseite eines anderen Anbieters aus derselben Suche an die Reihe.
+- Ländercode: Die Code-Liste war geöffnet, aber nur als Ausschnitt ohne Kopfzeile. Ist die Seite selbst eine Code-Liste des verlangten Systems (Adresse oder Seitenanfang), gilt die erste Zelle der Zeile mit dem Namen als Code.
+
+## Prüfung vom 18.12.2026 (nach Lauf 7)
+
+Unter Python 3.12.3 bestanden 431 Tests, darunter ein Ablauftest, in dem der Planer eine erfolglose Suche wiederholt und der Agent trotzdem den passenden früheren Treffer öffnet, ohne den unpassenden zu öffnen.
+
 ## Auswertung von Lauf 6 (18.12.2026)
 
 Basis `5bcec96`, gleiche 20 Aufgaben und Modelle: 12 `ok`, 8 leere Antworten (`partial`), 1.758 s. Neu freigegeben wurden fünf Aufgaben, die in Lauf 5 offen waren (Liste, Tabellensumme, Ort, historische Staatszugehörigkeit, Rolle im Zeilenkopf). Dafür gingen fünf Freigaben aus Lauf 5 verloren. Keine davon wurde falsch freigegeben, sie endeten leer. Ursachen und Korrekturen (generisch, ohne Aufgaben-IDs, Eigennamen oder erwartete Antworten):
