@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 from fastmcp import Client
 
-from .benchmark import diagnose, evaluate, execute, folder, load, prepare, report
+from .benchmark import diagnose, evaluate, execute, folder, load, prepare, report, tasks_from_run
 from .core import BUDGET, models, solve
 from .tools import app
 
@@ -63,6 +63,7 @@ async def main():
         "diagnose",
         "compare",
         "report",
+        "export-tasks",
     ):
         p = sub.add_parser(cmd)
         if cmd in ("ask", "benchmark"):
@@ -81,8 +82,10 @@ async def main():
             p.add_argument("--limit", type=int)
             p.add_argument("--jobs", type=int, choices=range(1, 9), default=1)
             p.add_argument("--run-id", default=uuid.uuid4().hex[:12])
-        if cmd in ("resume", "evaluate", "diagnose", "report"):
+        if cmd in ("resume", "evaluate", "diagnose", "report", "export-tasks"):
             p.add_argument("--run-id", required=True)
+        if cmd == "export-tasks":
+            p.add_argument("--out", required=True, help="Lokale JSON-Datei, z. B. gaia20.json (nicht committen)")
         if cmd in ("evaluate", "report"):
             p.add_argument("--gold")
         if cmd == "report":
@@ -111,6 +114,11 @@ async def main():
         return print(
             json.dumps(diagnose(folder(a.run_id)), indent=2, ensure_ascii=False)
         )
+    if a.cmd == "export-tasks":
+        rows = tasks_from_run(folder(a.run_id))
+        with Path(a.out).open("x", encoding="utf-8") as out:  # never overwrite an existing list
+            json.dump(rows, out, ensure_ascii=False, indent=2)
+        return print(json.dumps({"tasks": len(rows), "out": a.out}))
     if a.cmd == "evaluate":
         return print(json.dumps(evaluate(folder(a.run_id), a.gold)))
     if a.cmd == "report":

@@ -6,8 +6,9 @@ import json
 import os
 import re
 import time
+from collections import Counter
 from datetime import date
-from typing import TypedDict
+from typing import Annotated, TypedDict
 
 import httpx
 from fastmcp import Client
@@ -31,7 +32,7 @@ from .checks import (ConditionCheck, adjudicate, canonical, code_checks, column_
                      next_step, role_terms)
 from .frame import QuestionFrame, frame_question, multi_step
 from .sandbox import analyze as analyze_program
-from .spans import norm, terms, tokens, windows
+from .spans import norm, terms, tokens, units, windows
 from .tables import commutativity
 from .counting import count_period, count_rows, describe, source_text
 from .errors import (
@@ -46,7 +47,7 @@ from .errors import (
 from .memory import recall, schedule
 from .pages import cutoff
 from .roster import is_pitchers, linked_profiles, official_rows
-from .classify import classify
+from .classify import PROPERTY_PROMPT, VEGETABLE_PARTS, PropertyVotes, classify, classify_parts
 from .tools import app, local, sheet_profile, table_text, video_id
 from .validation import action_key, require_date, roster_check, validate_answer, validate_plan
 
@@ -64,7 +65,7 @@ class Decision(Schema):
 JSON_TYPES = {"string": str, "integer": int, "number": (int, float), "boolean": bool, "array": list, "object": dict}
 
 
-def typed_schema(catalog):
+def typed_schema(catalog, compact=False):
     """Decision whose arguments are a typed object of one advertised tool (no JSON in a string).
 
     Used after a malformed arguments_json: small models escape nested JSON badly.
@@ -76,13 +77,16 @@ def typed_schema(catalog):
         variants.append({"type": "object", "properties": props, "required": spec.get("required", []),
                          "additionalProperties": False})
 
+    size = 2 if compact else 8
+    text = Annotated[str, Field(max_length=120)] if compact else str
+
     class TypedDecision(Schema):
-        plan: list[str] = Field(max_length=8)
-        missing: list[str] = Field(max_length=8)
+        plan: list[text] = Field(max_length=size)
+        missing: list[text] = Field(max_length=size)
         tool: str
         arguments: dict
-        answer: str
-        citations: list[int]
+        answer: Annotated[str, Field(max_length=300)] if compact else str
+        citations: list[int] = Field(max_length=12 if compact else 64)
 
         @classmethod
         def model_json_schema(cls, *args, **kwargs):
@@ -512,6 +516,7 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
     async def infer(role, prompt, data, schema):
         model = roles["vision" if images else role]
         for attempt in range(3):
+            started = time.monotonic()
             try:
                 return await llm(
                     model,
@@ -521,14 +526,25 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
                     **({"images": images} if images else {}),
                 )
             except (httpx.HTTPError, ValueError, KeyError) as exc:
+                # One event per cause: kind, role, model, phase and attempt; no model content.
+                info = failure(exc)
                 trace.append(
                     {
-                        "action": "ollama_error",
-                        "error": type(exc).__name__,
+                        "action": "model_error",
+                        "kind": info["error_kind"],
+                        "role": role,
                         "model": model,
-                        **failure(exc),
+                        "phase": schema.__name__,
+                        "attempt": attempt + 1,
+                        "duration_ms": round((time.monotonic() - started) * 1000),
+                        "error": type(exc).__name__,
+                        **info,
                     }
                 )
+                try:
+                    exc.gaia_logged = info["error_kind"]
+                except AttributeError:
+                    pass
                 if isinstance(exc, (ValueError, KeyError)):
                     # Temperature 0: the same prompt gives the same broken output again.
                     raise
@@ -572,16 +588,20 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
                         **failure(exc),
                     }
                 )
-                # Without frames, continue with transcripts and web sources.
-                trace.append(
-                    dict(
-                        action="video_fallback",
-                        hint="Place VIDEO_ID.mp4 in GAIA_DATA or set GAIA_VIDEO_DOWNLOAD=1",
-                    )
-                )
                 sample = None
             if sample:
                 return await video_answer(q, identifier, sample, infer, trace)
+            # A count of what is on camera at one moment needs frames of this video. Titles,
+            # captions, other videos or a number in a text never prove it, so research
+            # cannot replace the missing file.
+            download = os.getenv("GAIA_VIDEO_DOWNLOAD") == "1"
+            hint = (f"Place {identifier}.mp4 in GAIA_DATA"
+                    + ("" if download else " or set GAIA_VIDEO_DOWNLOAD=1"))
+            trace.append(dict(action="video_unavailable", video=identifier, download=download, hint=hint))
+            trace.append(dict(action="partial", reason="video_unavailable",
+                              error_type="VideoUnavailable",
+                              error_message=f"No usable frames of video {identifier}. {hint}"))
+            return ""
 
     if not name and is_pitchers(q):
         # Prefer the official annual registry. A player's current number is not evidence.
@@ -796,11 +816,16 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
             verdict = await nodes[3](dict(result, decision=draft.model_copy(update={"answer": answer})))
             if not verdict.get("answer"):
                 raise NoProgressError(verdict.get("feedback") or "Draft not verified")
-        except (ValueError, KeyError, httpx.HTTPError) as exc:
+        except (ValueError, KeyError, httpx.HTTPError) as caught:
+            exc = caught
             if not draft_answer and result.get("rejected"):
-                # Report the last rejected candidate as the draft, never as the solution.
+                # Report the last rejected candidate as the draft, never as the solution,
+                # with the concrete reason it was rejected rather than the empty-draft error.
                 last = next(reversed(result["rejected"]))
                 draft_answer = result["rejected"][last].get("answer") or last
+                cause = result["rejected"][last].get("reason", "")
+                if cause:
+                    exc = NoProgressError(f"rejected earlier: {cause}"[:500])
             if draft_answer:
                 trace.append(dict(action="draft", answer=draft_answer, reason=str(exc)[:300]))
             trace.append(dict(action="partial", reason=reason, **failure(exc)))
@@ -934,6 +959,14 @@ def state_key(tool, args):
 
 
 PAGE_CHUNKS = 4
+
+
+def visual_count(q):
+    """A count of things visible at the same moment in a video: only frames can answer it."""
+    return bool(re.search(r"youtu\.?be|\bvideo\b", q, re.I)
+                and re.search(r"how many|number of|maximum|most|count", q, re.I)
+                and (specialists.simultaneous_species(q)
+                     or re.search(r"\bon (?:camera|screen)\b.*\b(?:simultaneously|at once|at the same time)\b", q, re.I)))
 QUERY_STOP = {"the", "a", "an", "of", "in", "on", "at", "to", "for", "from", "by", "with", "and", "or", "as",
               "what", "which", "who", "whom", "whose", "when", "where", "how", "is", "are", "was", "were",
               "be", "been", "did", "does", "do", "this", "that", "these", "those", "under", "mentioned",
@@ -967,6 +1000,62 @@ def failed_hosts(seen):
             except (ValueError, AttributeError):
                 continue
     return out
+
+
+def findings(facts, question, missing=(), limit=5):
+    """Compact record of what the opened sources already established for the open sub-questions:
+    fact ID, source and the best sentence or row. It is part of the prompt's fixed keys, so it
+    survives context trimming of the full fact texts."""
+    wanted = terms(" ".join(missing)) | terms(question)
+    scored = []
+    for f in facts:
+        if f.get("source") in ("web_search", "question") or not f.get("text"):
+            continue
+        best = None
+        for u in units(f["text"][:20000]):
+            score = len(terms(u.text) & wanted)
+            if score >= 2 and (best is None or score > best[0]):
+                best = (score, u.text.strip())
+        if best:
+            url = f.get("url") or (f.get("arguments") or {}).get("url") or f["source"]
+            scored.append((best[0], f["id"], {"fact": f["id"], "source": str(url)[:80], "passage": best[1][:160]}))
+    top = sorted(scored, key=lambda x: (-x[0], -x[1]))[:limit]
+    return {"open": list(missing)[:3], "confirmed": [x[2] for x in sorted(top, key=lambda x: x[1])]}
+
+
+TABLE_LINE = re.compile(r"^\s*\|?[^|\n]*\|[^|\n]*\|", re.M)
+
+
+def content_gain(text, earlier, want):
+    """What a continued chunk adds for the open question, beyond the fetch itself.
+
+    New question or sub-question terms count, and so do further rows of a table whose header
+    already matched the question (coverage). A new offset alone is no progress.
+    """
+    before = set()
+    for f in earlier:
+        before |= terms(f.get("text", ""))
+    new = sorted((terms(text) & want) - before)
+    headers = [line for f in earlier for line in f.get("text", "").split("\n")
+               if TABLE_LINE.match(line) and terms(line) & want]
+    rows = len(TABLE_LINE.findall(text)) if headers else 0
+    return {"new_terms": new[:8], "table_rows": rows, "progress": bool(new) or rows >= 2}
+
+
+def dry_chunks(facts, url):
+    """Consecutive continued chunks of a page, newest first, that added nothing for the question."""
+    count = 0
+    for f in reversed(facts):
+        if f.get("source") != "open_source" or (f.get("arguments") or {}).get("url") != url:
+            continue
+        gain = f.get("gain")
+        if not gain or gain.get("progress"):
+            break
+        count += 1
+    return count
+
+
+DRY_LIMIT = 2
 
 
 def hit_score(url, text, query, q=""):
@@ -1085,6 +1174,8 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             **({"frame": frame_view} if frame_view else {}),
             **({"rejected_answers": sorted(s["rejected"])[:6]} if s.get("rejected") else {}),
             **({"open_task": s["open_task"]} if s.get("open_task") else {}),
+            **({"findings": found} if (found := findings(
+                s["facts"], q, s["decision"].missing if s.get("decision") else ()))["confirmed"] else {}),
         }
 
     def compact(facts, answer="", missing=()):
@@ -1129,14 +1220,31 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
 
     async def classify_items(d, facts):
         """Decide each listed item separately in small groups; code assembles the answer."""
-        items = pats["list"]["items"]
+        lp = pats["list"]
+        items = lp["items"]
         if "rows" in decided_lists:
             rows = decided_lists["rows"]  # never pay twice for the same decisions
         else:
-            rows = decided_lists["rows"] = await classify(infer, q, items, "include an item only if it meets the question's category "
-                              "and every exclusion it states", trace, kind="list")
-            trace.append(dict(action="list_decisions", items=[{k: r[k] for k in ("item", "decision", "reason")}
-                                                             for r in rows]))
+            if lp.get("botanical") and re.fullmatch(r"vegetables?|fruits?", lp.get("category", "")):
+                # The eaten plant part decides a botanical category, not the everyday name.
+                wanted = VEGETABLE_PARTS if lp["category"].startswith("veg") else {"fruit"}
+                rows = await classify_parts(infer, q, items, trace, wanted)
+                method = "plant_part"
+            elif lp.get("exclude"):
+                rows = await classify(infer, q, items, f"category: {lp.get('category') or 'as asked'}; "
+                                      f"exclude: {lp['exclude']}", trace, kind="list", schema=PropertyVotes,
+                                      prompt=PROPERTY_PROMPT, category=lp.get("category", ""))
+                method = "property"
+            else:
+                rows = await classify(infer, q, items, "include an item only if it meets the question's category "
+                                      "and every exclusion it states", trace, kind="list")
+                method = "category"
+            decided_lists["rows"] = rows
+            lp["decisions"] = [dict(item=r["item"], decision=r["decision"], property=r.get("property", ""),
+                                    method=method) for r in rows]
+            trace.append(dict(action="list_decisions", method=method,
+                              items=[{k: r.get(k, "") for k in ("item", "decision", "property", "reason")}
+                                     for r in rows]))
         if any(r["decision"] == "open" for r in rows):
             return ""
         chosen = list(dict.fromkeys(r["item"] for r in rows if r["decision"] == "include"))
@@ -1197,6 +1305,44 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 "missing": [],
             }
         )
+
+    def leave_dry_page(d, s, seen, leads, catalog):
+        """After two continued chunks without new content, change section, source or query.
+
+        Reading on stays allowed while chunks add question terms or rows of a matching table.
+        """
+        try:
+            args = json.loads(d.arguments_json)
+        except ValueError:
+            return d
+        url = args.get("url")
+        if not isinstance(args, dict) or not url or not args.get("offset"):
+            return d
+        dry = dry_chunks(s["facts"], url)
+        if dry < DRY_LIMIT:
+            return d
+        options = []
+        # Search the whole page for the open sub-question's terms that the read parts rarely showed.
+        read = " ".join(f.get("text", "") for f in s["facts"] if f.get("source") == "open_source"
+                        and (f.get("arguments") or {}).get("url") == url)
+        counts = Counter(tokens(read))
+        wanted = terms(" ".join(d.missing)) or terms(q)
+        rare = sorted((t for t in wanted if not t.isdigit() and counts[t] <= 1), key=lambda t: (counts[t], -len(t), t))
+        rare = [t for t in rare if not any(t != u and u.startswith(t) for u in rare)][:4]
+        if rare and not args.get("find"):
+            pattern = r"re:\b(?:" + "|".join(re.escape(t) for t in rare) + r")"
+            options.append(("find_in_page", "open_source", {"url": url, "find": pattern}))
+        options += [("unopened_hit", "open_source", hit) for hit in unopened_hits(s["facts"], leads, seen, q)]
+        query = " ".join(dict.fromkeys((compact_query(" ".join(d.missing)) + " " + compact_query(q)).split()))[:190]
+        if query.strip() and "web_search" in catalog:
+            options.append(("new_query", "web_search", {"query": query}))
+        for change, tool, replacement in options:
+            if state_key(tool, replacement) in seen:
+                continue
+            trace.append(dict(action="strategy", change=change, blocked=url, replacement=replacement,
+                              reason=f"{dry} continued chunks of this page added no new content for the open question"))
+            return d.model_copy(update={"tool": tool, "arguments_json": json.dumps(replacement)})
+        return d
 
     def repeated_result(d, seen, catalog):
         """Return the fact ID of an identical earlier call, as act() would key it."""
@@ -1361,7 +1507,9 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 validate_plan(d, tools, q, s["facts"])
                 break
             except (ValueError, KeyError) as exc:
-                trace.append(dict(action="planner_error", **failure(exc)))
+                # The model call already logged its cause; this event only marks the phase.
+                trace.append(dict(action="planner_error", attempt=attempt + 1, schema=schema.__name__,
+                                  same_cause=getattr(exc, "gaia_logged", "") or None, **failure(exc)))
                 if attempt:
                     # Count the rejected answer as a stall instead of ending the task.
                     if not s["facts"]:
@@ -1384,14 +1532,23 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                         feedback=f"Rejected: {str(exc)[:200]}. Read another part or source.",
                         automatic_reads=automatic_reads, **update,
                     )
-                if isinstance(exc, json.JSONDecodeError) or "Expecting" in str(exc) or "Unterminated" in str(exc) \
-                        or "Unvollständige" in str(exc):
-                    # Ask once more with typed arguments instead of a JSON string inside JSON.
-                    schema = typed_schema(catalog)
-                payload = dict(payload, correction=str(exc)[:500])
-                prompt += (
-                    " Previous output rejected. Correct this error: " + str(exc)[:300]
-                )
+                kind = failure(exc)["error_kind"]
+                if kind == "output_length":
+                    # The output hit the token limit: ask only for the next typed action, with a
+                    # short plan and without copied source text. A cut answer is never executed.
+                    schema = typed_schema(catalog, compact=True)
+                    payload = dict(payload, previous=None, correction="output too long")
+                    prompt += (" Your previous output was cut off at the length limit. Return ONLY the next "
+                               "action: at most two short plan items, no quotes from sources, no lists of facts.")
+                    trace.append(dict(action="strategy", reason="output_length", change="compact_next_action"))
+                else:
+                    if isinstance(exc, json.JSONDecodeError) or kind == "invalid_json":
+                        # Ask once more with typed arguments instead of a JSON string inside JSON.
+                        schema = typed_schema(catalog)
+                    payload = dict(payload, correction=str(exc)[:500])
+                    prompt += (
+                        " Previous output rejected. Correct this error: " + str(exc)[:300]
+                    )
                 trace.append(dict(action="replan", reason=str(exc)[:300]))
         # Accept common model-generated path prefixes only for advertised tools.
         alias = re.fullmatch(r"/(?:tools?/)?([a-z_]+)", d.tool)
@@ -1466,7 +1623,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                     if read >= PAGE_CHUNKS:
                         # A page read this far without an answer: try the other search hits first.
                         alternatives += unopened_hits(s["facts"], leads, seen, q)
-                    if prior.get("next_offset") is not None:
+                    if prior.get("next_offset") is not None and dry_chunks(s["facts"], args.get("url")) < DRY_LIMIT:
                         alternatives.append(dict(args, offset=prior["next_offset"]))
                     if not args.get("find"):
                         target = adjacent_subject(q) or next(iter(d.missing), "")
@@ -1487,6 +1644,9 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                             fact_id=ref,
                             replacement=replacement,
                             duplicate=True,
+                            reason=("repeated call; read the next part" if "offset" in replacement
+                                    else "repeated call; search inside the page" if "find" in replacement
+                                    else "repeated call; open an unread relevant hit"),
                         )
                     )
                     d = d.model_copy(
@@ -1523,6 +1683,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                                 fact_id=ref,
                                 replacement=query,
                                 duplicate=True,
+                                reason="repeated failed call; shorter search query",
                             )
                         )
                         d = d.model_copy(
@@ -1531,6 +1692,8 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                                 "arguments_json": json.dumps({"query": query}),
                             }
                         )
+        if d.tool == "open_source" and "open_source" in catalog:
+            d = leave_dry_page(d, s, seen, leads, catalog)
         trace.append(dict(action="plan", **d.model_dump()))
         ref = repeated_result(d, seen, catalog)
         primary = [f for f in s["facts"] if f["source"] != "web_search"]
@@ -1784,6 +1947,11 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 ):
                     if k in data:
                         fact[k] = data[k]
+                if d.tool == "open_source" and args.get("offset"):
+                    earlier = [f for f in s["facts"] if f.get("source") == "open_source"
+                               and (f.get("arguments") or {}).get("url") == args.get("url")]
+                    fact["gain"] = content_gain(fact["text"], earlier, terms(q) | terms(" ".join(d.missing)))
+                    event["gain"] = fact["gain"]
                 if count_period(q):
                     joined = source_text(s["facts"] + [fact], fact)
                     counted = count_rows(q, *joined) if joined else None
@@ -1898,6 +2066,10 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 raise ValueError(
                     "Cite the opened sources for the inputs, not just the calculator."
                 )
+            if visual_count(q):
+                # Only frame observations of the asked video count; a title or text number never does.
+                raise ValueError("A count of what is on camera at one moment needs frame observations of "
+                                 "the video; titles, captions or other pages cannot prove it.")
             if not fresh(answer, s):
                 prior = s["rejected"][norm(answer)]
                 trace.append(dict(action="repeat_rejection", answer=answer[:120], version=version))

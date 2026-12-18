@@ -312,8 +312,11 @@ def youtube_transcript(
         return {"available": False, "reason": "transcripts_disabled", "hits": []}
     lang, auto, rows = result
     return dict(
+        video=video_id(video),
         language=lang,
         automatic=auto,
+        # Without a needle the hits are consecutive segments of the transcript, not search hits.
+        consecutive=not needle.strip(),
         **select(
             [r for r in rows if r["start"] < end and r["end"] > start],
             needle,

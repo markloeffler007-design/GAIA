@@ -77,12 +77,38 @@ python -m gaia_agent report --run-id lauf6 --baseline lauf5
 
 ## Vergleich nach Lauf 8
 
+Dieselben 20 Aufgaben als lokale Liste ohne Lösungen. Ein bloßes `--limit 20` garantiert keine identische Stichprobe. Die Liste lässt sich aus einem vorhandenen Lauf rekonstruieren (`config.json` oder Start-Ereignisse); die Datei bleibt außerhalb von Git und wird nie überschrieben. Bei `--dataset` müssen alle Anhänge vorher in GAIA_DATA liegen.
+
 ```powershell
 git pull
 python -m pytest -q
-python -m gaia_agent benchmark --start 0 --limit 20 --run-id lauf9
-python -m gaia_agent report --run-id lauf9 --baseline lauf8
+python -m gaia_agent doctor
+python -m gaia_agent test-tools
+python -m gaia_agent test-tools --web
+python -m gaia_agent export-tasks --run-id lauf8 --out .\gaia20.json
 ```
+
+Je Vergleichsgruppe alle sechs Textrollen explizit setzen und eine neue Run-ID verwenden, zuerst `qwen3:4b`, danach derselbe Stand mit `qwen3:8b`:
+
+```powershell
+$textModel = "qwen3:4b"
+$env:MODEL = $textModel
+$env:PLAN_MODEL = $textModel
+$env:REASONING_MODEL = $textModel
+$env:REVIEW_MODEL = $textModel
+$env:RESEARCH_MODEL = $textModel
+$env:EXTRACTION_MODEL = $textModel
+$env:ANALYZER_MODEL = $textModel
+$env:VISION_MODEL = "qwen2.5vl:3b"
+$run = "vergleich-" + $textModel.Replace(":", "-") + "-" + (Get-Date -Format "yyyyMMdd-HHmmss")
+python -m gaia_agent doctor
+python -m gaia_agent benchmark --dataset .\gaia20.json --mode auto --jobs 1 --run-id $run
+python -m gaia_agent diagnose --run-id $run
+python -m gaia_agent evaluate --run-id $run
+python -m gaia_agent report --run-id $run --baseline lauf8
+```
+
+`--baseline` nur mit einer tatsächlich vorhandenen Run-ID. Mit einer autorisierten lokalen Referenzdatei zusätzlich `evaluate` und `report` mit `--gold`. `diagnose` zeigt je Aufgabe jetzt auch Modellaufrufe, Token, Modellfehler nach Art (`model_errors`, jede Ursache einmal) und die letzten Strategiewechsel mit Grund.
 
 ## Vergleich nach Lauf 7
 

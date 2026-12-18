@@ -333,6 +333,8 @@ async def execute(root):
                     counts["failed_tools"] += 1
                 if e["action"] == "heuristic":
                     counts["heuristic:" + e["name"]] += 1
+                if e["action"] == "model_error":
+                    counts["model_error:" + str(e.get("kind"))] += 1
                 if e["action"] == "usage":
                     for field in ("prompt", "completion"):
                         if e[field] is not None:
@@ -472,6 +474,37 @@ def report(root, baseline=None, gold=None):
     return result
 
 
+def tasks_from_run(root):
+    """Task list of a recorded run, rebuilt from its start events in the original order.
+
+    Only task ID, question, level and attachment name; no answers, drafts or gold values.
+    The written file stays local (benchmark data does not belong in the repository).
+    """
+    config = root / "config.json"
+    if config.exists() and load(config).get("tasks"):
+        return [{"task_id": str(t["task_id"]), "question": t["question"], "Level": t.get("level", "unknown"),
+                 "file_name": t.get("file_name") or ""} for t in load(config)["tasks"]]
+    path = root / "events.jsonl"
+    if not path.exists():
+        raise ValueError("No events.jsonl in " + str(root))
+    tasks = {}
+    with path.open(encoding="utf8") as events:
+        for line in events:
+            record = json.loads(line)
+            e = record["event"]
+            if e.get("action") != "start":
+                continue
+            key = str(record["task_id"])
+            item = {"task_id": key, "question": e.get("question", ""), "Level": e.get("level", "unknown"),
+                    "file_name": e.get("file_name") or ""}
+            if key in tasks and tasks[key] != item:
+                raise ValueError(f"Conflicting start events for task {key}")
+            tasks[key] = item
+    if not tasks:
+        raise ValueError("No start events")
+    return list(tasks.values())
+
+
 def diagnose(root):
     """Summarize the last recorded attempt without printing answers or calling models."""
     latest = {row["task_id"]: row for row in records(root)}
@@ -502,6 +535,10 @@ def diagnose(root):
                     "continued_reads": 0,
                     "checks": 0,
                     "failures": [],
+                    "model_calls": 0,
+                    "tokens": 0,
+                    "model_errors": {},
+                    "strategy": [],
                 }
             item = summaries[k]
             if "plans" not in item:
@@ -513,6 +550,17 @@ def diagnose(root):
                 "Invalid tool or cyclic dependencies"
             ):
                 item["rejected_tool"] = last_plan.get(k, {}).get("tool")
+            if action == "usage":
+                item["model_calls"] = item.get("model_calls", 0) + 1
+                item["tokens"] = item.get("tokens", 0) + (e.get("prompt") or 0) + (e.get("completion") or 0)
+            elif action == "model_error" or (action == "planner_error" and not e.get("same_cause")):
+                # One cause counts once: a planner error caused by a logged model error is not recounted.
+                kind = e.get("kind") or e.get("error_kind") or "other"
+                errors = item.setdefault("model_errors", {})
+                errors[kind] = errors.get(kind, 0) + 1
+            elif action in ("strategy", "strategy_change"):
+                item.setdefault("strategy", []).append(str(e.get("reason", ""))[:80])
+                item["strategy"] = item["strategy"][-6:]
             if action == "plan":
                 last_plan[k] = e
                 item["plans"] += 1

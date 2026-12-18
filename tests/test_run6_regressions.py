@@ -68,7 +68,7 @@ CAPTIONS = json.dumps({"language": "en", "automatic": True, "total": 1, "hits": 
 
 
 def test_reply_check_reads_the_words_after_the_quoted_line():
-    assert patterns(REPLY_Q)["reply"] == {"line": "Is it far"}
+    assert patterns(REPLY_Q)["reply"] == {"line": "Is it far", "video": "abcdefghijk"}
     facts = [dict(id=1, source="youtube_transcript", text=CAPTIONS)]
     _, p = frame_question(REPLY_Q)
     assert [c.status for c in code_checks(REPLY_Q, p, "very", facts, facts)] == ["supported"]
