@@ -75,4 +75,13 @@ python -m gaia_agent benchmark --start 0 --limit 20 --run-id lauf6
 python -m gaia_agent report --run-id lauf6 --baseline lauf5
 ```
 
+## Vergleich nach Lauf 6
+
+```powershell
+git pull
+python -m pytest -q
+python -m gaia_agent benchmark --start 0 --limit 20 --run-id lauf7
+python -m gaia_agent report --run-id lauf7 --baseline lauf6
+```
+
 Planer-, Prüfer- und Modelländerungen getrennt vergleichen: zuerst dieser Lauf mit unveränderten Modellen, Modellwechsel nur in einem eigenen Lauf. Die adaptive Videoauswertung (`GAIA_VIDEO_ADAPTIVE=1`) ebenfalls nur in einem eigenen Lauf gegen denselben Stand testen.

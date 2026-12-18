@@ -5,6 +5,7 @@ the original span), open (evidence missing) or contradicted (evidence points
 elsewhere). Open checks name the smallest missing fact as the next step.
 """
 
+import json
 import re
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
@@ -534,6 +535,10 @@ def check_leader(p, answer, cited, facts):
                  f"answer {found['value']} from that row")
 
 
+def is_code(name):
+    return bool(re.fullmatch(r"[A-Z]{2,3}", name.strip()))
+
+
 def check_rank(p, answer, cited, facts):
     condition = f"{p['extreme']} {p['metric']} in {p['scope']}" + (", ties alphabetical" if p["tie"] else "")
     found = rank(primary(cited) or primary(facts), p["metric"], p["extreme"], p["tie"], p["entity"])
@@ -545,6 +550,12 @@ def check_rank(p, answer, cited, facts):
         return Check(condition, "open", found["fact_id"], found["position"], name,
                      "the list continues beyond the part that was read",
                      f"read the next part (next_offset) of fact {found['incomplete'][0]}")
+    if p["code"] and is_code(name):
+        # The list itself is keyed by codes: the selected entry is the code.
+        status = "supported" if norm(answer) == norm(name) else "contradicted"
+        return Check(condition, status, found["fact_id"], found["position"], f"{name} = {found['value']}",
+                     "" if status == "supported" else f"the selected entry is {name} ({found['value']})",
+                     "" if status == "supported" else f"answer {name}")
     if p["code"]:
         code = code_for(primary(cited) or primary(facts), name, p["code"])
         if norm(answer) == norm(name):
@@ -735,11 +746,21 @@ def _plain(text):
     return " ".join(found) if found else text
 
 
+def person_initials(person):
+    """Acknowledgments abbreviate authors to their initials: "R. G. Arendt" -> "R.G.A." (two or more letters)."""
+    letters = [w[0] for w in re.findall(r"[A-Za-z][\w'-]*", person or "")]
+    if len(letters) < 2:
+        return None
+    body = r"\.?\s?".join(re.escape(c.upper()) for c in letters)
+    return re.compile(r"(?<![\w.])" + body + r"\.?(?![\w])")
+
+
 def check_award(p, answer, cited):
     """The full identifier stands next to the funder and the named person's attribution."""
     condition = f"the {p['funder']} {p['kind']} number is attributed to {p['person'] or 'the named work'}".replace("  ", " ")
     exact = re.compile(r"(?<![\w-])" + re.escape(answer.strip()) + r"(?![\w-])", re.I)
     surname = tokens(p["person"])[-1] if p["person"] else ""
+    initials = person_initials(p["person"])
     seen = None
     for f in primary(cited):
         if f["source"] not in PROSE:
@@ -750,7 +771,7 @@ def check_award(p, answer, cited):
                 continue
             before = u.text[max(0, m.start() - 160):m.start()]
             funder_ok = not p["funder"] or re.search(r"\b" + re.escape(p["funder"]), before, re.I)
-            person_ok = not surname or surname in tokens(u.text)
+            person_ok = not surname or surname in tokens(u.text) or bool(initials and initials.search(u.text))
             if funder_ok and person_ok:
                 return Check(condition, "supported", f["id"], u.start + m.start(), u.text[:240])
             seen = seen or (f, u, funder_ok, person_ok)
@@ -761,6 +782,38 @@ def check_award(p, answer, cited):
                      "read the acknowledgments sentence that names the person and the funder")
     return Check(condition, "open", reason="the exact identifier is not in an opened source (digits and hyphens count)",
                  next_step="open the publication's acknowledgments")
+
+
+SPOKEN = {"youtube_transcript", "audio_transcribe", "transcribe_audio"}
+
+
+def check_reply(p, answer, cited):
+    """The answer is spoken right after the quoted line in a timestamped transcript."""
+    condition = f"the answer is the reply that follows \"{p['line']}\" in the transcript"
+    want = terms(p["line"])
+    heard = None
+    for f in primary(cited):
+        try:
+            data = json.loads(f["text"])
+        except (TypeError, ValueError):
+            continue
+        hits = data.get("hits") if isinstance(data, dict) else None
+        for h in hits or []:
+            if not isinstance(h, dict) or not want:
+                continue
+            if len(want & terms(str(h.get("text", "")))) < 0.6 * len(want):
+                continue
+            following = str(h.get("following", ""))
+            if following and phrase_in(answer, following):
+                pos = max(0, f["text"].find(following[:40]))
+                return Check(condition, "supported", f["id"], pos, following[:240])
+            heard = heard or (f, following)
+    if heard:
+        f, following = heard
+        return Check(condition, "open", f["id"], quote=following[:200],
+                     reason="the words after the quoted line do not contain the answer",
+                     next_step="read the transcript segment right after the quoted line")
+    return None
 
 
 ADDRESS = re.compile(r"\b(?:address|e-?mail|correspond\w*|affiliation|tel\.?|fax)\b", re.I)
@@ -793,6 +846,8 @@ def check_place(p, answer, cited):
 
 def code_checks(question, p, answer, cited, facts, name=""):
     out = []
+    if "reply" in p:
+        out += [c for c in [check_reply(p["reply"], answer, cited)] if c]
     if "place" in p:
         out.append(check_place(p["place"], answer, cited))
     if "award" in p:
@@ -809,8 +864,11 @@ def code_checks(question, p, answer, cited, facts, name=""):
         out.append(check_chain(p["chain"], answer, cited, facts))
     if "leader" in p:
         out.append(check_leader(p["leader"], answer, cited, facts))
+    keyed = False
     if "rank" in p:
         out.append(check_rank(p["rank"], answer, cited, facts))
+        # A code-keyed total ("CUB = 1") is the row itself; the sentence link check does not apply.
+        keyed = out[-1].status == "supported" and is_code(answer)
     if "defunct" in p:
         out.append(check_defunct(p["defunct"], answer, cited, facts))
     if "list" in p:
@@ -818,8 +876,9 @@ def code_checks(question, p, answer, cited, facts, name=""):
     if name.lower().endswith(".py"):
         out.append(check_program(answer, cited))
     structured = any(c.status == "supported" and c.fact_id for c in out if c.quote.startswith("|"))
-    spoken = any(c.condition.startswith("each item is named as in the source") for c in out)
-    if not structured and not spoken and not {"list", "aggregate"} & set(p):
+    spoken = any(c.condition.startswith(("each item is named as in the source", "the answer is the reply"))
+                 and c.status == "supported" for c in out)
+    if not structured and not spoken and not keyed and not {"list", "aggregate"} & set(p):
         out += answer_link(question, answer, cited, p)
     return out
 
@@ -858,6 +917,10 @@ def derive(question, p, facts):
         rp = p["rank"]
         found = rank(pf, rp["metric"], rp["extreme"], rp["tie"], rp["entity"])
         if "name" in found and not found.get("incomplete"):
+            if is_code(found["name"]):
+                return dict(answer=found["name"], citations=[found["fact_id"]], method="rank_code",
+                            detail={"selected": found["name"], "ties": found["ties"],
+                                    "tie_basis": found.get("tie_basis")})
             code = code_for(pf, found["name"], rp["code"])
             if code:
                 return dict(answer=code["code"], citations=sorted({found["fact_id"], code["fact_id"]}),
@@ -894,8 +957,19 @@ def canonical(url):
     """DOI if present, else the URL without query, fragment and trailing slash."""
     doi = re.search(r"\b(10\.\d{4,9}/[^\s?#\]\)\"']+)", url)
     if doi:
-        return "doi:" + doi[1].lower().rstrip("./")
+        return "doi:" + re.sub(r"/(?:pdf|epub|full|meta|abstract|html)$", "", doi[1].lower().rstrip("./"))
     return re.sub(r"[?#].*$", "", url).rstrip("/").lower().replace("http://", "https://")
+
+
+GENERIC_TITLE = re.compile(r"\b(?:pdf|epub|e-?pub|full[ -]?text|download|html|view|abstract|supplement\w*|"
+                           r"article|references?|cite|share|figures?|tables?)\b", re.I)
+
+
+def descriptive(title):
+    """A link text that names a work (worth an exact-title search), not a format or button label."""
+    words = re.findall(r"[^\W\d_][\w'-]*", title or "")
+    rest = [w for w in words if not GENERIC_TITLE.fullmatch(w)]
+    return len(rest) >= 4
 
 
 def publication_links(facts):
@@ -905,6 +979,8 @@ def publication_links(facts):
         for link in f.get("links") or []:
             url, title = link.get("url", ""), link.get("title", "")
             if not PUBLICATION.search(url) and len(title.split()) < 6:
+                continue
+            if re.search(r"epub|\.(?:zip|ris|bib|enw)\b|/cite\b|/citation", url, re.I):
                 continue
             key = canonical(url)
             if key in keys:
@@ -922,7 +998,8 @@ def lookups(question, p, facts):
     if "rank" in p and p["rank"]["code"]:
         rp = p["rank"]
         found = rank(pf, rp["metric"], rp["extreme"], rp["tie"], rp["entity"])
-        if "name" in found and not found.get("incomplete") and not code_for(pf, found["name"], rp["code"]):
+        if "name" in found and not found.get("incomplete") and not is_code(found["name"]) \
+                and not code_for(pf, found["name"], rp["code"]):
             out.append(dict(tool="web_search", arguments={"query": f"{found['name']} {rp['code']}"},
                             prefer=f"{rp['code']} {found['name']} list", find=found["name"],
                             reason=f"selected {found['name']}; look up its {rp['code']}"))
@@ -932,7 +1009,8 @@ def lookups(question, p, facts):
                     and canonical(str(f.get("url") or f.get("arguments", {}).get("url", ""))) == link["key"]]
             if read:
                 text = " ".join(f["text"] for f in read)
-                if len(terms(link["title"]) & terms(text)) < 0.5 * len(terms(link["title"])):
+                if descriptive(link["title"]) and \
+                        len(terms(link["title"]) & terms(text)) < 0.5 * len(terms(link["title"])):
                     out.append(dict(tool="web_search", arguments={"query": '"' + link["title"][:150] + '"'},
                                     prefer=link["title"], find="Acknowledg",
                                     reason="the opened page does not carry the publication's title"))
@@ -941,7 +1019,8 @@ def lookups(question, p, facts):
                                                                    "find": "Acknowledg"},
                                     reason="read the acknowledgments of the publication"))
                 continue
-            out.append(dict(tool="open_source", arguments={"url": link["url"]}, title=link["title"], key=link["key"],
+            out.append(dict(tool="open_source", arguments={"url": link["url"]},
+                            title=link["title"] if descriptive(link["title"]) else "", key=link["key"],
                             reason="open the publication linked from the article"))
     if "defunct" in p and p["defunct"].get("subject"):
         dp = p["defunct"]
@@ -977,11 +1056,26 @@ def validate_quotes(conditions, cited):
     return out
 
 
-def adjudicate(verdict, checks, frame_conditions, cited, doubt):
-    """Accept only with model approval, no failed code check and no open model claim."""
+def adjudicate(verdict, checks, frame_conditions, cited, doubt, answer=""):
+    """Accept only with model approval, no failed code check and no open model claim.
+
+    One exception: the model approved overall but left a condition "open" while quoting
+    opened text that holds the answer, and a code check already proves that answer. The
+    model's hesitation then adds nothing the code did not check. Contradictions always block.
+    """
     model = validate_quotes(getattr(verdict, "conditions", []) or [], cited)
     problems = [c for c in checks if c.status != "supported"]
-    problems += [c for c in model if c.status != "supported"]
+    proven = bool(answer) and any(c.status == "supported" and c.fact_id for c in checks)
+    by_id = {f["id"]: f for f in primary(cited)}
+
+    def settled(c):
+        if not (proven and c.status == "open" and c.source == "model" and c.quote):
+            return False
+        f = by_id.get(c.fact_id)
+        quote = c.quote.strip().strip('"\u201c\u201d')
+        return bool(f) and phrase_in(answer, quote) and locate(quote, f["text"]) >= 0
+
+    problems += [c for c in model if c.status != "supported" and not settled(c)]
     for wanted in frame_conditions:
         if not any(c.status == "supported" and _covers(c.condition, wanted) for c in model):
             problems.append(Check(wanted, "open", source="model", reason="condition not confirmed with a quote",

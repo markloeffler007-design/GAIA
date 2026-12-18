@@ -260,10 +260,20 @@ def locate(quote, text):
 
     Returns -1 when the quote is not in the text. Each elided part must occur in order.
     """
+    at = _locate(quote, text, False)
+    if at < 0:
+        # JSON tool outputs: a quote may drop or change quotes, brackets and colons.
+        at = _locate(quote, text, True)
+    return at
+
+
+def _locate(quote, text, loose):
     q = norm(quote).strip(" .\"'")
+    if loose:
+        q = " ".join(re.sub(r"[^\w.…]+", " ", q).split())
     if len(q) < 3:
         return -1
-    folded, index = _folded(text)
+    folded, index = _folded(text, loose)
     parts = [p.strip(" .\"'") for p in re.split(r"\.\.\.|…|\[…\]", q) if p.strip(" .\"'")]
     pos = 0
     first = -1
@@ -277,13 +287,20 @@ def locate(quote, text):
     return index[first] if first >= 0 else -1
 
 
-def _folded(text):
-    """Folded text with a map back to the original positions."""
+def _folded(text, loose=False):
+    """Folded text with a map back to the original positions (loose: punctuation as space)."""
     out = []
     index = []
     space = False
     for i, ch in enumerate(text):
         piece = norm(ch) if not ch.isspace() else " "
+        if loose and piece and not re.fullmatch(r"[\w.…]+", piece):
+            piece = " "
+            if not space and out:
+                out.append(" ")
+                index.append(i)
+                space = True
+            continue
         if piece == " " or piece == "":
             if ch.isspace() and not space and out:
                 out.append(" ")
