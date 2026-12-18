@@ -933,6 +933,38 @@ def state_key(tool, args):
     return ":".join(action_key(tool, args))
 
 
+PAGE_CHUNKS = 4
+QUERY_STOP = {"the", "a", "an", "of", "in", "on", "at", "to", "for", "from", "by", "with", "and", "or", "as",
+              "what", "which", "who", "whom", "whose", "when", "where", "how", "is", "are", "was", "were",
+              "be", "been", "did", "does", "do", "this", "that", "these", "those", "under", "mentioned",
+              "materials", "named", "give", "answer", "please", "using", "use", "it", "its", "their"}
+
+
+def compact_query(q):
+    """Search words from the question itself: names, codes, numbered labels and content words, at most 12."""
+    words = re.findall(r"[\w.'&/-]*\w", q)
+    marked = [w for w in words if re.search(r"\d|[A-Z]", w) and w.lower() not in QUERY_STOP]
+    rest = [w for w in words if w not in marked and w.lower() not in QUERY_STOP and len(w) > 3]
+    out = []
+    for w in marked + rest:
+        if w not in out and not re.fullmatch(r"\d{1,2}/\d{1,2}/\d{2,4}", w):
+            out.append(w)
+    return " ".join(out[:12])
+
+
+def unopened_hits(facts, leads, seen, q):
+    """Search hits not opened yet, newest search first, best two per search."""
+    out = []
+    for f in reversed(facts):
+        if f.get("source") != "web_search":
+            continue
+        for url in list(leads.get(str(f["id"]), {}))[:2]:
+            args = {"url": url, **({"as_of": cutoff(q)} if cutoff(q) else {})}
+            if state_key("open_source", args) not in seen and {"url": url} not in out:
+                out.append({"url": url})
+    return out
+
+
 def sanitize_plan(d, tools, q):
     """Drop plan lines that only name tools or fields instead of rejecting the plan."""
     reserved = set(tools) | set(type(d).model_fields) | {
@@ -1386,6 +1418,11 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                     not in seen
                 ]
                 if ref and d.tool == "open_source":
+                    read = sum(1 for f in s["facts"] if f["source"] == "open_source"
+                               and (f.get("arguments") or {}).get("url") == args.get("url"))
+                    if read >= PAGE_CHUNKS:
+                        # A page read this far without an answer: try the other search hits first.
+                        alternatives += unopened_hits(s["facts"], leads, seen, q)
                     if prior.get("next_offset") is not None:
                         alternatives.append(dict(args, offset=prior["next_offset"]))
                     if not args.get("find"):
@@ -1419,14 +1456,16 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 elif (
                     s["stalls"] >= 1
                     and "web_search" in catalog
-                    and (ref or d.tool == "open_source")
+                    # A failed search is rewritten only when it was long enough to shorten.
+                    and (ref or d.tool == "open_source" or len(str(args.get("query", "")).split()) > 8)
                 ):
                     # Do not keep resubmitting a blocked action on successive replans.
-                    terms = adjacent_subject(q) or " ".join(d.missing) or q
+                    subject = adjacent_subject(q)
+                    terms = subject or compact_query(q) or q
                     suffix = (
                         " official roster pitchers " + cutoff(q)[:4]
                         if is_pitchers(q)
-                        else " Wikipedia"
+                        else " Wikipedia" if subject else ""
                     )
                     query = terms[:190] + suffix
                     if state_key("web_search", {"query": query}) not in seen:
@@ -1821,7 +1860,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 Verdict,
             )
             model_frame = [] if pats else list(frame.conditions)
-            ok, problems, model = adjudicate(v, checks, model_frame, cited, DOUBT.search(v.feedback or ""))
+            ok, problems, model = adjudicate(v, checks, model_frame, cited, DOUBT.search(v.feedback or ""), answer)
             trace.append(dict(action="verify", citations=d.citations, supported=v.supported, complete=v.complete,
                               feedback=v.feedback, conditions=[c.as_dict() for c in checks + model]))
             if ok:

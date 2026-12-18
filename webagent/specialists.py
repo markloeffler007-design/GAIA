@@ -630,14 +630,26 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
             "model_ms": model_ms[0],
             "observations": [
                 {"id": f"t{i}", "second": i, "species": stable[i], "count": len(stable[i]),
-                 "confirmed": bool(records_by.get(i, {}).get("confirmed_by"))
-                 or not any(abs(j - i) <= window and len(stable[j]) + 1 < len(stable[i]) for j in stable),
+                 "confirmed": confirmed_peak(i, stable, records_by, window),
                  "neighbors_checked": sum(1 for j in observations if j != i and abs(j - i) <= 2)}
                 for i in successful
             ],
         }
         trace.append(sample)
         return sample
+
+
+def confirmed_peak(i, stable, records_by, window):
+    """A count is confirmed by named support, or by a frame within two seconds that sees
+    at least all but one of its species; without close frames, by no much lower frame nearby."""
+    if records_by.get(i, {}).get("confirmed_by"):
+        return True
+    if i not in stable:
+        return False
+    close = [j for j in stable if j != i and abs(j - i) <= 2]
+    if close:
+        return any(len(stable[j]) >= len(stable[i]) - 1 for j in close)
+    return not any(abs(j - i) <= window and len(stable[j]) + 1 < len(stable[i]) for j in stable)
 
 
 async def video(q, identifier, model, trace, whisper):

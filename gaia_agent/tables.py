@@ -124,11 +124,19 @@ ENTITY_WORDS = {
 ITEM = re.compile(r"([A-ZÀ-Þ][^\n()|]{1,60}?)\s*\((\d{1,6})(?:\s+[a-z]+)?\)")
 
 
+CODE_ITEM = re.compile(r"\b([A-Z]{2,3})\s*[=:]\s*(\d{1,6})\b")
+
+
 def counted_items(text):
-    """Pairs like 'Cuba (1)' or 'Name (12 athletes)', one per line or several in one line."""
+    """Pairs like 'Cuba (1)', 'Name (12 athletes)' or 'CUB = 1', one per line or several in one line."""
     out = []
     pos = 0
     for line in text.split("\n"):
+        codes = list(CODE_ITEM.finditer(line))
+        if len(codes) >= 3:
+            out += [(m[1], int(m[2]), pos + m.start()) for m in codes]
+            pos += len(line) + 1
+            continue
         found = list(ITEM.finditer(line))
         single = re.fullmatch(r"\s*(?:[-*•|]\s*)?" + ITEM.pattern + r"\s*\|?\s*", line)
         if single or len(found) >= 3:
@@ -141,13 +149,28 @@ def counted_items(text):
 
 
 def context_of(text, pos):
-    """Nearest heading or table header line above a position."""
+    """Nearest heading or table header above a position (else the page's first line),
+    plus the prose between it and the position, which often says what the numbers count."""
     above = text[:pos]
-    heading = re.findall(r"^#{1,6} (.+)$|^\|([^\n]*)\|\s*\n\|\s*-{3}", above, re.M)
-    if not heading:
-        return ""
-    h = heading[-1]
-    return h[0] or h[1]
+    marks = list(re.finditer(r"^#{1,6} (.+)$|^\|([^\n]*)\|\s*\n\|\s*-{3}", above, re.M))
+    if marks:
+        h = marks[-1]
+        title, start = h[1] or h[2], h.end()
+    else:
+        title, start = text.lstrip().split("\n", 1)[0][:200], 0
+    line_start = above.rfind("\n") + 1
+    prose = above[max(start, line_start - 300):line_start]
+    prose = " ".join(x for x in prose.split("\n") if not ITEM.search(x) and len(CODE_ITEM.findall(x)) < 3)
+    return (title + " " + prose + " " + above[line_start:])[:600]
+
+
+def other_count(context, metric, entity):
+    """True when the list says it counts something else ('number of events per discipline')."""
+    m = re.search(r"\bnumber of (\w+)(?: per (\w+))?", norm(context))
+    if not m:
+        return False
+    counted = terms(m[1])
+    return bool(counted) and not counted & terms(metric)
 
 
 def rank(facts, metric, extreme, tie="", entity=""):
@@ -174,10 +197,12 @@ def rank(facts, metric, extreme, tie="", entity=""):
     if not candidates:
         return {"reason": f"no opened list or table gives {metric} per entry"}
     wanted = ENTITY_WORDS.get(entity, {entity}) | terms(metric)
-    scored = [(len(terms(c[4]) & wanted), c) for c in candidates]
-    best = max(s for s, _ in scored)
-    if best:
-        candidates = [c for s, c in scored if s == best]
+    scored = [(len(terms(c[4]) & wanted), c) for c in candidates if not other_count(c[4], metric, entity)]
+    best = max((s for s, _ in scored), default=0)
+    if not best:
+        # Lists of other counts (events per sport) never stand in for the asked list.
+        return {"reason": f"no opened list or table gives {metric} per {entity or 'entry'}"}
+    candidates = [c for s, c in scored if s == best]
     by_name = {}
     for name, value, fid, pos, _ in candidates:
         by_name.setdefault(norm(name), (name, value, fid, pos))
@@ -186,6 +211,14 @@ def rank(facts, metric, extreme, tie="", entity=""):
     ties = sorted((x for x in by_name.values() if x[1] == top), key=lambda x: norm(x[0]))
     if len(ties) > 1 and tie != "alphabetical":
         return {"reason": "tie without a tie rule: " + ", ".join(x[0] for x in ties), "ties": [x[0] for x in ties]}
+    basis = "name"
+    if len(ties) > 1 and all(re.fullmatch(r"[A-Z]{2,3}", x[0]) for x in ties):
+        # Codes stand for names: break the tie by the names when the evidence gives them.
+        names = {x[0]: name_for_code(facts, x[0]) for x in ties}
+        if all(names.values()):
+            ties = sorted(ties, key=lambda x: norm(names[x[0]]))
+        else:
+            basis = "code"
     name, value, fid, pos = ties[0]
     # A list that runs to the end of a partial read may continue in an unread part.
     offsets = {f.get("offset") for f in facts}
@@ -193,10 +226,27 @@ def rank(facts, metric, extreme, tie="", entity=""):
            if f.get("next_offset") and f["next_offset"] not in offsets
            and any(c[2] == f["id"] and c[3] > len(f.get("text", "")) - 300 for c in candidates)]
     result = {"name": name, "value": str(value), "fact_id": fid, "position": pos,
-              "ties": [x[0] for x in ties], "entries": len(by_name)}
+              "ties": [x[0] for x in ties], "entries": len(by_name), "tie_basis": basis}
     if cut:
         result["incomplete"] = cut
     return result
+
+
+def name_for_code(facts, code):
+    """The name given for a code in the evidence: 'Name (ABC)' or a table row with both."""
+    for f in facts:
+        text = f.get("text", "")
+        m = re.search(r"([A-ZÀ-Þ][^\n()|,;]{1,60}?)\s*\(" + re.escape(code) + r"\)", text)
+        if m:
+            return m[1].strip()
+        for t in tables(text):
+            for r in t["rows"]:
+                cells = [c.strip() for c in r]
+                if code in cells:
+                    names = [c for c in cells if c != code and re.search(r"[a-z]", c)]
+                    if names:
+                        return names[0]
+    return ""
 
 
 def code_for(facts, name, system=""):

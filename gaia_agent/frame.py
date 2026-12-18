@@ -110,6 +110,11 @@ def patterns(q, name=""):
     total = aggregate(text, name)
     if total:
         found["aggregate"] = total
+    reply = re.search(r"\b(?:say|says|said|respond\w*|reply|replies|replied|answer\w*)\s+(?:in (?:response|reply|answer)\s+)?"
+                      r"to\s+(?:the\s+)?(?:question\s+|line\s+|remark\s+)?[\"\u201c]([^\"\u201d]{3,120}?)[\"\u201d]",
+                      text, re.I)
+    if reply:
+        found["reply"] = {"line": reply[1].strip(" ?!.")}
     where = re.match(r"\s*where\s+(?:was|were|is|are|had|has|have)\s+.+\b(\w{4,}ed)\b[^?]*\?", text, re.I)
     if where:
         word = where[1].lower()

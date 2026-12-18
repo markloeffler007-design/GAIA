@@ -20,6 +20,24 @@ Erledigt sind die Bestandsaufnahme, die Integration der ZIP-Adapter, ein zustand
 
 - Lauf course5b: alle 5 ohne Fehler, aber zwei falsch. Vogelvideo „10“ (richtig 3): Das Bildmodell zählte ganze Pinguinfamilien auf und las Vorschaubilder am Videoende. Aufzählungen (mehr als drei Arten einer Familie) und Sprünge um mehr als eine Art gegenüber allen Nachbarbildern werden jetzt verworfen, Akzente vereinheitlicht. Dinosaurier „ATS“: Der Prüfer schrieb „not about a dinosaur“ und gab trotzdem frei. Zustimmende Urteile mit solchen Einwänden gelten jetzt als Ablehnung, und Prüfer sowie Antwortschritt müssen jede Bedingung der Frage prüfen.
 
+## Auswertung von Lauf 6 (18.12.2026)
+
+Basis `5bcec96`, gleiche 20 Aufgaben und Modelle: 12 `ok`, 8 leere Antworten (`partial`), 1.758 s. Neu freigegeben wurden fünf Aufgaben, die in Lauf 5 offen waren (Liste, Tabellensumme, Ort, historische Staatszugehörigkeit, Rolle im Zeilenkopf). Dafür gingen fünf Freigaben aus Lauf 5 verloren. Keine davon wurde falsch freigegeben, sie endeten leer. Ursachen und Korrekturen (generisch, ohne Aufgaben-IDs, Eigennamen oder erwartete Antworten):
+
+- Videospitze: Eine Beobachtung galt nur als bestätigt, wenn kein Bild im weiten Fenster deutlich weniger Arten zeigte. Jetzt bestätigt ein Bild innerhalb von zwei Sekunden mit höchstens einer Art weniger die Spitze. Ohne nahe Bilder gilt die alte Regel, ausgeschlossene Einzelsprünge bleiben ausgeschlossen.
+- Zitate aus JSON-Ergebnissen (etwa `involved: ["b", "e"]`) wurden nicht gefunden, weil Anführungszeichen und Klammern abwichen. `locate` sucht nach dem strengen Vergleich ein zweites Mal ohne Satzzeichen.
+- Antwort auf eine zitierte Zeile: Neues Muster `reply` und eine Code-Prüfung, die die Antwort in den Worten direkt nach der zitierten Zeile des Transkripts sucht. Hat der Prüfer insgesamt zugestimmt, aber eine Bedingung „offen“ gelassen und dabei genau den Beleg mit der Antwort zitiert, blockiert das nicht mehr, sofern eine Code-Prüfung dieselbe Antwort belegt. Widersprüche blockieren weiter.
+- Förderkennung: Danksagungen kürzen Autoren oft auf Initialen („Work by A.B.C.“). Die Prüfung akzeptiert jetzt die Initialen der genannten Person. Andere Initialen bleiben ein Widerspruch. Links wie „Full text PDF“ oder „ePub“ werden nicht mehr als Titel gesucht, PDF- und HTML-Fassung derselben DOI gelten als dieselbe Publikation, ePub-Links werden nicht geöffnet.
+- Rangfolge mit Ländercode: Eine Sportartenliste („(6 events)“) wurde als Teilnehmerzahl gelesen. Listen der Form `ABC = 1, DEF = 1` werden jetzt als Einträge mit Code erkannt, Listen mit „number of X“ für ein anderes X zählen nicht, und ohne passenden Kontext gibt es keine Auswahl. Ist der Gewinner bereits ein Code, entfällt die Code-Suche, Gleichstände werden alphabetisch nach Code entschieden.
+- Seitenschleife: Der Planer wiederholte dieselbe Seite, und jeder Wiederholung folgte der nächste Abschnitt, bis das Schrittlimit erreicht war. Nach vier Abschnitten einer Seite öffnet der Agent zuerst die übrigen Suchtreffer.
+- Gescheiterte lange Suche: Ersatzsuchen nahmen bisher den Text der fehlenden Angabe („The exact URL or title …“). Jetzt wird aus der Frage eine kurze Suche mit Namen, Kennungen und nummerierten Abschnitten gebildet, auch wenn die erste Suche gar kein Ergebnis hatte.
+
+Offline-Nachprüfung mit den Belegen der Läufe 4 bis 6 (nur lokal): Die fünf falschen Freigaben aus Lauf 4 bleiben widersprochen oder offen. Für Video, JSON-Zitat, Antwortzeile, Förderkennung und Ländercode bestehen die Kandidaten aus den protokollierten Belegen jetzt die Code-Prüfungen; die Freigabe hängt weiter auch vom Modellprüfer ab. Ob die Suchkorrekturen die zwei Aufgaben ohne Primärbeleg lösen, zeigt erst ein Live-Lauf.
+
+## Prüfung vom 18.12.2026 (nach Lauf 6)
+
+Unter Python 3.12.3 bestanden 427 Tests. Neu ist `tests/test_run6_regressions.py` mit synthetischen Daten für jede Korrektur, jeweils mit einem Fall, der weiterhin blockieren muss.
+
 ## Auswertung von Lauf 5 (17.12.2026)
 
 Basis `e7b58fb`, 20 Aufgaben, `qwen3:8b` und `qwen2.5vl:3b`: 13 `ok`, 7 leere Antworten (`partial`), mindestens eine Freigabe fachlich falsch, zwei unklar. 225 Modellaufrufe (124 Text, 101 Vision), 492.752 Tokens, 1.653 s, davon 999 s in den sieben ungelösten Aufgaben. Die fünf falschen Freigaben aus Lauf 4 kamen nicht wieder.
