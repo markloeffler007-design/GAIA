@@ -38,11 +38,15 @@ async def test_failed_search_has_one_provider_round_and_no_outer_retry(monkeypat
 
     monkeypatch.setattr(server, "providers", providers)
     monkeypatch.setattr(server, "_cache", {})
+    monkeypatch.setattr(core, "RETRY_PAUSE", 0)
     planner = AsyncMock(return_value=decision("web_search", query="Example"))
     trace = []
     assert await core.solve("Which example?", trace, llm=planner) == ""
     assert len(calls) == 2
-    assert len([e for e in trace if e.get("transient")]) == 1
+    # One provider round per call; the repeated search runs at most once more, after a pause.
+    assert len([e for e in trace if e.get("transient")]) == 2
+    retries = [e for e in trace if e["action"] == "retry_search"]
+    assert len(retries) == 1 and retries[0]["paused"]
 
 
 @pytest.mark.asyncio

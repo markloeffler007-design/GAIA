@@ -466,10 +466,12 @@ def check_chain(p, answer, cited, facts):
     for person, _ in people:
         if set(tokens(answer)) <= set(tokens(person)):
             return Check(condition, "contradicted", reason=f"'{answer}' is the {p['intermediate']} ({person}), the intermediate step",
-                         next_step=f"find the role that {person} played in {p['target']}")
+                         next_step=f"find the role that {person} played in {p['target']}",
+                         action=search_action(f'"{person}" {p["target"]}', f"{person} {p['target']}"))
     if not people:
         return Check(condition, "open", reason=f"the {p['intermediate']} who played {p['role']} is not established",
-                     next_step=f"find the {p['intermediate']} who played {p['role']} in {p['source']}")
+                     next_step=f"find the {p['intermediate']} who played {p['role']} in {p['source']}",
+                     action=search_action(f"{p['source']} {p['role']} cast", p["source"]))
     target = norm(p["target"]).strip(" .")
     cited_ids = {f["id"] for f in cited}
     unverified = None
@@ -510,7 +512,17 @@ def check_chain(p, answer, cited, facts):
                      action={"tool": "web_search", "arguments": {"query": f'"{form}" {p["source"]}'[:180]}})
     who = people[0][0]
     return Check(condition, "open", reason=f"no cited line links the answer to {p['target']}",
-                 next_step=f"open the filmography of {who} and read the role in {p['target']}")
+                 next_step=f"open the filmography of {who} and read the role in {p['target']}",
+                 action=search_action(f'"{who}" {p["target"]}', f"{who} {p['target']}"))
+
+
+def search_action(query, prefer=""):
+    """Work order for a search built from the question frame (never from expected answers).
+    With prefer, the best matching hit of that search is opened next."""
+    query = " ".join(str(query).split())[:180]
+    if not query:
+        return None
+    return {"tool": "web_search", "arguments": {"query": query}, **({"prefer": prefer} if prefer else {})}
 
 
 def check_leader(p, answer, cited, facts):
@@ -522,7 +534,18 @@ def check_leader(p, answer, cited, facts):
         step = (f"fact {hint['fact_id']} has the table: cite it" if "fact_id" in hint else
                 f"open a {p['member']} {p['scope']} statistics table with columns for {p['metric']} and {p['target']} "
                 "(use tables_only)")
-        return Check(condition, "open", reason=found["reason"], next_step=step)
+        action = None
+        if "fact_id" not in hint:
+            # A page about the scope was read as prose: read its tables next, else search for one.
+            page = next((f for f in reversed(primary(facts)) if f.get("source") == "open_source"
+                         and not (f.get("arguments") or {}).get("tables_only")
+                         and all(t in norm(str((f.get("arguments") or {}).get("url", "")).replace("_", " "))
+                                 for t in scope if t.isdigit())), None)
+            action = ({"tool": "open_source", "arguments": {"url": f["arguments"]["url"], "tables_only": True}}
+                      if (f := page) else
+                      search_action(f"{p['member']} {p['scope']} {p['metric']} {p['target']} statistics",
+                                    f"{p['scope']} {p['member']}"))
+        return Check(condition, "open", reason=found["reason"], next_step=step, action=action)
     if found["ties"] > 1:
         return Check(condition, "open", found["fact_id"], reason=f"{found['ties']} rows tie on {found['metric_column']}",
                      next_step="find the tie rule or a more specific table")
@@ -548,7 +571,8 @@ def check_rank(p, answer, cited, facts):
     found = rank(primary(cited) or primary(facts), p["metric"], p["extreme"], p["tie"], p["entity"])
     if "reason" in found:
         return Check(condition, "open", reason=found["reason"],
-                     next_step=f"open the list of {p['metric']} per {p['entity']} for {p['scope']}")
+                     next_step=f"open the list of {p['metric']} per {p['entity']} for {p['scope']}",
+                     action=search_action(f"{p['scope']} {p['metric']} per {p['entity']}", p["scope"]))
     name = found["name"]
     if found.get("incomplete"):
         return Check(condition, "open", found["fact_id"], found["position"], name,
@@ -588,7 +612,8 @@ def check_defunct(p, answer, cited, facts):
     hits, checked = defunct_rows(primary(cited), p["attribute"], p["period"])
     if not checked:
         return Check(condition, "open", reason="no cited table gives years and " + p["attribute"],
-                     next_step=f"open the table of recipients with year and {p['attribute']}")
+                     next_step=f"open the table of recipients with year and {p['attribute']}",
+                     action=search_action(f"{p['subject']} winners {p['attribute']}", p["subject"]) if p.get("subject") else None)
     if not hits:
         query = (p.get("subject") + " winners " + p["attribute"]).strip()
         return Check(condition, "open", reason=f"none of {checked} rows names a state of that time that no longer "

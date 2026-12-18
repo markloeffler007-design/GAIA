@@ -178,6 +178,14 @@ async def run(monkeypatch, q, pages, answer, citations, calls=None):
         return pages[url]
 
     monkeypatch.setattr(tools, "read_text", read)
+
+    def no_providers(http, query):
+        # Searches ordered by code checks stay offline and find nothing.
+        return iter(())
+
+    from webagent import server
+    monkeypatch.setattr(server, "providers", no_providers)
+    monkeypatch.setattr(server, "_cache", {})
     urls = list(pages)
 
     async def model(model, prompt, data, schema):

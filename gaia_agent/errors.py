@@ -56,6 +56,9 @@ def error_kind(exc):
     if isinstance(exc, httpx.TransportError):
         url = str(exc.request.url) if getattr(exc, "_request", None) is not None else ""
         return "model_unreachable" if LOCAL_MODEL.match(url) else "connection"
+    if re.search(r"getaddrinfo|Name or service not known|nodename nor servname|Connection refused|"
+                 r"ConnectError|ConnectionReset", text):
+        return "connection"
     if "Unvollständige Modellantwort" in text or "done_reason=length" in text:
         return "output_length"
     if "Kontextbudget" in text:

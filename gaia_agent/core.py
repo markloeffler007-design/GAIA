@@ -973,9 +973,15 @@ QUERY_STOP = {"the", "a", "an", "of", "in", "on", "at", "to", "for", "from", "by
               "materials", "named", "give", "answer", "please", "using", "use", "it", "its", "their"}
 
 
+INSTRUCTION = re.compile(r"^\s*(?:if|give|return|please|answer|use|express|provide|just|only|round|write)\b", re.I)
+
+
 def compact_query(q):
-    """Search words from the question itself: names, codes, numbered labels and content words, at most 12."""
-    words = re.findall(r"[\w.'&/-]*\w", q)
+    """Search words from the question itself: names, codes, numbered labels and content words, at most 12.
+    Sentences that only say how to answer ("If there's a tie ...", "Give ...") are left out."""
+    sentences = re.split(r"(?<=[.?!])\s+", q.strip())
+    content = [x for x in sentences if not INSTRUCTION.match(x)] or sentences
+    words = [w for w in re.findall(r"[\w.'&/-]*\w", " ".join(content)) if "'" not in w or w.endswith("'s")]
     marked = [w for w in words if re.search(r"\d|[A-Z]", w) and w.lower() not in QUERY_STOP]
     rest = [w for w in words if w not in marked and w.lower() not in QUERY_STOP and len(w) > 3]
     out = []
@@ -983,6 +989,32 @@ def compact_query(q):
         if w not in out and not re.fullmatch(r"\d{1,2}/\d{1,2}/\d{2,4}", w):
             out.append(w)
     return " ".join(out[:12])
+
+
+def frame_queries(p):
+    """Search queries built from the recognized question frame, most specific first."""
+    out = []
+    if "rank" in p:
+        r = p["rank"]
+        out.append(f"{r['scope']} {r['metric']} per {r['entity']}")
+    if "leader" in p:
+        r = p["leader"]
+        out.append(f"{r['member']} {r['scope']} {r['metric']} {r['target']} statistics")
+    if "defunct" in p and p["defunct"].get("subject"):
+        r = p["defunct"]
+        out += [f"{r['subject']} winners {r['attribute']}", f"{r['subject']} recipients"]
+    if "chain" in p:
+        r = p["chain"]
+        out.append(f"{r['source']} {r['role']} cast")
+    return [" ".join(x.split())[:180] for x in out]
+
+
+def page_pattern(text, wanted):
+    """re: pattern for the wanted terms that the read text shows at most once (rarest, longest first)."""
+    counts = Counter(tokens(text))
+    rare = sorted((t for t in wanted if not t.isdigit() and counts[t] <= 1), key=lambda t: (counts[t], -len(t), t))
+    rare = [t for t in rare if not any(t != u and u.startswith(t) for u in rare)][:4]
+    return r"re:\b(?:" + "|".join(re.escape(t) for t in rare) + r")" if rare else ""
 
 
 def host(url):
@@ -1056,6 +1088,7 @@ def dry_chunks(facts, url):
 
 
 DRY_LIMIT = 2
+RETRY_PAUSE = 3.0  # seconds before re-running a rate-limited search without new evidence
 
 
 def hit_score(url, text, query, q=""):
@@ -1325,12 +1358,8 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
         # Search the whole page for the open sub-question's terms that the read parts rarely showed.
         read = " ".join(f.get("text", "") for f in s["facts"] if f.get("source") == "open_source"
                         and (f.get("arguments") or {}).get("url") == url)
-        counts = Counter(tokens(read))
-        wanted = terms(" ".join(d.missing)) or terms(q)
-        rare = sorted((t for t in wanted if not t.isdigit() and counts[t] <= 1), key=lambda t: (counts[t], -len(t), t))
-        rare = [t for t in rare if not any(t != u and u.startswith(t) for u in rare)][:4]
-        if rare and not args.get("find"):
-            pattern = r"re:\b(?:" + "|".join(re.escape(t) for t in rare) + r")"
+        pattern = page_pattern(read, terms(" ".join(d.missing)) or terms(q))
+        if pattern and not args.get("find"):
             options.append(("find_in_page", "open_source", {"url": url, "find": pattern}))
         options += [("unopened_hit", "open_source", hit) for hit in unopened_hits(s["facts"], leads, seen, q)]
         query = " ".join(dict.fromkeys((compact_query(" ".join(d.missing)) + " " + compact_query(q)).split()))[:190]
@@ -1398,6 +1427,30 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             return order
         return None
 
+    def frame_order(s, automatic_reads):
+        """After a failed or blocked step, the frame's own check names the next source to open:
+        the table view of a page already read, or a search built from the frame (not from answers)."""
+        if not s.get("stalls") or not (set(pats) & (SELECTION | {"chain"})):
+            return None
+        try:
+            checks = code_checks(q, pats, "", s["facts"], s["facts"], name)
+        except (KeyError, ValueError, TypeError):
+            return None
+        opened = {canonical(str(f.get("url") or f.get("arguments", {}).get("url", ""))) for f in s["facts"]
+                  if f["source"] in {"open_source", "wiki_revision"}}
+        for c in checks:
+            if c.status == "supported" or not c.action or c.action.get("tool") not in tools:
+                continue
+            key = state_key(c.action["tool"], c.action["arguments"])
+            if key in s["seen"] or automatic_reads.get("order:" + key):
+                follow = follow_up(c.action, key, s, opened, automatic_reads)
+                if follow:
+                    return follow
+                continue
+            automatic_reads["order:" + key] = 1
+            return dict(c.action, reason=f"frame check open: {c.reason}"[:200])
+        return None
+
     def follow_up(order, key, s, opened, automatic_reads):
         """After an ordered search, open its best unopened hit; after a failed paper link, search its title."""
         ref = s["seen"].get(key)
@@ -1442,7 +1495,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             return dict(order=[], decision=d, steps=s["steps"] + 1, invalid=not d.answer,
                         stalls=s["stalls"] if d.answer else 4, automatic_reads=automatic_reads,
                         **({} if d.answer else {"feedback": "Some list items stayed undecided."}))
-        order = work_order(s, automatic_reads)
+        order = work_order(s, automatic_reads) or frame_order(s, automatic_reads)
         if order:
             trace.append(dict(action="work_order", tool=order["tool"], reason=order.get("reason", "")[:200]))
             d = Decision(plan=[order.get("reason") or " ".join(q.split())[:200]], missing=[], tool=order["tool"],
@@ -1626,11 +1679,13 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                     if prior.get("next_offset") is not None and dry_chunks(s["facts"], args.get("url")) < DRY_LIMIT:
                         alternatives.append(dict(args, offset=prior["next_offset"]))
                     if not args.get("find"):
-                        target = adjacent_subject(q) or next(iter(d.missing), "")
-                        if target:
-                            alternatives.append(
-                                dict(url=args["url"], find=target[:120])
-                            )
+                        target = adjacent_subject(q)
+                        read = " ".join(f.get("text", "") for f in s["facts"] if f.get("source") == "open_source"
+                                        and (f.get("arguments") or {}).get("url") == args.get("url"))
+                        # A sub-question sentence never occurs literally: search its rare terms instead.
+                        pattern = target[:120] if target else page_pattern(read, terms(" ".join(d.missing)) or terms(q))
+                        if pattern:
+                            alternatives.append(dict(url=args["url"], find=pattern))
                 if not alternatives and "open_source" in catalog:
                     # A repeated call that cannot add evidence: open what earlier searches found instead.
                     alternatives = unopened_hits(s["facts"], leads, seen, q)
@@ -1659,22 +1714,20 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                         trace.append(
                             dict(action="continue_read", offset=replacement["offset"])
                         )
-                elif (
-                    s["stalls"] >= 1
-                    and "web_search" in catalog
-                    # A failed search is rewritten only when it was long enough to shorten.
-                    and (ref or d.tool == "open_source" or len(str(args.get("query", "")).split()) > 8)
-                ):
-                    # Do not keep resubmitting a blocked action on successive replans.
+                elif s["stalls"] >= 1 and "web_search" in catalog:
+                    # Do not keep resubmitting a blocked action on successive replans: take the first
+                    # query of the ladder (frame, open sub-question, question words) not tried yet.
                     subject = adjacent_subject(q)
-                    terms = subject or compact_query(q) or q
-                    suffix = (
-                        " official roster pitchers " + cutoff(q)[:4]
-                        if is_pitchers(q)
-                        else " Wikipedia" if subject else ""
-                    )
-                    query = terms[:190] + suffix
-                    if state_key("web_search", {"query": query}) not in seen:
+                    if subject:
+                        suffix = " official roster pitchers " + cutoff(q)[:4] if is_pitchers(q) else " Wikipedia"
+                        ladder = [subject[:190] + suffix]
+                    else:
+                        ladder = [*frame_queries(pats), compact_query(" ".join(d.missing)), compact_query(q) or q[:190]]
+                    current = str(args.get("query", "")).strip().lower()
+                    # A rewrite must differ by at least two words, else it repeats the failed search.
+                    query = next((x for x in ladder if x.strip() and len(terms(x) ^ terms(current)) >= 2
+                                  and state_key("web_search", {"query": x}) not in seen), "")
+                    if query:
                         automatic_reads[key] = automatic_reads.get(key, 0) + 1
                         trace.append(
                             dict(
@@ -1683,7 +1736,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                                 fact_id=ref,
                                 replacement=query,
                                 duplicate=True,
-                                reason="repeated failed call; shorter search query",
+                                reason="repeated failed call; next untried search query (frame, sub-question, question words)",
                             )
                         )
                         d = d.model_copy(
@@ -1826,11 +1879,15 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             key = state_key(d.tool, args)
             summary = key.partition(":")[2][:260]
             later = seen.get("retry_after:" + key)
-            if key in seen and later is not None and len(s["facts"]) > later:
+            if key in seen and later is not None and (len(s["facts"]) > later or s.get("stalls", 0) >= 2):
+                # Rate-limited providers: retry once, after new evidence or, failing that, after a pause.
                 seen.pop("retry_after:" + key)
                 seen["retried:" + key] = None
                 seen.pop(key)
-                trace.append(dict(action="retry_search", after_facts=later))
+                waited = len(s["facts"]) <= later
+                if waited:
+                    await asyncio.sleep(RETRY_PAUSE)
+                trace.append(dict(action="retry_search", after_facts=later, paused=waited))
             if key in seen:
                 ref = seen[key]
                 event.update(duplicate=True, cached=bool(ref), fact_id=ref)

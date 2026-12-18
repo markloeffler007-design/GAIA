@@ -13,6 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
+import httpx
 from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
 
@@ -68,7 +69,17 @@ async def open_source(
     if offset < 0 or not usable_url(url):
         raise ToolError("Invalid source")
     entry = dict(tables_only=tables_only, as_of=end_date(as_of) if as_of else cutoff(focus))
-    text = await read_text(url, entry)
+    try:
+        text = await read_text(url, entry)
+    except ToolError:
+        raise
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        raise ToolError(f"Timeout reading {urlsplit(url).hostname or 'source'}") from exc
+    except Exception as exc:
+        if str(exc).strip():
+            raise
+        # An empty message still names the exception type and the source host.
+        raise ToolError(f"{type(exc).__name__} reading {urlsplit(url).hostname or 'source'}") from exc
     result = window(text, offset, section, find, focus, expression, max_chars)
     # Calculate counts only inside a bounded, explicitly labelled studio table.
     years = re.search(r"between (\d{4}) and (\d{4})", focus, re.I)
