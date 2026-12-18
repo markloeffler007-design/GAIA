@@ -20,6 +20,18 @@ Erledigt sind die Bestandsaufnahme, die Integration der ZIP-Adapter, ein zustand
 
 - Lauf course5b: alle 5 ohne Fehler, aber zwei falsch. Vogelvideo „10“ (richtig 3): Das Bildmodell zählte ganze Pinguinfamilien auf und las Vorschaubilder am Videoende. Aufzählungen (mehr als drei Arten einer Familie) und Sprünge um mehr als eine Art gegenüber allen Nachbarbildern werden jetzt verworfen, Akzente vereinheitlicht. Dinosaurier „ATS“: Der Prüfer schrieb „not about a dinosaur“ und gab trotzdem frei. Zustimmende Urteile mit solchen Einwänden gelten jetzt als Ablehnung, und Prüfer sowie Antwortschritt müssen jede Bedingung der Frage prüfen.
 
+## Auswertung des Laufs auf 48f2811 (18.12.2026, qwen3:4b + qwen2.5vl:3b)
+
+15 von 20 `ok`, darunter die Vogelzählung aus Videobildern, die Gemüseliste nach Pflanzenteilen, Dialog, Nominierung und Beruf. Fünf leere Antworten, alle mit Restbudget beendet (`no_progress` nach 4 bis 18 von 20 Schritten), weil der Planer gescheiterte oder blockierte Aufrufe wiederholte:
+
+- Gescheiterte Suche mit kurzer Anfrage (Anbieter mit HTTP 202): Die Ersatzanfrage griff nur bei mehr als acht Wörtern. Jetzt gibt es eine Suchleiter aus Rahmenanfrage (aus dem erkannten Fragemuster), offener Teilfrage und Fragewörtern; eine Ersatzanfrage muss sich in mindestens zwei Wörtern unterscheiden. Ohne neue Belege läuft eine durch Ratenlimit gescheiterte Suche nach zwei Stillständen einmal nach kurzer Pause erneut.
+- Schlechte Ersatzanfragen: Anweisungssätze („If there's a tie …“, „Give …“) gelangten in die Suchwörter. Sie bleiben jetzt draußen.
+- Fragemuster ohne Arbeitsauftrag vor der ersten Antwort: Nach einem gescheiterten Schritt erzeugt die offene Code-Prüfung des Rahmens selbst den nächsten Auftrag. Tabellenfragen lesen eine bereits geöffnete Seite zum Zeitraum mit `tables_only`, Rang- und Preisträgerfragen suchen mit der Rahmenanfrage und öffnen den passendsten Treffer, Rollenketten übernehmen die ermittelte Person in die zweite Suche.
+- Wörtliche Suche nach einer Beschreibung (`find` mit „List of athletes per country …“): Findet ein mehrwortiger Ausdruck nichts, liefert `open_source` die Zeilen, die mindestens die Hälfte seiner Inhaltswörter teilen. Die automatische Suche innerhalb einer Seite verwendet seltene Begriffe der Teilfrage statt des ganzen Satzes.
+- Leere Fehlertexte bei Zeitüberschreitung nennen jetzt Ursache und Host; DNS-Fehler gelten als Verbindungsfehler.
+
+Offline nachgeprüft: Die 15 freigegebenen Antworten ergeben dieselben Code-Prüfungen wie vorher. Für die fünf offenen Aufgaben erzeugen die Prüfungen jetzt konkrete Aufträge. Ob diese live zum Ziel führen, zeigt erst der nächste Lauf.
+
 ## Auswertung von Lauf 8 mit qwen3:4b (18.12.2026, Auftrag nach Lauf 8)
 
 Zweiter Lauf 8 mit `qwen3:4b` statt `qwen3:8b`, ohne Vision-Aufrufe (Video fehlte lokal): 12 `ok`, 8 leere Antworten, zwei davon nach manueller Sicht falsch freigegeben, zwei gültige Entwürfe abgelehnt. Kein offizieller Score. Korrekturen (generisch, ohne Aufgaben-IDs, Eigennamen, Quell-URLs oder erwartete Antworten):

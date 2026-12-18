@@ -171,6 +171,40 @@ async def read_text(url, entry):
         return render(parsed["text"], entry["tables_only"])
 
 
+def loose_hits(text, find, start, end, budget):
+    """A literal phrase of several words that never occurs: the lines sharing most of its words.
+
+    Models often search for a description ("list of athletes per country") instead of page text.
+    Only lines with at least half of the phrase's content words (two or more) qualify.
+    """
+    from .spans import terms
+
+    def stems(words):
+        return {w[:5] for w in words if len(w) > 3 and not w.isdigit()}
+
+    want = stems(terms(find))
+    if len(want) < 3:
+        return []
+    need = max(2, (len(want) + 1) // 2)
+    scored = []
+    pos = start
+    for line in text[start:end].split("\n"):
+        score = len(want & stems(terms(line)))
+        if score >= need:
+            scored.append((score, pos, line))
+        pos += len(line) + 1
+    hits, used = [], 0
+    for score, pos, line in sorted(scored, key=lambda x: (-x[0], x[1]))[:5]:
+        a, b = max(start, pos - 120), min(end, pos + max(len(line), 300))
+        room = budget - used
+        if room <= 0:
+            break
+        b = min(b, a + room)
+        hits.append(dict(offset=pos, end=pos + len(line), context_offset=a, text=text[a:b], score=score))
+        used += b - a + 1
+    return sorted(hits, key=lambda h: h["offset"])
+
+
 def window(text, offset, section, find, focus, expression, max_chars=None):
     budget = fact_chars(max_chars)
     start, end = 0, len(text)
@@ -226,6 +260,11 @@ def window(text, offset, section, find, focus, expression, max_chars=None):
                 m = None
         except (regex.error, TimeoutError) as exc:
             raise ToolError(f"Invalid or expensive pattern: {exc}") from exc
+        if not hits and not find.startswith("re:"):
+            hits = loose_hits(text, find, offset, end, budget)
+            if hits:
+                return dict(text="\n".join(h["text"] for h in hits), hits=hits, offset=offset,
+                            next_offset=None, loose=True)
         return dict(
             text="\n".join(h["text"] for h in hits),
             hits=hits,
