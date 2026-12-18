@@ -20,6 +20,21 @@ Erledigt sind die Bestandsaufnahme, die Integration der ZIP-Adapter, ein zustand
 
 - Lauf course5b: alle 5 ohne Fehler, aber zwei falsch. Vogelvideo „10“ (richtig 3): Das Bildmodell zählte ganze Pinguinfamilien auf und las Vorschaubilder am Videoende. Aufzählungen (mehr als drei Arten einer Familie) und Sprünge um mehr als eine Art gegenüber allen Nachbarbildern werden jetzt verworfen, Akzente vereinheitlicht. Dinosaurier „ATS“: Der Prüfer schrieb „not about a dinosaur“ und gab trotzdem frei. Zustimmende Urteile mit solchen Einwänden gelten jetzt als Ablehnung, und Prüfer sowie Antwortschritt müssen jede Bedingung der Frage prüfen.
 
+## Auswertung von Lauf 8 (18.12.2026)
+
+Basis `daa39c3`, gleiche 20 Aufgaben und Modelle: 15 `ok`, 5 leere Antworten, keine falsche Freigabe in der Offline-Nachprüfung. Die Lehrbuchaufgabe aus Lauf 7 ist jetzt gelöst, dafür blieb die Rollenkette leer. Alle fünf leeren Aufgaben hängen an Suche und Seitenabruf, keine an einer Prüfung:
+
+- Zu strenger Trefferfilter: Die 30-%-Schwelle aus PR 9 verwarf passende Treffer mit fremdsprachigem oder knappem Titel (Rollenkette, Fundort). Treffer werden jetzt nach gemeinsamen Begriffen mit Frage und Suchanfrage sortiert statt gefiltert; nur Treffer ganz ohne gemeinsamen Begriff entfallen.
+- Gestörte Suchanbieter: Waren die Hauptanbieter pausiert, kam nur Volltext-Rauschen zurück, und die Suche galt danach als erledigt. Solche Teilergebnisse werden nicht mehr zwischengespeichert, und dieselbe Suche darf einmal wiederholt werden, sobald andere Aufrufe neue Belege gebracht haben. Das gilt auch für komplett gescheiterte Suchen.
+- Abrufe mit HTTP 403 oder 422: Jeder gescheiterte neue Seitenabruf zählte als Stillstand, sodass der Agent nach vier Fehlern aufgab, obwohl weitere Treffer offen waren. Solange ungeöffnete Treffer bleiben, zählt ein solcher Fehler nicht mehr als Stillstand; das Schrittlimit begrenzt weiter.
+- Wiederholte automatische Seitenaufrufe wurden nicht mehr umgelenkt, sobald derselbe Aufruf schon einmal automatisch ersetzt worden war. Jetzt öffnet auch dann der nächste ungeöffnete Treffer.
+
+Offen bleibt, dass manche Statistikseiten den Abruf ablehnen (HTTP 403/422). Die Suchauszüge enthalten zwar Zahlen, gelten aber bewusst nicht als Primärbeleg.
+
+## Prüfung vom 18.12.2026 (nach Lauf 8)
+
+Unter Python 3.12.3 bestanden 433 Tests, darunter Ablauftests für eine Suche, die beim ersten Mal nur Rauschen liefert, und für mehrere scheiternde Seiten vor dem passenden Treffer.
+
 ## Auswertung von Lauf 7 (18.12.2026)
 
 Basis `404a65d`, gleiche 20 Aufgaben und Modelle: 15 `ok`, 5 leere Antworten, keine falsche Freigabe in der Offline-Nachprüfung. Die späte Freigabe nach Stopp (`late_accept`) bei der Rollenkette ist belegt: Code- und Modellprüfung zitieren die Besetzungszeile, die Kurzform des Vornamens ist über die Identitätsprüfung mit dem Darsteller aus der zweiten Quelle verbunden. Ursachen der leeren Antworten und Korrekturen:

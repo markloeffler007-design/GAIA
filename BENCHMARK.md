@@ -75,6 +75,15 @@ python -m gaia_agent benchmark --start 0 --limit 20 --run-id lauf6
 python -m gaia_agent report --run-id lauf6 --baseline lauf5
 ```
 
+## Vergleich nach Lauf 8
+
+```powershell
+git pull
+python -m pytest -q
+python -m gaia_agent benchmark --start 0 --limit 20 --run-id lauf9
+python -m gaia_agent report --run-id lauf9 --baseline lauf8
+```
+
 ## Vergleich nach Lauf 7
 
 ```powershell

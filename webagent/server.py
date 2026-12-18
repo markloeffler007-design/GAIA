@@ -575,8 +575,12 @@ async def web_search(query: str) -> dict:
         errors["Search"] = "Timeout"
     if merged:
         result = {"provider": used, "hits": list(merged.values()), "tried": tried, "errors": errors}
-        with _cache_lock:
-            _cache[cache_key] = (time.monotonic() + 600, deepcopy(result))
+        if not any(re.search(r"pausiert|timeout|exception|HTTP (?:202|429|5\d\d)", str(v), re.I)
+                   for v in errors.values()):
+            # Results from a partial provider round (others paused or failing) are not cached,
+            # so a later repeat of the query can reach the recovered providers.
+            with _cache_lock:
+                _cache[cache_key] = (time.monotonic() + 600, deepcopy(result))
         return result
     raise ToolError("; ".join(f"{name}: {reason}" for name, reason in errors.items()))
 
