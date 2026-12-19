@@ -50,7 +50,11 @@ DEFUNCT = {
 
 
 def number(cell):
-    text = re.sub(r"\[[^\]]*\]|[,\s\u00a0$€£%]", "", str(cell))
+    """A cell's number. Thousands separators are removed only where the writing is unambiguous
+    (groups of three digits: 4,321 or 4 321); '5,6' is no number here."""
+    text = re.sub(r"\[[^\]]*\]|[$€£%]", "", str(cell)).replace("\u00a0", " ").replace("\u202f", " ").strip()
+    if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[+-]?\d{1,3}(?: \d{3})+(?:\.\d+)?", text):
+        text = text.replace(",", "").replace(" ", "")
     try:
         return Decimal(text) if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", text) else None
     except InvalidOperation:
@@ -110,6 +114,27 @@ def joined_pages(facts):
     return out
 
 
+PERSON_HEAD = re.compile(r"\b(?:name|player|players|batter|pitcher|athlete|person|recipient|winner|"
+                         r"driver|rider|competitor)\b")
+TEAM_HEAD = re.compile(r"\b(?:team|tm|club|franchise|nation|country|noc|squad)\b")
+TOTAL_ROW = re.compile(r"\b(?:total|totals|team|average|league|sum|overall)\b")
+PERSON_CELL = re.compile(r"^[A-ZÀ-Þ][\w'’.-]+(?: [A-ZÀ-Þ][\w'’.-]+){1,3}\*?$")
+
+
+def identity(header, rows):
+    """'person', 'team' or '' for the column that identifies a table row."""
+    heads = [norm(h).strip(" .") for h in header]
+    if any(PERSON_HEAD.search(h) for h in heads):
+        return "person"
+    if any(TEAM_HEAD.search(h) for h in heads):
+        return "team"
+    # No identifying header: rows named like people ("Ann Rook") are people.
+    texts = [c for r in rows for c in r if c.strip() and number(c) is None]
+    if texts and sum(bool(PERSON_CELL.match(c.strip())) for c in texts) >= max(1, len(rows) // 2 + 1):
+        return "person"
+    return ""
+
+
 SEASON = re.compile(r"\b(?:season|year|yr)\b", re.I)
 RANK_HEAD = re.compile(r"^(?:#|rk|rank|no\.?|)$", re.I)
 
@@ -117,7 +142,7 @@ RANK_HEAD = re.compile(r"^(?:#|rk|rank|no\.?|)$", re.I)
 def _ordered_by_rank(t, m, extreme):
     """The table lists rows by rank (1, 2, 3 ...) and the metric never improves down the list:
     then the first row leads even if later rows were not read."""
-    if not t["rows"] or not RANK_HEAD.match(norm(t["header"][0]).strip(" .")):
+    if len(t["rows"]) < 2 or not RANK_HEAD.match(norm(t["header"][0]).strip(" .")):
         return False
     ranks = [number(r[0]) for r in t["rows"]]
     values = [number(r[m]) if m < len(r) else None for r in t["rows"]]
@@ -128,16 +153,21 @@ def _ordered_by_rank(t, m, extreme):
     return all(worse(a, b) for a, b in zip(known, known[1:]))
 
 
-def leader(facts, metric, target, extreme, scope_terms=()):
+def leader(facts, metric, target, extreme, scope_terms=(), unit=""):
     """Select the leading row by metric and read target in the same row.
 
     Consecutive chunks of a page are joined first. Rows of another season are left out,
     total rows never compete, and a maximum over an incomplete row set (cut rows, unread
     continuation) is reported as incomplete unless the table proves its order by rank.
-    Returns a dict with fact id, table heading, row, value and ties, or a reason.
+    unit ('individual' or 'team') is the kind of entity the question compares: a table whose
+    rows are teams cannot answer a question about the leading player (WRONG_ENTITY_TYPE), and
+    a table with only total rows has the wrong aggregation level (WRONG_AGGREGATION). One row
+    alone proves no extreme.
+    Returns a dict with fact id, table heading, row, value and ties, or a reason (with code).
     """
     best = None
     reasons = []
+    codes = []
     years = [s for s in scope_terms if re.fullmatch(r"1[89]\d\d|20\d\d", s)]
     for f in joined_pages(facts):
         source = norm(" ".join(str(f.get(k, "")) for k in ("url", "title")) + " " + f.get("text", "")[:400])
@@ -154,10 +184,23 @@ def leader(facts, metric, target, extreme, scope_terms=()):
             if missing:
                 reasons.append(f"fact {f['id']}: table lacks scope {', '.join(missing)}")
                 continue
+            kind = identity(t["header"], t["rows"])
+            if unit == "individual" and kind != "person":
+                reasons.append(f"fact {f['id']}: the table compares {kind or 'unnamed'} rows, not individual players")
+                codes.append("WRONG_ENTITY_TYPE")
+                continue
+            if unit == "team" and kind == "person":
+                reasons.append(f"fact {f['id']}: the table compares individual players, not teams")
+                codes.append("WRONG_ENTITY_TYPE")
+                continue
             season = next((i for i, h in enumerate(t["header"]) if SEASON.search(norm(h))), None)
-            complete, cut, other = [], 0, 0
+            complete, cut, other, totals = [], 0, 0, 0
+            name_col = next((i for i, h in enumerate(t["header"]) if i not in (m, c)
+                             and (PERSON_HEAD if kind == "person" else TEAM_HEAD).search(norm(h))), None)
             for r in t["rows"]:
-                if re.search(r"\b(?:total|totals|team|average|league)\b", norm(" ".join(r[:3]))):
+                label = norm(" ".join(r[:3]) if name_col is None or name_col >= len(r) else r[name_col])
+                if TOTAL_ROW.search(label) if unit != "team" else re.search(r"\b(?:total|totals|average|league|sum)\b", label):
+                    totals += 1
                     continue
                 if len(r) != len(t["header"]):
                     # A data row with missing cells (cut at a chunk end) leaves its value unknown.
@@ -169,6 +212,9 @@ def leader(facts, metric, target, extreme, scope_terms=()):
                 if number(r[m]) is not None:
                     complete.append(r)
             if not complete:
+                if totals:
+                    reasons.append(f"fact {f['id']}: only total rows, no {unit or 'individual'} rows")
+                    codes.append("WRONG_AGGREGATION")
                 continue
             pick = max if extreme == "max" else min
             top = pick(number(r[m]) for r in complete)
@@ -180,7 +226,7 @@ def leader(facts, metric, target, extreme, scope_terms=()):
             at_end = not text[last:].split("\n", 1)[-1].strip() if "\n" in text[last:] else True
             # The table may go on beyond what was read: the page continues right after its last row.
             unread = f.get("next_offset") is not None and at_end
-            incomplete = (cut > 0 or unread or bool(fragments)) and not ordered
+            incomplete = ((cut > 0 or unread or bool(fragments)) and not ordered) or len(complete) < 2
             result = dict(fact_id=f["id"], fact_ids=f.get("ids") or [f["id"]], header=t["header"], heading=t["heading"], metric_column=t["header"][m],
                           target_column=t["header"][c], rows=ties, metric_value=str(top),
                           value=ties[0][c].strip() if len(ties) == 1 else "", ties=len(ties),
@@ -190,7 +236,10 @@ def leader(facts, metric, target, extreme, scope_terms=()):
                 best = result
     if best:
         return best
-    return {"reason": "; ".join(reasons) or f"no opened table has columns for {metric} and {target}"}
+    out = {"reason": "; ".join(reasons) or f"no opened table has columns for {metric} and {target}"}
+    if codes:
+        out["code"] = "WRONG_ENTITY_TYPE" if "WRONG_ENTITY_TYPE" in codes else codes[0]
+    return out
 
 
 ENTITY_WORDS = {
@@ -251,17 +300,47 @@ def other_count(context, metric, entity):
     return bool(counted) and not counted & terms(metric)
 
 
-def rank(facts, metric, extreme, tie="", entity=""):
+def scope_years(scope):
+    return re.findall(r"\b(?:1[5-9]\d\d|20\d\d)\b", scope or "")
+
+
+def other_year(text, years):
+    """The text names a year, but none of the asked years: it is about another edition."""
+    found = set(re.findall(r"\b(?:1[5-9]\d\d|20\d\d)\b", text))
+    return bool(years) and bool(found) and not found & set(years)
+
+
+def running_numbers(values):
+    """1, 2, 3, ... n in list order: ordinal numbers of a list, not counts."""
+    return len(values) >= 4 and values == list(range(values[0], values[0] + len(values))) and values[0] in (0, 1)
+
+
+def rank(facts, metric, extreme, tie="", entity="", years=()):
     """Filter, extreme and tie rule, in that order, over lists or tables.
 
     Lists are grouped by their heading. When a heading names the entity or metric,
     only those groups count, so per-sport event counts never compete with nations.
+    With years, a source or list about another year (another edition) does not count,
+    and a list whose numbers run 1, 2, 3 ... is a numbering, not a count.
     """
     candidates = []
     for f in facts:
         text = f.get("text", "")
+        url = str(f.get("url") or (f.get("arguments") or {}).get("url", ""))
+        if other_year(url.replace("_", " ") + " " + text[:300], years):
+            continue
+        groups = {}
         for name, value, pos in counted_items(text):
-            candidates.append((name, Decimal(value), f["id"], pos, context_of(text, pos)))
+            context = context_of(text, pos)
+            heading = ([m.start() for m in re.finditer(r"^#{1,6} ", text[:pos], re.M)] or [0])[-1]
+            groups.setdefault(heading, []).append((name, value, pos, context))
+        for items in groups.values():
+            if running_numbers([v for _, v, _, _ in items]):
+                continue
+            for name, value, pos, context in items:
+                if other_year(context[:200], years):
+                    continue
+                candidates.append((name, Decimal(value), f["id"], pos, context))
         for t in tables(text):
             m = column(t["header"], metric)
             if m is None:

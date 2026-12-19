@@ -179,9 +179,11 @@ def run_metadata():
     except (httpx.HTTPError, ValueError):
         digests = {"error": "ollama unavailable"}
     knobs = ("GAIA_FACT_CHARS", "GAIA_VIDEO_FRAMES", "GAIA_VIDEO_VOTES", "GAIA_VIDEO_ADAPTIVE",
-             "GAIA_VIDEO_DOWNLOAD", "GAIA_FILE_WEB", "GAIA_HEURISTICS", "OLLAMA_NUM_CTX")
+             "GAIA_VIDEO_DOWNLOAD", "GAIA_FILE_WEB", "GAIA_HEURISTICS", "OLLAMA_NUM_CTX",
+             "GAIA_PLANNER_SCHEMA", "GAIA_SOURCE_HISTORY", "GAIA_SECTION_EMBED", "GAIA_VIDEO_MIN_COVERAGE",
+             "GAIA_TOOL_TAPE", "GAIA_PLANNED_STEPS", "GAIA_DIRECT_STEPS", "GAIA_DEEP_STEPS")
     return {"commit": git("rev-parse", "HEAD"), "dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
-            "model_digests": digests, "num_ctx": context_size(), "num_predict": NUM_PREDICT,
+            "model_digests": digests, "roles": models(), "num_ctx": context_size(), "num_predict": NUM_PREDICT,
             "settings": {k: os.environ[k] for k in knobs if k in os.environ}}
 
 
@@ -431,7 +433,8 @@ def report(root, baseline=None, gold=None):
             seconds=round(r.get("seconds", 0), 1), model_calls=c.get("usage", 0),
             tokens=c.get("prompt", 0) + c.get("completion", 0), tool_errors=c.get("failed_tools", 0),
             repeats=c.get("duplicate", 0) + c.get("repeat_rejection", 0),
-            code_rejections=c.get("verify_override", 0),
+            code_rejections=c.get("verify_override", 0), tool_calls=c.get("tool", 0),
+            late_accept=bool(c.get("late_accept", 0)),
         )
         if k in before:
             b = before[k]
@@ -467,6 +470,8 @@ def report(root, baseline=None, gold=None):
         precision=summary["correct_release"] / graded if refs and graded else None,
         seconds=round(sum(r["seconds"] for r in rows), 1),
         model_calls=sum(r["model_calls"] for r in rows), tokens=sum(r["tokens"] for r in rows),
+        tool_calls=sum(r["tool_calls"] for r in rows), late_accepts=sum(r["late_accept"] for r in rows),
+        open_seconds=round(sum(r["seconds"] for r in rows if not r["answer"].strip()), 1),
         metadata=load(root / "config.json").get("metadata", {}) if (root / "config.json").exists() else {},
         rows=rows,
     )
@@ -558,6 +563,13 @@ def diagnose(root):
                 kind = e.get("kind") or e.get("error_kind") or "other"
                 errors = item.setdefault("model_errors", {})
                 errors[kind] = errors.get(kind, 0) + 1
+            elif action == "model_output_error" and e.get("reason") == "length":
+                # Output limit, context overflow and server errors are counted apart.
+                item["output_limit"] = item.get("output_limit", 0) + 1
+            elif action == "context_overflow":
+                item["context_overflow"] = item.get("context_overflow", 0) + 1
+            elif action in ("repair_citations", "section_jump", "reserved_correction", "derive"):
+                item.setdefault("repairs", []).append(action)
             elif action in ("strategy", "strategy_change"):
                 item.setdefault("strategy", []).append(str(e.get("reason", ""))[:80])
                 item["strategy"] = item["strategy"][-6:]

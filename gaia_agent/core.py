@@ -33,18 +33,20 @@ from .checks import (ConditionCheck, adjudicate, canonical, code_checks, column_
 from .frame import QuestionFrame, frame_question, multi_step
 from .sandbox import analyze as analyze_program
 from .spans import norm, terms, tokens, units, windows
-from .tables import commutativity
+from .tables import ENTITY_WORDS, METRICS, commutativity, leader, rank, scope_terms, scope_years
 from .counting import count_period, count_rows, describe, source_text
 from .errors import (
     DuplicateActionError,
     NoProgressError,
     PlannerFormatError,
+    SourcePaused,
     ToolError,
     UnsupportedAttachmentError,
     failure,
     transient_error,
 )
 from .memory import recall, schedule
+from .reliability import history as source_history
 from .pages import cutoff
 from .roster import is_pitchers, linked_profiles, official_rows
 from .classify import PROPERTY_PROMPT, VEGETABLE_PARTS, PropertyVotes, classify, classify_parts
@@ -60,6 +62,32 @@ class Decision(Schema):
     arguments_json: str
     answer: str
     citations: list[int]
+
+    @classmethod
+    def model_json_schema(cls, *args, **kwargs):
+        """The schema sent to the model is compact from the first call: few short plan items and
+        bounded strings, so a small model cannot spend its whole output budget on one decision
+        (run 10: 1,200 tokens at the first call). Parsing stays as lenient as before.
+        GAIA_PLANNER_SCHEMA=full sends the earlier, unbounded schema."""
+        schema = super().model_json_schema(*args, **kwargs)
+        if os.getenv("GAIA_PLANNER_SCHEMA", "compact").lower() == "full":
+            return schema
+        props = schema.get("properties", {})
+        for key in ("plan", "missing"):
+            if key in props:
+                props[key].update(maxItems=COMPACT["items"], items={"type": "string", "maxLength": COMPACT["text"]})
+        for key, limit in (("arguments_json", COMPACT["arguments"]), ("answer", COMPACT["answer"]),
+                           ("tool", 40)):
+            if key in props:
+                props[key]["maxLength"] = limit
+        if "citations" in props:
+            props["citations"]["maxItems"] = 12
+        if "dependencies" in props:
+            props["dependencies"]["maxItems"] = 4
+        return schema
+
+
+COMPACT = {"items": 3, "text": 160, "arguments": 700, "answer": 300}
 
 
 JSON_TYPES = {"string": str, "integer": int, "number": (int, float), "boolean": bool, "array": list, "object": dict}
@@ -214,6 +242,99 @@ def evidence_version(facts):
     return sum(f.get("source") != "web_search" for f in facts)
 
 
+def remember_rejection(rejected, answer, version, citations=None, reason="", code=""):
+    """Record one rejected attempt: answer value, normalized citation set and evidence version."""
+    key = norm(answer)
+    entry = dict(rejected.get(key) or {})
+    attempts = list(entry.get("attempts") or [])
+    attempts.append(dict(version=version, citations=sorted(set(citations)) if citations is not None else None,
+                         code=code or ""))
+    entry.update(answer=answer[:200], version=version, reason=reason[:200], code=code or "", attempts=attempts[-6:])
+    rejected[key] = entry
+    return rejected
+
+
+def fresh_answer(rejected, answer, version, citations=None):
+    """False for the same answer with the same (or a smaller) citation set on the same evidence.
+
+    A better citation set or new evidence may be checked again; an unchanged combination never loops.
+    Without a citation set, any attempt on the current evidence blocks (the earlier, stricter rule).
+    """
+    entry = (rejected or {}).get(norm(answer))
+    if not entry:
+        return True
+    attempts = entry.get("attempts") or [dict(version=entry.get("version"), citations=None)]
+    for a in attempts:
+        if a.get("version") != version:
+            continue
+        if citations is None or a.get("citations") is None or set(citations) <= set(a["citations"]):
+            return False
+    return True
+
+
+def forbidden_answers(rejected, limit=6):
+    """Rejected values that the final prompt may name. A pure citation problem forbids nothing."""
+    out = [e.get("answer") or k for k, e in (rejected or {}).items()
+           if any(a.get("code") != "MISSING_CITATION" for a in (e.get("attempts") or [e]))]
+    return out[:limit]
+
+
+def citation_repair(problems, facts, citations):
+    """Fact IDs to add when every failed check is a proven but uncited relation.
+
+    The IDs must belong to this task's evidence and be opened, nonempty sources. Returns
+    the IDs to add, or None when the failure is not a pure citation problem.
+    """
+    hard = [c for c in problems if c.status != "supported"]
+    if not hard or any(c.code != "MISSING_CITATION" or not c.required for c in hard):
+        return None
+    by_id = {f["id"]: f for f in facts}
+    need = {i for c in hard for i in c.required}
+    if any(i not in by_id or by_id[i].get("source") == "web_search" or not by_id[i].get("text", "").strip()
+           for i in need):
+        return None
+    added = sorted(need - set(citations))
+    return added or None
+
+
+def partial_facts(checks, facts):
+    """Partial facts established by code checks: value, type, relation, fact ID, position,
+    check result and open condition. Only a supported code check on opened evidence of this
+    task confirms a fact; a model claim alone never does."""
+    ids = {f["id"] for f in facts if f.get("source") != "web_search"}
+    out = []
+    for c in checks:
+        if not c.value:
+            continue
+        confirmed = c.status == "supported" and c.source == "code" and c.fact_id in ids
+        out.append(dict(value=c.value[:120], type=c.value_type or "value", relation=(c.relation or c.condition)[:160],
+                        fact_id=c.fact_id, position=c.position, check=c.status,
+                        status="confirmed" if confirmed else "candidate",
+                        open="" if confirmed else (c.reason or c.next_step)[:160], code=c.code))
+    return out
+
+
+def section_wants(metric, entity, scope, target=""):
+    """Terms a relevant section heading or table head would show for a selection frame."""
+    aliases = set(METRICS.get(norm(metric).strip(), [])) | {norm(metric).strip()}
+    columns = set(aliases)
+    if target:
+        columns |= set(METRICS.get(norm(target).strip(), [])) | {norm(target).strip()}
+    return dict(metric=terms(" ".join(aliases)), entity=set(ENTITY_WORDS.get(norm(entity), {norm(entity)})),
+                scope={t for t in terms(scope) if not t.isdigit()}, columns=columns,
+                terms=terms(" ".join(aliases)) | terms(entity) | terms(scope))
+
+
+def section_score(item, want):
+    """Lexical relevance of one outline entry; a table must show the asked measure as a column."""
+    if item.get("kind") == "table":
+        cells = {norm(c).strip(" .") for c in item.get("columns", "").split("|")}
+        hits = len(cells & want["columns"])
+        return 2 * hits + (1 if hits and cells & want["entity"] else 0)
+    words = terms(item.get("heading", ""))
+    return 2 * len(words & want["metric"]) + len(words & want["entity"]) + len(words & want["scope"])
+
+
 def split_tool(d, catalog):
     """Accept a JSON object in the tool field only with one advertised name and no conflict."""
     raw = d.tool.strip()
@@ -292,9 +413,10 @@ DOUBT = re.compile(
 class OpenTask(ValueError):
     """A rejection that carries the structured next step of an incomplete derivation."""
 
-    def __init__(self, message, task):
+    def __init__(self, message, task, checks=()):
         super().__init__(message)
         self.task = task
+        self.checks = list(checks)
 
 
 def task_of(checks, problems):
@@ -304,11 +426,13 @@ def task_of(checks, problems):
     """
     first = sorted(problems, key=lambda c: (c.source != "code", c.status != "contradicted"))[0]
     return dict(
+        code=first.code,
         established=[f"{c.condition} (fact {c.fact_id}): {c.quote[:120]}" for c in checks
                      if c.status == "supported" and c.fact_id][:4],
         missing=(first.condition + ": " + (first.reason or first.status))[:240],
         next=first.next_step[:240],
         evidence=sorted({c.fact_id for c in checks if c.fact_id}),
+        **({"required": first.required} if first.required else {}),
         **({"action": first.action} if first.action else {}),
     )
 
@@ -915,8 +1039,11 @@ async def video_answer(q, identifier, sample, infer, trace):
     by_id = {r["id"]: r for r in records}
     observed = max((r["count"] for r in records), default=0)
     peaks = [r for r in records if r["count"] == observed]
+    grid = sample.get("coverage") or {}
     coverage = {"sampled_seconds": len(records), "available_seconds": sample.get("available_frames"),
-                "rejected_seconds": sample.get("rejected_frames", [])}
+                "rejected_seconds": sample.get("rejected_frames", []),
+                **({k: grid[k] for k in ("requested", "inspected", "ratio", "failed_passes", "uninspected")
+                    if k in grid})}
     trace.append(dict(action="video_timing", prepare_ms=sample.get("prepare_ms"), model_ms=sample.get("model_ms"),
                       adaptive=sample.get("adaptive", False)))
     verdict = await infer(
@@ -940,10 +1067,14 @@ async def video_answer(q, identifier, sample, infer, trace):
         problems.append(f"peak at second {peak['second']} is not confirmed by its neighbours")
     elif not peak.get("neighbors_checked") and sample.get("observations"):
         problems.append(f"the seconds next to {peak['second']} were not inspected")
+    if grid and not grid.get("sufficient", True):
+        # Too many sampled seconds failed or gave no usable observation: the maximum is a lower bound.
+        problems.append(f"insufficient coverage: {grid.get('inspected')} of {grid.get('requested')} sampled "
+                        f"seconds inspected ({grid.get('failed_passes', 0)} failed model passes)")
     ok = verdict.supported and not problems and not DOUBT.search(verdict.feedback or "") and observed > 0
     trace.append({"action": "verify", "video": identifier, "method": "observations", "supported": ok,
                   "complete": ok, "observation_ids": verdict.observation_ids, "problems": problems,
-                  "peaks": [r["id"] for r in peaks], "feedback": verdict.feedback})
+                  "peaks": [r["id"] for r in peaks], "feedback": verdict.feedback, "coverage": coverage})
     if ok:
         return str(observed)
     if observed:
@@ -1007,6 +1138,24 @@ def frame_queries(p):
         r = p["chain"]
         out.append(f"{r['source']} {r['role']} cast")
     return [" ".join(x.split())[:180] for x in out]
+
+
+# Words of the agent's own check and repair texts. They describe evidence, not the world.
+CHECK_WORDS = terms("body sentence sentences links link answer role cited cite citation fact facts evidence "
+                    "condition supported open contradicted entry quote table row column columns verify verifier "
+                    "missing relation intermediate step next established finding source")
+
+
+def internal_query(query, question, texts=()):
+    """True when a search query is made of internal check text rather than of the question.
+
+    Such queries ('body sentence links role ...') find dictionaries, never the source."""
+    qt = terms(query)
+    if not qt:
+        return False
+    foreign = qt - terms(question)
+    leak = foreign & (CHECK_WORDS | terms(" ".join(t for t in texts if t)))
+    return len(leak) >= 2 and len(leak) * 2 >= len(qt)
 
 
 def page_pattern(text, wanted):
@@ -1180,6 +1329,7 @@ def settle_decision(d, seen, facts, trace, q=""):
 def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, frame=None, pats=None):
     """Build independently callable nodes with per-question services."""
     unavailable = set()
+    sources = source_history()
     if frame is None:
         frame, pats = frame_question(q, name)
     pats = pats or {}
@@ -1205,8 +1355,9 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             "as_of": cutoff(q),
             "remaining": limit - s["steps"],
             **({"frame": frame_view} if frame_view else {}),
-            **({"rejected_answers": sorted(s["rejected"])[:6]} if s.get("rejected") else {}),
+            **({"rejected_answers": forbidden} if (forbidden := forbidden_answers(s.get("rejected"))) else {}),
             **({"open_task": s["open_task"]} if s.get("open_task") else {}),
+            **({"partial_facts": list(ledger.values())[-6:]} if ledger else {}),
             **({"findings": found} if (found := findings(
                 s["facts"], q, s["decision"].missing if s.get("decision") else ()))["confirmed"] else {}),
         }
@@ -1227,6 +1378,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             wanted[t] = 4
         share = max(240, budget // max(1, len(facts)))
         out = []
+        outlined = set()
         for f in facts:
             text = f.get("text", "")
             stamp = f.get("revision_timestamp") or f.get("snapshot_date")
@@ -1241,15 +1393,31 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 item["url"] = f.get("url") or f["arguments"]["url"]
             if f.get("links"):
                 item["links"] = f["links"][:5]
+            url = item.get("url")
+            if f.get("outline") and url not in outlined:
+                # Section directory of a long page (offset: heading), once per page.
+                outlined.add(url)
+                item["sections"] = [f"{x['offset']}: {x.get('heading') or x.get('columns', '')}"[:90]
+                                    for x in f["outline"][:12]]
             out.append(item)
         return out
 
-    def fresh(answer, s):
-        """False for an answer already rejected on the same evidence."""
-        prior = (s.get("rejected") or {}).get(norm(answer))
-        return not prior or prior["version"] != evidence_version(s["facts"])
+    def fresh(answer, s, citations=None):
+        """False for an answer already rejected with the same citations on the same evidence."""
+        return fresh_answer(s.get("rejected"), answer, evidence_version(s["facts"]), citations)
 
     decided_lists = {}
+    ledger = {}
+
+    def keep_partials(checks, facts):
+        """Task-local partial facts from code checks; they survive context trimming."""
+        for x in partial_facts(checks, facts):
+            key = (norm(x["value"]), x["relation"])
+            if ledger.get(key, {}).get("status") == "confirmed" and x["status"] != "confirmed":
+                continue
+            ledger[key] = x
+        while len(ledger) > 8:
+            ledger.pop(next(iter(ledger)))
 
     async def classify_items(d, facts):
         """Decide each listed item separately in small groups; code assembles the answer."""
@@ -1312,8 +1480,8 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
         payload = {"question": q, "evidence": view}
         if frame_view:
             payload["frame"] = frame_view
-        if s and s.get("rejected"):
-            payload["rejected_answers"] = sorted(s["rejected"])[:6]
+        if s and forbidden_answers(s.get("rejected")):
+            payload["rejected_answers"] = forbidden_answers(s.get("rejected"))
         answer = await infer(
             "reasoning",
             "Return only the requested format. For Roman surnames use 'Before, After'. "
@@ -1326,7 +1494,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
         )
         trace.append({"action": "compose", "citations": [f["id"] for f in facts]})
         text = answer.answer
-        if s is not None and text.strip() and not fresh(text, s):
+        if s is not None and text.strip() and not fresh(text, s, [f["id"] for f in facts]):
             trace.append(dict(action="repeat_rejection", answer=text[:120]))
             text = ""
         return d.model_copy(
@@ -1451,6 +1619,73 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             return dict(c.action, reason=f"frame check open: {c.reason}"[:200])
         return None
 
+    async def section_order(s, automatic_reads):
+        """Read a later, relevant section of a page that is already open, before new research.
+
+        Long pages list their headings and table heads with offsets (outline). For selection
+        frames whose code check finds no usable list in the read parts, the best unread
+        section is opened directly. No fixed offsets; a dry-page or stall lock does not apply.
+        """
+        if not ({"rank", "leader"} & set(pats)):
+            return None
+        pf = [f for f in s["facts"] if f.get("source") != "web_search" and f.get("text")]
+        if "rank" in pats:
+            rp = pats["rank"]
+            found = rank(pf, rp["metric"], rp["extreme"], rp["tie"], rp["entity"], scope_years(rp["scope"]))
+            if "name" in found and not found.get("incomplete"):
+                return None
+            want = section_wants(rp["metric"], rp["entity"], rp["scope"])
+        else:
+            lp = pats["leader"]
+            found = leader(pf, lp["metric"], lp["target"], lp["extreme"], scope_terms(lp["scope"]), unit=lp.get("unit", ""))
+            if found.get("value") and not found.get("incomplete"):
+                return None
+            want = section_wants(lp["metric"], lp["member"], lp["scope"], lp["target"])
+        options = []
+        for f in pf:
+            if f.get("source") != "open_source" or not f.get("outline"):
+                continue
+            url = f.get("url") or (f.get("arguments") or {}).get("url")
+            reads = [(int((g.get("arguments") or {}).get("offset") or g.get("offset") or 0), len(g.get("text", "")))
+                     for g in pf if g.get("source") == "open_source" and not (g.get("arguments") or {}).get("find")
+                     and (g.get("url") or (g.get("arguments") or {}).get("url")) == url]
+            for item in f["outline"]:
+                off = item["offset"]
+                if not off or any(o <= off and off + 300 <= o + n for o, n in reads):
+                    continue
+                score = section_score(item, want)
+                if score >= 2:
+                    options.append((score, -off, url, item))
+        if not options:
+            return None
+        options.sort(key=lambda x: (-x[0], -x[1]))
+        if os.getenv("GAIA_SECTION_EMBED") == "1" and len(options) > 1 and options[0][0] == options[1][0]:
+            options = await embed_order(options, " ".join(sorted(want["terms"])))
+        for score, _, url, item in options:
+            args = {"url": url, "offset": item["offset"]}
+            key = state_key("open_source", args)
+            if key in s["seen"] or automatic_reads.get("section:" + key):
+                continue
+            automatic_reads["section:" + key] = 1
+            label = item.get("heading") or item.get("columns", "")
+            trace.append(dict(action="section_jump", url=url, offset=item["offset"], heading=label[:120], score=score))
+            return dict(tool="open_source", arguments=args,
+                        reason=f"read the section '{label[:80]}' of an opened page (no usable list in the parts read)")
+        return None
+
+    async def embed_order(options, query):
+        """Optional: break ties between equally scored sections with the local embedding model."""
+        try:
+            from webagent.hybrid import Ranker
+
+            ranker = Ranker(".gaia-cache/vectors.sqlite", trace)
+            docs = [o[3].get("heading") or o[3].get("columns", "") for o in options]
+            order = await ranker.rank(query, docs, len(docs))
+            return [options[i] for i in order]
+        except Exception as exc:  # noqa: BLE001 - lexical order is the fallback
+            trace.append(dict(action="embedding_error", error=str(exc)[:160]))
+            return options
+
     def follow_up(order, key, s, opened, automatic_reads):
         """After an ordered search, open its best unopened hit; after a failed paper link, search its title."""
         ref = s["seen"].get(key)
@@ -1495,21 +1730,38 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             return dict(order=[], decision=d, steps=s["steps"] + 1, invalid=not d.answer,
                         stalls=s["stalls"] if d.answer else 4, automatic_reads=automatic_reads,
                         **({} if d.answer else {"feedback": "Some list items stayed undecided."}))
-        order = work_order(s, automatic_reads) or frame_order(s, automatic_reads)
-        if order:
-            trace.append(dict(action="work_order", tool=order["tool"], reason=order.get("reason", "")[:200]))
-            d = Decision(plan=[order.get("reason") or " ".join(q.split())[:200]], missing=[], tool=order["tool"],
-                         arguments_json=json.dumps(order["arguments"]), answer="", citations=[], dependencies=[])
-            return dict(order=[], decision=d, steps=s["steps"] + 1, invalid=False,
-                        automatic_reads=automatic_reads)
+        primary_facts = [f for f in s["facts"] if f["source"] != "web_search" and f.get("text", "").strip()]
+        if limit > 2 and s["steps"] == limit - 1 and primary_facts and s.get("rejected") \
+                and "reserved" not in automatic_reads:
+            # After a rejection, the last step of the budget is reserved for one corrected answer from
+            # the evidence already read, checked like any other answer, instead of one more tool call.
+            automatic_reads["reserved"] = 1
+            d = await finish_draft(prev or Decision(plan=[" ".join(q.split())[:200]], missing=[], tool="",
+                                                    arguments_json="", answer="", citations=[], dependencies=[]),
+                                   primary_facts, s)
+            trace.append(dict(action="reserved_correction", answer=bool(d.answer.strip()),
+                              citations=d.citations[:12]))
+            if d.answer.strip():
+                return dict(order=[], decision=d, steps=s["steps"] + 1, invalid=False,
+                            automatic_reads=automatic_reads)
+        # Repair order: an answer code can select from opened evidence comes before any new research.
         derived = derive(q, pats, s["facts"])
-        if derived and fresh(derived["answer"], s) and "derived:" + norm(derived["answer"]) not in automatic_reads:
+        if derived and fresh(derived["answer"], s, derived["citations"]) \
+                and "derived:" + norm(derived["answer"]) not in automatic_reads:
             # Code selected the row or value; the model is not asked to copy it.
             automatic_reads["derived:" + norm(derived["answer"])] = 1
             trace.append(dict(action="derive", method=derived["method"], citations=derived["citations"],
                               **({"detail": derived["detail"]} if derived.get("detail") else {})))
             d = Decision(plan=[" ".join(q.split())[:200]], missing=[], tool="", arguments_json="",
                          answer=derived["answer"], citations=derived["citations"], dependencies=[])
+            return dict(order=[], decision=d, steps=s["steps"] + 1, invalid=False,
+                        automatic_reads=automatic_reads)
+        order = work_order(s, automatic_reads) or await section_order(s, automatic_reads) \
+            or frame_order(s, automatic_reads)
+        if order:
+            trace.append(dict(action="work_order", tool=order["tool"], reason=order.get("reason", "")[:200]))
+            d = Decision(plan=[order.get("reason") or " ".join(q.split())[:200]], missing=[], tool=order["tool"],
+                         arguments_json=json.dumps(order["arguments"]), answer="", citations=[], dependencies=[])
             return dict(order=[], decision=d, steps=s["steps"] + 1, invalid=False,
                         automatic_reads=automatic_reads)
         choices = tool_choices(q, name, prev, decoded)
@@ -1540,6 +1792,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             previous=prev.model_dump() if prev else None,
         )
         candidate = ""
+        candidate_cites = []
         schema = Decision
         for attempt in range(2):
             try:
@@ -1548,6 +1801,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                     raw = typed_decision(raw, catalog)
                     trace.append(dict(action="typed_call", tool=raw.tool))
                 candidate = raw.answer if not raw.tool else ""
+                candidate_cites = list(raw.citations or []) if not raw.tool else []
                 d, split = split_tool(raw, catalog)
                 if split:
                     trace.append(dict(action="split_tool", tool=split))
@@ -1572,9 +1826,9 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                     update = {}
                     if candidate.strip():
                         # The same answer on the same evidence will not be checked again.
-                        rejected = dict(s.get("rejected") or {})
-                        rejected[norm(candidate)] = dict(version=evidence_version(s["facts"]),
-                                                         reason=str(exc)[:200], answer=candidate[:200])
+                        rejected = remember_rejection(dict(s.get("rejected") or {}), candidate,
+                                                      evidence_version(s["facts"]), candidate_cites or None, str(exc),
+                                                      "FORMAT_ERROR")
                         update["rejected"] = rejected
                     return dict(
                         order=[], decision=prev or Decision(
@@ -1745,6 +1999,20 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                                 "arguments_json": json.dumps({"query": query}),
                             }
                         )
+        if d.tool == "web_search" and "web_search" in catalog:
+            query = str(json.loads(d.arguments_json or "{}").get("query", ""))
+            task = s.get("open_task") or {}
+            internal = [s.get("feedback", ""), task.get("missing", ""), task.get("next", ""), *frame.conditions]
+            if internal_query(query, q, internal):
+                # Check texts are instructions to the agent, not words of the source: search the question.
+                ladder = [*frame_queries(pats), compact_query(q) or q[:190]]
+                better = next((x for x in ladder if x.strip() and not internal_query(x, q, internal)
+                               and state_key("web_search", {"query": x}) not in seen), "")
+                trace.append(dict(action="strategy", change="internal_query", blocked=query[:160],
+                                  replacement=better or None,
+                                  reason="the query repeats internal check text instead of the question"))
+                if better:
+                    d = d.model_copy(update={"arguments_json": json.dumps({"query": better})})
         if d.tool == "open_source" and "open_source" in catalog:
             d = leave_dry_page(d, s, seen, leads, catalog)
         trace.append(dict(action="plan", **d.model_dump()))
@@ -1917,6 +2185,13 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                     params["expression"] = s["facts"][calc_id - 1]["arguments"][
                         "expression"
                     ]
+            if d.tool == "open_source" and sources is not None:
+                pause = sources.blocked(args.get("url", ""))
+                if pause:
+                    # Known technical failure of this path or host: no request, try another source.
+                    event.update(source_paused={k: pause[k] for k in ("level", "kind", "status", "seconds")})
+                    raise SourcePaused(f"source paused after {pause['kind']} ({pause['level']}, "
+                                       f"{pause['seconds']} s left): open another source")
             # Search already handles provider fallback within one deadline.
             search = d.tool == "web_search"
             attempts = 1 if search else 3
@@ -2001,6 +2276,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                     "permalink",
                     "as_of_verified",
                     "links",
+                    "outline",
                 ):
                     if k in data:
                         fact[k] = data[k]
@@ -2058,6 +2334,8 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                             "citations": [*d.citations, fact["id"]],
                         }
                     )
+            if d.tool == "open_source" and sources is not None:
+                sources.success(args.get("url", ""), (time.monotonic() - start) * 1000)
             seen[key] = fact["id"]
             blocked[-1]["fact_id"] = fact["id"]
             event.update(success=True, evidence=fact)
@@ -2069,6 +2347,14 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 "pending": pending,
             }
         except Exception as exc:
+            if d.tool == "open_source" and sources is not None and not isinstance(exc, (DuplicateActionError, SourcePaused)):
+                try:
+                    url = json.loads(d.arguments_json).get("url", "")
+                    kind = sources.failure(url, exc, (time.monotonic() - start) * 1000) if url else None
+                    if kind:
+                        event["source_failure"] = kind
+                except (ValueError, AttributeError, OSError):
+                    pass
             detail = str(exc)[:500] or type(exc).__name__
             if d.tool == "calculate" and not isinstance(exc, DuplicateActionError):
                 detail += (
@@ -2090,26 +2376,69 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
 
     async def verify(s):
         d = s["decision"]
-        cited = [f for f in s["facts"] if f["id"] in d.citations]
         version = evidence_version(s["facts"])
+        citations = list(dict.fromkeys(d.citations))
         answer = ""
         open_task = None
+        code = ""
+        repaired = False
+        while True:
+            cited = [f for f in s["facts"] if f["id"] in citations]
+            try:
+                return await check_answer(s, d, citations, cited, version)
+            except OpenTask as exc:
+                # Local repair first: a relation proven by opened evidence of this task but not
+                # cited is fixed by citing it. The value stays; the full check runs again.
+                added = None if repaired else citation_repair(exc.checks, s["facts"], citations)
+                if added:
+                    repaired = True
+                    trace.append(dict(action="repair_citations", code="MISSING_CITATION", added=added,
+                                      citations=sorted(set(citations) | set(added)),
+                                      relation=next((c.relation for c in exc.checks if c.relation), "")))
+                    citations = sorted(set(citations) | set(added))
+                    continue
+                answer, open_task = getattr(exc, "answer", ""), exc.task
+                code = getattr(exc, "code", "") or exc.task.get("code", "")
+                feedback = str(exc)[:400]
+                trace.append(dict(action="verify_error", **failure(exc)))
+            except ValueError as exc:
+                answer = getattr(exc, "answer", "")
+                code = "FORMAT_ERROR" if isinstance(exc, PlannerFormatError) else getattr(exc, "code", "") or "REJECTED"
+                feedback = str(exc)[:400]
+                trace.append(dict(action="verify_error", **failure(exc)))
+            break
+        update = {"feedback": feedback, "stalls": s["stalls"] + 1, "rejections": s["rejections"] + 1,
+                  "open_task": open_task}
+        if open_task:
+            trace.append(dict(action="open_task", missing=open_task["missing"], next=open_task["next"],
+                              evidence=open_task["evidence"], next_action=open_task.get("action"),
+                              code=open_task.get("code", "")))
+        if answer and fresh(answer, s, citations):
+            update["rejected"] = remember_rejection(dict(s.get("rejected") or {}), answer, version, citations,
+                                                    feedback, code)
+        return update
+
+    async def check_answer(s, d, citations, cited, version):
+        """One complete check of an answer with a given citation set. Raises on rejection."""
+        answer = ""
         try:
-            if d.answer.strip() and set(pats) & SELECTION and fresh(clean(d.answer), s):
+            if d.answer.strip() and set(pats) & SELECTION and fresh(clean(d.answer), s, citations):
                 # Check the selected entity before the answer's format: a wrong candidate
                 # gets the missing relation as feedback, not a token complaint.
-                early = [c for c in code_checks(q, pats, clean(d.answer), cited, s["facts"], name)
+                all_checks = code_checks(q, pats, clean(d.answer), cited, s["facts"], name)
+                early = [c for c in all_checks
                          if c.status != "supported" and c.source == "code" and "stands in one" not in c.condition]
                 if early:
                     answer = clean(d.answer)
-                    trace.append(dict(action="verify", method="code", citations=d.citations, supported=False,
+                    trace.append(dict(action="verify", method="code", citations=citations, supported=False,
                                       complete=False, conditions=[c.as_dict() for c in early]))
-                    raise OpenTask(next_step(early), task_of(early, early))
+                    keep_partials(all_checks, s["facts"])
+                    raise OpenTask(next_step(early), task_of(early, early), early)
             require_date(q, cited)
-            answer = validate_answer(q, clean(d.answer), d.citations, cited)
+            answer = validate_answer(q, clean(d.answer), citations, cited)
             roster_check(q, answer, cited)
             if (
-                len(cited) != len(set(d.citations))
+                len(cited) != len(set(citations))
                 or (s["facts"] and not cited)
                 or any(f["source"] == "web_search" for f in cited)
                 or (
@@ -2127,9 +2456,10 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 # Only frame observations of the asked video count; a title or text number never does.
                 raise ValueError("A count of what is on camera at one moment needs frame observations of "
                                  "the video; titles, captions or other pages cannot prove it.")
-            if not fresh(answer, s):
+            if not fresh(answer, s, citations):
                 prior = s["rejected"][norm(answer)]
-                trace.append(dict(action="repeat_rejection", answer=answer[:120], version=version))
+                trace.append(dict(action="repeat_rejection", answer=answer[:120], version=version,
+                                  citations=citations))
                 raise ValueError(f"{answer!r} was already rejected on this evidence ({prior['reason'][:160]}). "
                                  "Find new evidence or a different answer.")
             checks = code_checks(q, pats, answer, cited, s["facts"], name)
@@ -2139,15 +2469,15 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 # Code restores the source's own wording (e.g. spoken attributes) instead of a new model call.
                 fixed = repairs.pop()
                 trace.append(dict(action="repair_answer", reasons=[c.reason[:160] for c in hard]))
-                answer = validate_answer(q, fixed, d.citations, cited)
+                answer = validate_answer(q, fixed, citations, cited)
                 checks = code_checks(q, pats, answer, cited, s["facts"], name)
                 hard = [c for c in checks if c.status != "supported"]
+            keep_partials(checks, s["facts"])
             if hard:
                 # Code found a missing or contradicting link: no model call can approve it.
-                trace.append(dict(action="verify", method="code", citations=d.citations, supported=False,
+                trace.append(dict(action="verify", method="code", citations=citations, supported=False,
                                   complete=False, conditions=[c.as_dict() for c in checks]))
-                open_task = task_of(checks, hard)
-                raise OpenTask(next_step(hard), open_task)
+                raise OpenTask(next_step(hard), task_of(checks, hard), checks)
             required = [c.condition for c in checks] + list(frame.conditions)
             v = await infer(
                 "verifier",
@@ -2159,9 +2489,11 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             )
             model_frame = [] if pats else list(frame.conditions)
             ok, problems, model = adjudicate(v, checks, model_frame, cited, DOUBT.search(v.feedback or ""), answer)
-            trace.append(dict(action="verify", citations=d.citations, supported=v.supported, complete=v.complete,
+            trace.append(dict(action="verify", citations=citations, supported=v.supported, complete=v.complete,
                               feedback=v.feedback, conditions=[c.as_dict() for c in checks + model]))
             if ok:
+                if citations != list(dict.fromkeys(d.citations)):
+                    trace.append(dict(action="verified_citations", citations=citations))
                 return {"answer": answer}
             if v.supported and v.complete and not problems:
                 trace.append(dict(action="verify_doubt", feedback=v.feedback[:300]))
@@ -2169,22 +2501,18 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 trace.append(dict(action="verify_override", problems=[c.as_dict() for c in problems][:4]))
             feedback = next_step(problems) or v.feedback
             if problems:
-                open_task = task_of(checks + model, problems)
+                exc = OpenTask(feedback, task_of(checks + model, problems), [])
+            else:
+                exc = ValueError(feedback or "verifier did not approve")
+            exc.code = "CONTRADICTION" if any(c.status == "contradicted" for c in problems) else "MISSING_INFORMATION"
+            raise exc
         except ValueError as exc:
-            trace.append(dict(action="verify_error", **failure(exc)))
-            feedback = str(exc)[:400]
-            if isinstance(exc, OpenTask):
-                open_task = exc.task
-        update = {"feedback": feedback, "stalls": s["stalls"] + 1, "rejections": s["rejections"] + 1,
-                  "open_task": open_task}
-        if open_task:
-            trace.append(dict(action="open_task", missing=open_task["missing"], next=open_task["next"],
-                              evidence=open_task["evidence"], next_action=open_task.get("action")))
-        if answer and fresh(answer, s):
-            rejected = dict(s.get("rejected") or {})
-            rejected[norm(answer)] = dict(version=version, reason=feedback[:200], answer=answer)
-            update["rejected"] = rejected
-        return update
+            if not getattr(exc, "answer", ""):
+                try:
+                    exc.answer = answer
+                except AttributeError:
+                    pass
+            raise
 
     def stop_reason(s):
         if s["rejections"] >= 3:

@@ -5,7 +5,7 @@ Start mit `python -m gaia_agent.tools` über stdio. Der Graph verwendet FastMCP 
 | Namen | Funktion und Voraussetzungen |
 |---|---|
 | web_search | Bei weniger als drei Treffern einen weiteren Anbieter anfragen. Bis zu sechs eindeutige URLs, davon bis zu drei angereichert. `provider` ist eine Liste. `GAIA_SEARCH_REGION` hat den Standard `wt-wt`. |
-| open_source | Öffentliche HTML- oder PDF-Quelle mit Zeichenoffset. `max_chars` begrenzt den Ausschnitt innerhalb von `GAIA_FACT_CHARS` (3600). Der Lesecache hält pro Leser bis zu 32 Einträge für 600 Sekunden, getrennt nach URL und Stand. |
+| open_source | Öffentliche HTML- oder PDF-Quelle mit Zeichenoffset. `max_chars` begrenzt den Ausschnitt innerhalb von `GAIA_FACT_CHARS` (3600). Der Lesecache hält pro Leser bis zu 32 Einträge für 600 Sekunden, getrennt nach URL und Stand. Bei längeren Seiten enthält das Ergebnis `outline` (Überschriften und Tabellenköpfe mit Offsets). |
 | wiki_revision | Wikipedia-Titel, Datum und optional Sprache (en) sowie Zeichenoffset. ISO-Datum, Monatsname mit Jahr oder Jahr allein. Monats- und Jahresangaben schließen den letzten Tag ein. Bei fehlender Revision wird ein passender Wayback-Stand versucht. |
 | table_find | URL oder Wikipedia-Titel und Suchtext. Optional `key_column`, `date` und Zeilenoffset. Liefert bis zu 30 ganze Zeilen einschließlich exakter numerischer Nachbarn. Diakritika und Großschreibung werden beim Vergleich ignoriert. Quelle und Fortsetzung stehen in den MCP-Metadaten. |
 | reverse_text | Kehrt die Reihenfolge der Zeichen lokal um, maximal 2000 Zeichen |
@@ -38,3 +38,16 @@ FFmpeg extrahiert aus den ersten fünf Minuten ein Bild pro Sekunde. Das Modell 
 Jede bewertete Sekunde wird eine Beobachtung mit ID (`t12`), Sekunde, Arten, Anzahl, Bestätigung und Zahl der geprüften Nachbarsekunden. Der Prüfer muss die IDs nennen, auf die er sich stützt (`VideoVerdict`). Code gibt den Höchstwert nur frei, wenn eine zitierte, existierende Beobachtung ihn zeigt, bestätigt ist und ihre Nachbarsekunden geprüft wurden. Erfundene IDs, Zitate aus Anweisungen und unbelegte Maxima ergeben einen Entwurf. Vorverarbeitung (`prepare_ms`) und Modellzeit (`model_ms`) werden getrennt gemessen. Mit `GAIA_VIDEO_ADAPTIVE=1` erhält ein unauffälliges Bild nur einen Durchgang; Bilder, die das Maximum anheben könnten oder Familien aufzählen, erhalten alle `GAIA_VIDEO_VOTES` Durchgänge. Standard bleibt aus, bis ein Vergleichslauf gleiche Qualität zeigt.
 
 Vor dem Verwerfen einer Spitze werden die Nachbarbilder (±2 s) zusätzlich geprüft (`review_peaks`). Eine Spitze zählt, wenn jede ihrer Arten auch in einem dieser Nachbarbilder erscheint. Aufzählungen ganzer Familien und Bilder in der Schlusssequenz, die das Maximum anheben würden, werden mit Grund (`enumeration`, `closing_zone`, `unconfirmed_spike`) getrennt von den Rohwerten protokolliert. Ein nicht bestätigter Stichprobenwert ist eine Untergrenze: Er steht als `draft`, das Antwortfeld bleibt leer.
+
+
+## Quellenhistorie (seit Lauf 10)
+
+`gaia_agent/reliability.py` speichert lokal in SQLite nur technische Angaben: Host, Pfad ohne Query und Fragment, Fehlerart, HTTP-Status, Zeit, Dauer, letzte erfolgreiche Nutzung und Pausenende. Keine Seiteninhalte, Suchanfragen oder Antworten. HTTP 404/410 pausiert nur den Pfad (7 Tage), 401/403 den Pfad für 6 Stunden. Timeouts, Verbindungsfehler, HTTP 202/429 und 5xx pausieren den Host 120 bis 300 Sekunden, bei Folgefehlern verdoppelt bis höchstens eine Stunde; ein Erfolg hebt die Pause auf. Leere `find`-Treffer und intern blockierte Aufrufe zählen nicht. Ein pausierter Abruf wird ohne Anfrage als `source_paused` gemeldet. Abschalten mit `GAIA_SOURCE_HISTORY=off`, für Vergleichsläufe eine eigene Datei je Lauf setzen. `doctor` zeigt Pfad, aktive Pausen und Hosts.
+
+## Werkzeugdaten aufzeichnen und wiedergeben
+
+`scripts/tool_tape.py` umhüllt `fastmcp.Client.call_tool` und startet `python -m gaia_agent` aus einem wählbaren Checkout. `record` speichert jedes Werkzeugergebnis (auch Fehler), `replay` liefert nur Aufgezeichnetes (sonst Fehler „not recorded“), `replay-record` ruft Fehlendes live auf und ergänzt es. Modellaufrufe und Videobilder werden nicht aufgezeichnet. Die Bänder enthalten Seitentexte und bleiben lokal (`gaia-tapes/` ist von Git ausgenommen).
+
+## Videostichprobe: Abdeckung
+
+Jeder fehlgeschlagene Bildmodell-Durchgang wird mit Sekunde, Versuch, Fehlertyp und Originalmeldung protokolliert (`frame_error`, `failed_samples`); es wird keine Ursache ergänzt. `video_coverage` nennt angeforderte, tatsächlich ausgewertete und nicht ausgewertete Sekunden. Liegt der ausgewertete Anteil des Rasters unter `GAIA_VIDEO_MIN_COVERAGE`, gilt das Maximum nur als Untergrenze (Entwurf, keine Antwort).

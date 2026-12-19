@@ -16,8 +16,8 @@ from pydantic import Field
 from webagent.agent import Schema
 
 from .phrases import full_form, spoken_items, strip_measure
-from .spans import entries, is_metadata, locate, norm, spoken_numbers, tables, terms, tokens, units
-from .tables import code_for, defunct_rows, leader, rank, scope_terms
+from .spans import body_units, boilerplate, entries, is_metadata, locate, norm, spoken_numbers, tables, terms, tokens, units
+from .tables import code_for, defunct_rows, leader, number, rank, scope_terms, scope_years
 
 PRIMARY_EXEMPT = {"calculate", "sheet_total", "python_run", "operation_table", "reverse_text",
                   "row_count", "question", "transcribe_file", "board_fen", "chess_best_move"}
@@ -62,6 +62,20 @@ class Check:
     source: str = "code"
     action: dict | None = None
     repair: str = ""
+    # Machine-readable failure: MISSING_CITATION, WRONG_ENTITY_TYPE, WRONG_AGGREGATION,
+    # CONTRADICTION, MISSING_INFORMATION or FORMAT_ERROR. Control flow reads these fields,
+    # never the English reason text.
+    code: str = ""
+    required: list | None = None  # fact IDs that must be cited together (MISSING_CITATION)
+    relation: str = ""  # the relation the check is about, e.g. "X played Y in Z"
+    value: str = ""  # an established partial value (selected row, person, entity)
+    value_type: str = ""  # person, entity, row_value ...
+
+    def __post_init__(self):
+        if not self.code and self.status == "contradicted":
+            self.code = "CONTRADICTION"
+        elif not self.code and self.status == "open":
+            self.code = "MISSING_INFORMATION"
 
     def as_dict(self):
         return {k: v for k, v in asdict(self).items() if v not in ("", None)}
@@ -102,6 +116,8 @@ def phrase_in(answer, text):
         return False
     joined = " " + " ".join(have) + " "
     numbers = [t for t in have if t[0].isdigit()]
+    # "4,321" in the source is the number 4321 (unambiguous groups of three digits only).
+    numbers += [m.replace(",", "") for m in re.findall(r"(?<![\d.,])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\d,])", text)]
     for words in variants(answer):
         if not words:
             continue
@@ -359,29 +375,129 @@ def role_terms(role):
     return names
 
 
+NAME = r"[A-ZÀ-Þ][\w'’-]+(?:[ \t]+(?:[A-ZÀ-Þ][\w'’-]+|d[aeiou]s?|de la|van|von|le|la)){0,3}"
+NOT_NAME = {"the", "a", "an", "in", "on", "at", "he", "she", "they", "it", "his", "her", "this", "that",
+            "around", "about", "after", "before", "when", "problem", "exercise", "question", "chapter"}
+NEGATION = re.compile(r"\b(?:not|never|no longer|neither|nor|no|isn't|wasn't|weren't|aren't|without)\b", re.I)
+
+
+def _role_relations(role_alt):
+    """Explicit relations between a role phrase and a name. Only the role and the function words
+    match case-insensitively; a name must be capitalized in the source."""
+    r = r"(?P<role>(?i:" + role_alt + r")(?i:s)?)"
+    art = r"(?i:the|a|an)"
+    return [
+        # "a horse doctor in northern Spain named Ortega", "the vet called Ines Moor"
+        re.compile(r"\b" + r + r"\b[^.;:!?\n]{0,48}?\b(?i:named|called|by the name of)\s+(?P<name>" + NAME + ")"),
+        # "the harbor pilot, Ferris Quade, ..." / "the horse doctor Ortega"
+        re.compile(r"\b" + art + r"\s+(?:[a-z-]+\s+){0,2}" + r + r"\b,?\s+(?P<name>" + NAME + ")"),
+        # "Ortega, a horse doctor from Leon"
+        re.compile(r"(?P<name>" + NAME + r"),\s+" + art + r"\s+(?:[a-z-]+\s+){0,3}" + r + r"\b"),
+        # "Ortega was a horse doctor", "Ortega worked as a veterinarian"
+        re.compile(r"(?P<name>" + NAME + r")\s+(?:was|is|became|worked as|served as)\s+" + art + r"\s+"
+                   r"(?:[a-z-]+\s+){0,3}" + r + r"\b"),
+    ]
+
+
+def role_candidates(facts, role):
+    """Structured candidates: an explicit role relation in a body sentence of opened text.
+
+    Each candidate carries the fact ID, the sentence position, the role phrase found and the
+    name span (absolute positions in the fact text). Metadata, licence lines, navigation and
+    author fields are left out; a negated role ("was not a vet") is no candidate.
+    """
+    names = role_terms(role)
+    alt = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    relations = _role_relations(alt)
+    out = []
+    for f in primary(facts):
+        text = f["text"]
+        for u in body_units(text):
+            seen = set()
+            for rx in relations:
+                for m in rx.finditer(u.text):
+                    name = m["name"].strip()
+                    if norm(name.split()[0]) in NOT_NAME:
+                        continue
+                    words = name.split()
+                    while words and norm(words[-1]) in NOT_NAME | {"and", "or"}:
+                        words.pop()
+                    name = " ".join(words)
+                    if not name or norm(name) in {norm(n) for n in names}:
+                        continue
+                    lo = min(m.start("role"), m.start("name"))
+                    before = u.text[max(0, lo - 24):m.start("role")]
+                    between = u.text[min(m.end("role"), m.end("name")):max(m.start("role"), m.start("name"))]
+                    if NEGATION.search(before) or NEGATION.search(between):
+                        continue
+                    key = norm(name)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    start = u.start + m.start("name")
+                    out.append(dict(fact_id=f["id"], position=u.start, role=m["role"].lower(), name=name,
+                                    name_start=start, name_end=start + len(name), sentence=u.text[:240]))
+    return out
+
+
+def name_field(question, name):
+    """The requested part of a person's name (surname, first name or the full name)."""
+    words = name.split()
+    if re.search(r"\b(?:surname|last name|family name)\b", question, re.I):
+        return words[-1]
+    if re.search(r"\b(?:first name|given name)\b", question, re.I):
+        return words[0]
+    return name
+
+
+def distinct_people(cands):
+    return list(dict.fromkeys(tokens(c["name"])[-1] for c in cands if tokens(c["name"])))
+
+
 def check_role_noun(p, answer, cited):
     names = role_terms(p["role"])
     pattern = re.compile(r"\b(?:" + "|".join(re.escape(n) for n in names) + r")s?\b", re.I)
     condition = f"a body sentence links the answer to the role '{p['role']}'"
+    cands = role_candidates(cited, p["role"])
+    people = distinct_people(cands)
+    mine = [c for c in cands if phrase_in(answer, c["name"])]
+    if mine and len(people) == 1:
+        c = mine[0]
+        return Check(condition, "supported", c["fact_id"], c["position"], c["sentence"], value=c["name"],
+                     relation=f"{c['name']} is a {c['role']}")
+    if mine:
+        return Check(condition, "open", mine[0]["fact_id"], mine[0]["position"], mine[0]["sentence"][:200],
+                     f"several people are named as {p['role']}: " + ", ".join(people)[:120],
+                     "read the surrounding sentences to tell which person the question means")
     in_metadata = None
     in_body = None
     for f in primary(cited):
         for u in units(f["text"]):
             if not phrase_in(answer, u.text):
                 continue
-            if is_metadata(u.text):
+            if boilerplate(u.text):
                 in_metadata = in_metadata or (f, u)
                 continue
             role = pattern.search(u.text)
-            if role:
+            if role and not cands:
                 a = norm(u.text).find(tokens(answer)[-1])
-                if a < 0 or abs(a - role.start()) <= 90:
+                lo, hi = sorted((a, role.start()))
+                negated = NEGATION.search(norm(u.text)[max(0, lo - 24):hi])
+                if (a < 0 or abs(a - role.start()) <= 90) and not negated:
                     return Check(condition, "supported", f["id"], u.start, u.text[:240])
             in_body = in_body or (f, u)
+    if len(people) == 1:
+        c = cands[0]
+        # The evidence names the person: a concrete repair from opened text, no new research.
+        step = f"answer {c['name']} (fact {c['fact_id']}): {c['sentence'][:160]}"
+        status = "contradicted" if (in_body or in_metadata) else "open"
+        return Check(condition, status, c["fact_id"], c["position"], c["sentence"][:200],
+                     f"the sentence with the role names {c['name']}", step, value=c["name"],
+                     required=[c["fact_id"]], relation=f"{c['name']} is a {c['role']}")
     hint = []
     for f in primary(cited):
         for u in units(f["text"]):
-            if pattern.search(u.text) and not is_metadata(u.text):
+            if pattern.search(u.text) and not boilerplate(u.text):
                 hint.append(u.text[:160])
     step = ("sentences with the role: " + " | ".join(hint[:2])) if hint else \
         f"find the sentence that names the {p['role']}"
@@ -499,9 +615,18 @@ def check_chain(p, answer, cited, facts):
                             unverified = unverified or (f, a + u.start, u.text, form, person)
                             continue
                         if source_id not in cited_ids:
+                            if len({norm(x) for x, _ in people}) > 1:
+                                # Two people are linked to the role: citing one of them proves nothing.
+                                return Check(condition, "open", f["id"], a + u.start, u.text[:240],
+                                             f"several people are named for {p['role']}: "
+                                             + ", ".join(x for x, _ in people)[:120],
+                                             f"find which of them played {p['role']} in {p['source']}")
                             return Check(condition, "open", f["id"], a + u.start, u.text[:240],
                                          f"the step '{person} played {p['role']}' (fact {source_id}) is not cited",
-                                         f"cite fact {source_id} together with fact {f['id']}")
+                                         f"cite fact {source_id} together with fact {f['id']}",
+                                         code="MISSING_CITATION", required=sorted({source_id, f["id"]}),
+                                         relation=f"{person} played {p['role']} in {p['source']}",
+                                         value=answer)
                         return Check(condition, "supported", f["id"], a + u.start,
                                      u.text[:200] + (f" [{form} = {person}]" if kind == "variant" else ""))
     if unverified:
@@ -528,9 +653,23 @@ def search_action(query, prefer=""):
 def check_leader(p, answer, cited, facts):
     condition = f"row with the {p['extreme']} {p['metric']} for {p['member']} in {p['scope']}; {p['target']} from that row"
     scope = scope_terms(p["scope"]) + [t for t in terms(p["member"]) if not t.isdigit()][:1]
-    found = leader(primary(cited), p["metric"], p["target"], p["extreme"], scope)
+    unit = p.get("unit", "")
+    found = leader(primary(cited), p["metric"], p["target"], p["extreme"], scope, unit=unit)
+    if "reason" in found and found.get("code") in ("WRONG_ENTITY_TYPE", "WRONG_AGGREGATION"):
+        # The cited table compares the wrong kind of rows: ask for an individual statistic.
+        hint = leader(primary(facts), p["metric"], p["target"], p["extreme"], scope, unit=unit)
+        if "fact_id" in hint:
+            return Check(condition, "open", reason=found["reason"], code=found["code"],
+                         next_step=f"fact {hint['fact_id']} has the {unit} table: cite it",
+                         required=hint["fact_ids"])
+        kind = "player" if unit == "individual" else "team"
+        return Check(condition, "open", reason=found["reason"], code=found["code"],
+                     next_step=f"open a per-{kind} {p['scope']} table for {p['member']} with columns "
+                               f"{p['metric']} and {p['target']} (not team totals)",
+                     action=search_action(f"{p['scope']} {p['member']} {kind} statistics {p['metric']} {p['target']}",
+                                          f"{p['scope']} {p['member']} {kind} batting statistics"))
     if "reason" in found:
-        hint = leader(primary(facts), p["metric"], p["target"], p["extreme"], scope)
+        hint = leader(primary(facts), p["metric"], p["target"], p["extreme"], scope, unit=unit)
         step = (f"fact {hint['fact_id']} has the table: cite it" if "fact_id" in hint else
                 f"open a {p['member']} {p['scope']} statistics table with columns for {p['metric']} and {p['target']} "
                 "(use tables_only)")
@@ -555,11 +694,19 @@ def check_leader(p, answer, cited, facts):
                      next_step=f"read the rest of the table (next_offset of fact {found['fact_ids'][-1]})")
     row = found["rows"][0]
     quote = "| " + " | ".join(row) + " |"
-    if same_number(answer.replace(",", ""), found["value"].replace(",", "")) or norm(answer) == norm(found["value"]):
-        return Check(condition, "supported", found["fact_id"], None, quote)
+    a, v = number(answer), number(found["value"])
+    if (a is not None and v is not None and a == v) or norm(answer) == norm(found["value"]):
+        return Check(condition, "supported", found["fact_id"], None, quote, value=found["value"],
+                     value_type="row_value", relation=f"{found['target_column']} in the row with the "
+                                                      f"{p['extreme']} {found['metric_column']}")
     return Check(condition, "contradicted", found["fact_id"], None, quote,
                  f"leading row by {found['metric_column']} gives {found['target_column']}={found['value']}",
-                 f"answer {found['value']} from that row")
+                 f"answer {found['value']} from that row", value=found["value"], value_type="row_value")
+
+
+def selected(sel, *args, **kw):
+    """A rank check that carries the selected entity as a partial fact."""
+    return Check(*args, **{**sel, **kw})
 
 
 def is_code(name):
@@ -568,43 +715,46 @@ def is_code(name):
 
 def check_rank(p, answer, cited, facts):
     condition = f"{p['extreme']} {p['metric']} in {p['scope']}" + (", ties alphabetical" if p["tie"] else "")
-    found = rank(primary(cited) or primary(facts), p["metric"], p["extreme"], p["tie"], p["entity"])
+    found = rank(primary(cited) or primary(facts), p["metric"], p["extreme"], p["tie"], p["entity"],
+                 scope_years(p["scope"]))
     if "reason" in found:
         return Check(condition, "open", reason=found["reason"],
                      next_step=f"open the list of {p['metric']} per {p['entity']} for {p['scope']}",
                      action=search_action(f"{p['scope']} {p['metric']} per {p['entity']}", p["scope"]))
     name = found["name"]
+    sel = dict(value=name, value_type="entity",
+               relation=f"{p['extreme']} {p['metric']} per {p['entity']} in {p['scope']}")
     if found.get("incomplete"):
-        return Check(condition, "open", found["fact_id"], found["position"], name,
-                     "the list continues beyond the part that was read",
-                     f"read the next part (next_offset) of fact {found['incomplete'][0]}")
+        return selected(sel, condition, "open", found["fact_id"], found["position"], name,
+                        "the list continues beyond the part that was read",
+                        f"read the next part (next_offset) of fact {found['incomplete'][0]}")
     if p["code"] and is_code(name):
         # The list itself is keyed by codes: the selected entry is the code.
         status = "supported" if norm(answer) == norm(name) else "contradicted"
-        return Check(condition, status, found["fact_id"], found["position"], f"{name} = {found['value']}",
-                     "" if status == "supported" else f"the selected entry is {name} ({found['value']})",
-                     "" if status == "supported" else f"answer {name}")
+        return selected(sel, condition, status, found["fact_id"], found["position"], f"{name} = {found['value']}",
+                        "" if status == "supported" else f"the selected entry is {name} ({found['value']})",
+                        "" if status == "supported" else f"answer {name}")
     if p["code"]:
         code = code_for(primary(cited) or primary(facts), name, p["code"])
         if norm(answer) == norm(name):
-            return Check(condition, "contradicted", found["fact_id"], found["position"], name,
-                         f"'{name}' is the selected {p['entity']}, but the {p['code']} is requested",
-                         f"find the {p['code']} of {name}")
+            return selected(sel, condition, "contradicted", found["fact_id"], found["position"], name,
+                            f"'{name}' is the selected {p['entity']}, but the {p['code']} is requested",
+                            f"find the {p['code']} of {name}")
         if not code:
-            return Check(condition, "open", found["fact_id"], found["position"], name,
-                         f"selected {name} ({found['value']}"
-                         + (f", tie with {', '.join(t for t in found['ties'] if t != name)}"
+            return selected(sel, condition, "open", found["fact_id"], found["position"], name,
+                            f"selected {name} ({found['value']}"
+                            + (f", tie with {', '.join(t for t in found['ties'] if t != name)}"
                             if isinstance(found.get("ties"), list) and len(found["ties"]) > 1 else "")
-                         + f"); its {p['code']} is not in the evidence",
-                         f"look up {name} in the {p['code']} list",
-                         action={"tool": "web_search", "arguments": {"query": f"{name} {p['code']}"}})
+                            + f"); its {p['code']} is not in the evidence",
+                            f"look up {name} in the {p['code']} list",
+                            action={"tool": "web_search", "arguments": {"query": f"{name} {p['code']}"}})
         status = "supported" if norm(answer) == norm(code["code"]) else "contradicted"
-        return Check(condition, status, code["fact_id"], code["position"], f"{name} ({code['code']})",
-                     "" if status == "supported" else f"selected {name} ({found['value']}), code {code['code']}",
-                     "" if status == "supported" else f"answer {code['code']}")
+        return selected(sel, condition, status, code["fact_id"], code["position"], f"{name} ({code['code']})",
+                        "" if status == "supported" else f"selected {name} ({found['value']}), code {code['code']}",
+                        "" if status == "supported" else f"answer {code['code']}")
     status = "supported" if norm(answer) == norm(name) else "contradicted"
-    return Check(condition, status, found["fact_id"], found["position"], name,
-                 "" if status == "supported" else f"the selected entry is {name} ({found['value']})")
+    return selected(sel, condition, status, found["fact_id"], found["position"], name,
+                    "" if status == "supported" else f"the selected entry is {name} ({found['value']})")
 
 
 def check_defunct(p, answer, cited, facts):
@@ -1004,6 +1154,13 @@ def code_checks(question, p, answer, cited, facts, name=""):
 def derive(question, p, facts):
     """Answers that code can select from opened evidence, with their citations."""
     pf = primary(facts)
+    if "role_noun" in p:
+        cands = role_candidates(pf, p["role_noun"]["role"])
+        if len(distinct_people(cands)) == 1:
+            # One explicit role sentence names one person: code reads the requested name field.
+            c = cands[0]
+            return dict(answer=name_field(question, c["name"]), citations=[c["fact_id"]], method="role_sentence",
+                        detail={"name": c["name"], "role": c["role"], "position": c["position"]})
     if "aggregate" in p:
         plan = column_plan(facts)
         for f in reversed(pf):
@@ -1021,19 +1178,19 @@ def derive(question, p, facts):
     if "leader" in p:
         lp = p["leader"]
         scope = scope_terms(lp["scope"]) + [t for t in terms(lp["member"]) if not t.isdigit()][:1]
-        found = leader(pf, lp["metric"], lp["target"], lp["extreme"], scope)
+        found = leader(pf, lp["metric"], lp["target"], lp["extreme"], scope, unit=lp.get("unit", ""))
         if found.get("value") and found["ties"] == 1 and not found.get("incomplete"):
             return dict(answer=found["value"], citations=found["fact_ids"], method="table_leader",
                         detail={k: found[k] for k in ("metric_column", "target_column", "metric_value")})
     if "rank" in p and not p["rank"]["code"]:
         rp = p["rank"]
-        found = rank(pf, rp["metric"], rp["extreme"], rp["tie"], rp["entity"])
+        found = rank(pf, rp["metric"], rp["extreme"], rp["tie"], rp["entity"], scope_years(rp["scope"]))
         if "name" in found and not found.get("incomplete"):
             return dict(answer=found["name"], citations=[found["fact_id"]], method="rank",
                         detail={"ties": found["ties"]})
     if "rank" in p and p["rank"]["code"]:
         rp = p["rank"]
-        found = rank(pf, rp["metric"], rp["extreme"], rp["tie"], rp["entity"])
+        found = rank(pf, rp["metric"], rp["extreme"], rp["tie"], rp["entity"], scope_years(rp["scope"]))
         if "name" in found and not found.get("incomplete"):
             if is_code(found["name"]):
                 return dict(answer=found["name"], citations=[found["fact_id"]], method="rank_code",
@@ -1115,7 +1272,7 @@ def lookups(question, p, facts):
     out = []
     if "rank" in p and p["rank"]["code"]:
         rp = p["rank"]
-        found = rank(pf, rp["metric"], rp["extreme"], rp["tie"], rp["entity"])
+        found = rank(pf, rp["metric"], rp["extreme"], rp["tie"], rp["entity"], scope_years(rp["scope"]))
         if "name" in found and not found.get("incomplete") and not is_code(found["name"]) \
                 and not code_for(pf, found["name"], rp["code"]):
             out.append(dict(tool="web_search", arguments={"query": f"{found['name']} {rp['code']}"},

@@ -14,6 +14,7 @@ from fastmcp import Client
 
 from .benchmark import diagnose, evaluate, execute, folder, load, prepare, report, tasks_from_run
 from .core import BUDGET, models, solve
+from .reliability import history as source_history
 from .tools import app
 
 
@@ -173,6 +174,8 @@ async def main():
             data_exists=data.is_dir(),
             writable=os.access("runs" if Path("runs").exists() else ".", os.W_OK),
             search="SearXNG" if os.getenv("SEARXNG_URL") else "DuckDuckGo/Wikipedia",
+            planner_schema=os.getenv("GAIA_PLANNER_SCHEMA", "compact"),
+            source_history=(h.summary() if (h := source_history()) else "off"),
             dependencies={
                 x: bool(importlib.util.find_spec(x))
                 for x in (
