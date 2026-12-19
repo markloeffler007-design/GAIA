@@ -517,8 +517,11 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
         )
         passes = max(1, min(5, int(os.getenv("GAIA_VIDEO_VOTES", "3"))))
         observations = {}
+        failed = []  # every failed model pass: second, pass number, error type and message
+        attempted = set()
 
         async def inspect(i):
+            attempted.add(i)
             image = base64.b64encode(data[i].read_bytes()).decode()
             votes = Counter()
             valid = 0
@@ -548,10 +551,15 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
                         images=[image],
                     )
                 except (ValueError, httpx.HTTPError) as exc:
+                    # Logged as reported by the model server; no cause is assumed beyond the message.
+                    failed.append(dict(second=i, attempt=view + 1, error=type(exc).__name__,
+                                       message=str(exc)[:160]))
                     trace.append(
                         dict(
                             action="frame_error",
                             sample=i,
+                            attempt=view + 1,
+                            retry=view + 1 < passes,
                             error=type(exc).__name__,
                             error_type=type(exc).__name__,
                             error_message=str(exc),
@@ -622,6 +630,14 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
         for i in extra:
             await inspect(i)
         raw = {i: list(names) for i, names in observations.items()}
+        grid = set(indices)
+        covered = len(grid & set(observations))
+        coverage = dict(requested=len(grid), inspected=covered, ratio=round(covered / max(1, len(grid)), 3),
+                        failed_passes=len(failed), uninspected=sorted(attempted - set(observations))[:40],
+                        inspected_seconds=sorted(observations)[:120],
+                        sufficient=covered / max(1, len(grid)) >= VIDEO_MIN_COVERAGE)
+        trace.append(dict(action="video_coverage", **{k: v for k, v in coverage.items() if k != "inspected_seconds"},
+                          failed_samples=failed[:20]))
         stable, review = review_peaks(observations, window, len(data))
         records_by = {r["frame"]: r for r in review}
         if not stable:
@@ -646,6 +662,8 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
             "available_frames": len(data),
             "prepare_ms": prepare_ms,
             "model_ms": model_ms[0],
+            "coverage": coverage,
+            "failed_samples": failed[:40],
             "observations": [
                 {"id": f"t{i}", "second": i, "species": stable[i], "count": len(stable[i]),
                  "confirmed": confirmed_peak(i, stable, records_by, window),
@@ -655,6 +673,10 @@ async def sample_species(q, identifier, model, trace, llm, allow_download):
         }
         trace.append(sample)
         return sample
+
+
+# Share of the uniform sample grid that must have usable observations before a maximum counts.
+VIDEO_MIN_COVERAGE = float(os.getenv("GAIA_VIDEO_MIN_COVERAGE", "0.75"))
 
 
 def confirmed_peak(i, stable, records_by, window):

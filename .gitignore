@@ -10,3 +10,5 @@ pytest-of-*/
 .gaia-cache/
 
 runs/
+*.sqlite
+gaia-tapes/

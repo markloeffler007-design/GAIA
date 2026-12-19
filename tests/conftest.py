@@ -17,3 +17,9 @@ def fresh_provider_cooldown():
 def no_live_ddgs(monkeypatch):
     """Providers start in parallel. Keep the real ddgs package off the network."""
     monkeypatch.setitem(sys.modules, "ddgs", None)
+
+
+@pytest.fixture(autouse=True)
+def no_source_history(monkeypatch):
+    """The source reliability history is a local file; tests use their own or none."""
+    monkeypatch.setenv("GAIA_SOURCE_HISTORY", "off")

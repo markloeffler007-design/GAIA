@@ -152,8 +152,12 @@ def patterns(q, name=""):
         text, re.I,
     )
     if leader:
+        # Compared entities: a member of a team ("the Comet", "the player") is an individual;
+        # "the team", "the club", "the nation" compare aggregated rows.
+        unit = "team" if re.search(r"\b(?:team|teams|club|clubs|franchise|nation|country|squad)\b",
+                                   leader[2], re.I) else "individual"
         found["leader"] = {"target": leader[1], "member": leader[2], "extreme": EXTREMES[leader[3].lower()],
-                           "metric": leader[4], "scope": leader[5]}
+                           "metric": leader[4], "scope": leader[5], "unit": unit}
     rank = re.search(
         r"\b(?:what|which)\s+(\w+)\s+had\s+the\s+(most|fewest|least|highest|lowest|largest|smallest)\s+"
         r"(?:number of\s+)?(.+?)\s+(?:at|in|during)\s+(?:the\s+)?(.+?)[?.]",

@@ -23,7 +23,7 @@ from webagent.research import fact_chars, usable_url
 from webagent.server import calculate, web_search
 
 from .errors import ToolError
-from .pages import cutoff, end_date, read_text, window
+from .pages import cutoff, end_date, outline, read_text, window
 
 app = FastMCP("GAIA")
 app.tool(calculate)
@@ -81,6 +81,9 @@ async def open_source(
         # An empty message still names the exception type and the source host.
         raise ToolError(f"{type(exc).__name__} reading {urlsplit(url).hostname or 'source'}") from exc
     result = window(text, offset, section, find, focus, expression, max_chars)
+    if not find and (result.get("next_offset") is not None or offset):
+        # Long page: list its sections so that a later relevant part can be read directly.
+        result["outline"] = outline(text)
     # Calculate counts only inside a bounded, explicitly labelled studio table.
     years = re.search(r"between (\d{4}) and (\d{4})", focus, re.I)
     if years and not find and "studio albums" in focus.lower():

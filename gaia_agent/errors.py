@@ -12,6 +12,10 @@ class DuplicateActionError(ToolError):
     pass
 
 
+class SourcePaused(ToolError):
+    """A source skipped because the local reliability history pauses it (no request was sent)."""
+
+
 class NoProgressError(ValueError):
     pass
 
@@ -29,7 +33,7 @@ def transient_error(exc):
         return True
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code in {202, 408, 425, 429} or 500 <= exc.response.status_code < 600
-    if isinstance(exc, ToolError) and not isinstance(exc, DuplicateActionError):
+    if isinstance(exc, ToolError) and not isinstance(exc, (DuplicateActionError, SourcePaused)):
         return bool(re.search(
             r"\b(?:timeout|timed out|connecterror|readerror|"
             r"readtimeout|connecttimeout|rate limited|too many requests|connection reset)\b|"
@@ -48,6 +52,8 @@ def error_kind(exc):
     text = str(exc)
     if isinstance(exc, DuplicateActionError):
         return "blocked_repeat"
+    if isinstance(exc, SourcePaused):
+        return "source_paused"
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or re.search(r"\btime(?:d )?out\b", text, re.I):
         return "timeout"
     if isinstance(exc, httpx.HTTPStatusError):

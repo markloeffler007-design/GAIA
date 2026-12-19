@@ -51,6 +51,56 @@ Für visuelle Artenzählungen eine erlaubte MP4 unter `GAIA_DATA/VIDEO_ID.mp4` b
 
 `python -m gaia_agent diagnose --run-id demo` liest vorhandene Ergebnisse und Ereignisse ohne Modellaufrufe und ohne Antworten auszugeben. Die Anzeige enthält nur den letzten Versuch je Aufgabe. Bei älteren Protokollen prüft sie abgelehnte Rechenausdrücke erneut mit dem lokalen Parser. Fehlende Ereignisse lassen sich nicht rekonstruieren. Neue Läufe melden Start und Ende jeder Aufgabe auf stderr. Das Ende wegen Schrittlimit oder Stillstand ist als stop-Ereignis erkennbar. Ein fehlgeschlagener Werkzeugaufruf kann durch Neuplanung korrigiert werden.
 
+## Vergleich nach Lauf 10
+
+Erst alter und neuer Code mit denselben 20 Aufgaben, Dateien, Werkzeugdaten, Budgets und Modellen, dann Live-Recherche getrennt. Jede Gruppe bekommt eine neue Run-ID; Lauf 10 bleibt der historische Vergleich. `LAUF10` durch den Ordnernamen des Laufs 10 unter `runs\` ersetzen. Die Quellenhistorie ist für den A/B-Vergleich aus, damit beide Seiten denselben Zustand haben.
+
+```powershell
+cd C:\GAIA
+git pull
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m gaia_agent doctor
+python -m gaia_agent test-tools
+python -m pytest -q
+python -m gaia_agent test-tools --web
+if (-not (Test-Path .\gaia20.json)) { python -m gaia_agent export-tasks --run-id LAUF10 --out .\gaia20.json }
+git worktree add ..\GAIA-606bed3 606bed3f06a31a200a71672f4dc0718c07918dfa
+
+$textModel = "qwen3:4b"
+foreach ($role in "MODEL","PLAN_MODEL","REASONING_MODEL","REVIEW_MODEL","RESEARCH_MODEL","EXTRACTION_MODEL","ANALYZER_MODEL") {
+  Set-Item -Path "Env:$role" -Value $textModel }
+$env:VISION_MODEL = "qwen2.5vl:3b"
+$env:GAIA_SOURCE_HISTORY = "off"
+Remove-Item Env:GAIA_PLANNED_STEPS, Env:GAIA_DIRECT_STEPS, Env:GAIA_DEEP_STEPS -ErrorAction SilentlyContinue
+
+# 1) alter Code (606bed3), live, alle Werkzeugergebnisse aufzeichnen
+python scripts\tool_tape.py --mode record --tape gaia-tapes\l11.jsonl --repo ..\GAIA-606bed3 -- benchmark --dataset .\gaia20.json --mode auto --jobs 1 --run-id l11-alt-4b
+# 2) neuer Code auf denselben Werkzeugdaten; neue Aufrufe gehen live und werden ergänzt
+python scripts\tool_tape.py --mode replay-record --tape gaia-tapes\l11.jsonl -- benchmark --dataset .\gaia20.json --mode auto --jobs 1 --run-id l11-neu-4b
+python -m gaia_agent report --run-id l11-neu-4b --baseline l11-alt-4b
+python -m gaia_agent report --run-id l11-neu-4b --baseline LAUF10
+python -m gaia_agent diagnose --run-id l11-neu-4b
+
+# 3) Live-Recherche getrennt, mit eigener Quellenhistorie
+$env:GAIA_SOURCE_HISTORY = ".gaia-cache\history-l11-live.sqlite"
+python -m gaia_agent benchmark --dataset .\gaia20.json --mode auto --jobs 1 --run-id l11-live-4b
+python -m gaia_agent report --run-id l11-live-4b --baseline LAUF10
+
+# 4) optional gemischt: 8b für Planung, Recherche, Analyse, Schlussfolgerung und Prüfung, 4b für Extraktion
+foreach ($role in "MODEL","PLAN_MODEL","REASONING_MODEL","REVIEW_MODEL","RESEARCH_MODEL","ANALYZER_MODEL") {
+  Set-Item -Path "Env:$role" -Value "qwen3:8b" }
+$env:EXTRACTION_MODEL = "qwen3:4b"
+$env:GAIA_SOURCE_HISTORY = "off"
+python -m gaia_agent doctor
+python scripts\tool_tape.py --mode replay-record --tape gaia-tapes\l11.jsonl -- benchmark --dataset .\gaia20.json --mode auto --jobs 1 --run-id l11-mix
+python -m gaia_agent report --run-id l11-mix --baseline l11-neu-4b
+```
+
+`report` trennt Freigaben (`released`), leere Antworten, späte Freigaben (`late_accepts`), Zeit gesamt und in offenen Aufgaben (`open_seconds`), Modellaufrufe, Token und Werkzeugaufrufe; `diagnose` zählt Ausgabelimits (`output_limit`) getrennt von Kontextüberläufen und Serverfehlern und listet Reparaturen (`repairs`). Fehlfreigaben und einen lokalen Exact-Match nur mit autorisierter Referenzdatei (`--gold`). Das Werkzeugband zeigt am Ende Treffer, Fehlzugriffe und Live-Aufrufe; viele Live-Aufrufe im Schritt 2 bedeuten, dass der neue Code andere Quellen geöffnet hat. Die Standardkonfiguration erst nach nachgewiesenem Vorteil ändern.
+
+`python scripts\recheck_run.py runs\LAUF10\events.jsonl runs\LAUF10\results.jsonl` prüft die aufgezeichneten Belege eines Laufs mit dem aktuellen Code (nur Status, keine Antworten). Mit `$env:PYTHONPATH = "..\GAIA-606bed3"` läuft dieselbe Prüfung mit dem alten Stand.
+
 ## Vergleich nach Lauf 4
 
 Jeder Vergleich bekommt eine neue Run-ID, denn `resume` überspringt frühere `ok`-Aufgaben und mischt alte Erfolge mit neuen Versuchen. Modelle (`qwen3:8b` für Text, `qwen2.5vl:3b` für Vision), Aufgaben-IDs, Anhänge, Modus und Budgets bleiben gleich.

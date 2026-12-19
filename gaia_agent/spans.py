@@ -300,6 +300,24 @@ def is_metadata(segment):
     return len(s) > 40 and letters / len(s) < 0.45
 
 
+BOILERPLATE = re.compile(
+    r"\b(?:licen[cs]ed?|licen[cs]e|cc[ -]by|creative commons|all rights reserved|copyright)\b"
+    r"|^\s*(?:navigation|breadcrumbs?|home\s*>|skip to|authors?|contributors?|edited by|posted by|"
+    r"written by|last updated|retrieved)\b|(?:\S\s*>\s*){2,}",
+    re.I,
+)
+
+
+def boilerplate(segment):
+    """Metadata, licence lines, navigation and author fields: never prose evidence for a role."""
+    return is_metadata(segment) or bool(BOILERPLATE.search(segment.strip()))
+
+
+def body_units(text):
+    """Sentences of the running text, with absolute positions; metadata and navigation left out."""
+    return [u for u in units(text) if u.kind == "sentence" and not boilerplate(u.text)]
+
+
 def locate(quote, text):
     """Absolute position of a quote in text, tolerant of case, accents, spaces and '...'.
 

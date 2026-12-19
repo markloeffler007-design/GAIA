@@ -205,6 +205,33 @@ def loose_hits(text, find, start, end, budget):
     return sorted(hits, key=lambda h: h["offset"])
 
 
+OUTLINE_LIMIT = 40
+
+
+def outline(text, limit=OUTLINE_LIMIT):
+    """Bounded directory of a long document: headings and table heads with absolute offsets.
+
+    Lets the agent jump to a later section (e.g. a participant list after a medal table)
+    instead of reading on blindly. Only structure is listed, never the section text.
+    """
+    out = []
+    pos = 0
+    previous = ""
+    for line in text.split("\n"):
+        stripped = line.strip()
+        h = re.match(r"#{1,6} (.+?)\s*$", stripped)
+        if h:
+            out.append(dict(kind="heading", offset=pos, heading=h[1][:120]))
+        elif stripped.startswith("|") and not previous.startswith("|") and stripped.count("|") >= 3:
+            cols = [c.strip() for c in stripped.strip("|").split("|")]
+            out.append(dict(kind="table", offset=pos, columns=" | ".join(cols)[:160]))
+        previous = stripped
+        pos += len(line) + 1
+        if len(out) >= limit:
+            break
+    return out
+
+
 def window(text, offset, section, find, focus, expression, max_chars=None):
     budget = fact_chars(max_chars)
     start, end = 0, len(text)

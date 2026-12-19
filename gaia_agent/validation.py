@@ -49,6 +49,9 @@ def answer_format(q, raw):
         q,
         re.I,
     ):
+        if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", value):
+            # Lossless: thousands separators in groups of three. '5,6' stays a format error.
+            value = value.replace(",", "")
         if not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", value):
             raise PlannerFormatError("Return a bare number")
     if adjacent_subject(q) and "last names" in q.lower():
