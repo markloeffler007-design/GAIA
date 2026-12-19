@@ -86,6 +86,30 @@ python scripts\recheck_run.py runs\lauf12\events.jsonl runs\lauf12\results.jsonl
 
 `report` zeigt jetzt Antwortquote (`answer_rate`), unbeantwortete Aufgaben, technische Fehler (`technical_failures`: fehlende Ressourcen, Infrastruktur, Quellenzugriff, Timeout) getrennt von inhaltlichen Fehlerklassen (`failure_classes`), Werkzeugerfolg je Werkzeug, Fehler je Domain, Zeit je Phase und Modellschema, Reparaturen sowie Modellkonfiguration und Git-Commit. Richtige und falsche Antworten (`correct`, `wrong_answers`) nur mit `--gold`. Die 16 Fehlerklassen stehen in `gaia_agent/failures.py`.
 
+## Vergleich nach Lauf 12
+
+Lauf 12 (3e28cc0) ist die Vergleichsbasis, Lauf 11 die Regressionskontrolle. Unter `runs\` die Ordner `lauf12` und `lauf11` ablegen. Modelle und Limits bleiben unverändert.
+
+```powershell
+cd C:\GAIA
+git pull
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m pytest -q
+python -m gaia_agent doctor --dataset .\gaia20.json --strict
+python -m gaia_agent test-tools
+python -m gaia_agent test-tools --web
+python -m gaia_agent test-tools --llm --model qwen3:4b
+$env:GAIA_VIDEO_DOWNLOAD = "1"   # nur bei eigener Entscheidung
+python -m gaia_agent benchmark --dataset .\gaia20.json --mode auto --jobs 1 --run-id lauf13
+python -m gaia_agent report --run-id lauf13 --baseline lauf12
+python -m gaia_agent report --run-id lauf13 --baseline lauf11
+python -m gaia_agent diagnose --run-id lauf13
+python scripts\recheck_run.py runs\lauf13\events.jsonl runs\lauf13\results.jsonl
+```
+
+Bei einem Videofehler steht die Ursache im Ereignis `video_error`/`video_unavailable` (`cause`, `attempts`). `answer_format` zeigt, wann aus einer geprüften vollen Identität nur der verlangte Namensteil ausgegeben wurde; `compose_skipped`, wann ohne neue Belege kein weiterer Antwortentwurf angefordert wurde.
+
 ## Vergleich nach Lauf 10
 
 Erst alter und neuer Code mit denselben 20 Aufgaben, Dateien, Werkzeugdaten, Budgets und Modellen, dann Live-Recherche getrennt. Jede Gruppe bekommt eine neue Run-ID; Lauf 10 bleibt der historische Vergleich. `LAUF10` durch den Ordnernamen des Laufs 10 unter `runs\` ersetzen. Die Quellenhistorie ist für den A/B-Vergleich aus, damit beide Seiten denselben Zustand haben.

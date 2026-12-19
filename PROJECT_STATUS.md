@@ -4,6 +4,20 @@ Der bisherige Webagent bleibt verfügbar. Die neue CLI gaia_agent ergänzt ihn. 
 
 Erledigt sind die Bestandsaufnahme, die Integration der ZIP-Adapter, ein zustandsbasierter Planungs- und Prüfzyklus, die CLI sowie ein lokaler Runner mit Wiederaufnahme und getrennter Auswertung. Dateien im Paket sind core.py für LangGraph, memory.py für Belegauswahl und Abhängigkeiten, tools.py für MCP, benchmark.py für Läufe und __main__.py für die Bedienung. webagent/agent.py erfasst Tokenzahlen aufgabenspezifisch.
 
+## Auswertung von Lauf 12 (19.12.2026, qwen3:4b + qwen2.5vl:3b, Stand 3e28cc0)
+
+20 Aufgaben, 16 Freigaben, 4 leer, 112 Modellaufrufe, 93 Werkzeugaufrufe, 13 Kontextkürzungen, 1368 s (Lauf 11: 17 Freigaben, 1061 s). Kein Score ohne Referenzdatei.
+
+| Fall | Ursache laut Ereignissen | Korrektur (2.2.1) | Offline-Nachprüfung |
+| --- | --- | --- | --- |
+| Albenzählung | Werkzeug lieferte `period/rows/count`, Text ohne Tabelle; `answer_link` nahm „3 Death“ aus dem Inhaltsverzeichnis, Modellzitat „3“ zu kurz für `locate` | `checked_count` → `row_count`, `check_count`, strukturierte Zahlenzitate, Gliederungszahlen kein Beleg | `recheck_run`: Urteil jetzt freigegeben |
+| Programmausgabe | `check_program` bestätigt, Modellzitat „0“ zu kurz | Zitat = letzte Ausgabezahl des Laufs | `recheck_run`: Urteil jetzt freigegeben |
+| Vorname | Modell antwortete mit vollem Rollennamen, keine Formatstufe nach der Prüfung | `requested_name` nach bestandener Prüfung | `Wojciech Płaska` → `Wojciech` |
+| Video | googlevideo.com Timeout, Meldung auf 160 Zeichen gekürzt | Ursache, bereinigte Meldung, eine Wiederholung bei Timeout | nur mit Netzwerk prüfbar |
+| Spitzenwert | Volltext-Treffer ohne Bezug geöffnet, pausierte URL erneut gewählt, 6 Abschnittssprünge ohne Spalten | Themenbezug der Treffer, Pausen bei der Auswahl, Sprünge nach Informationsgewinn | nur die 3 bezugslosen Treffer fallen weg (beide Läufe) |
+
+Alle übrigen nachgespielten Urteile und Code-Prüfungen beider Läufe sind unter altem und neuem Code gleich.
+
 ## Auswertung von Lauf 11 (19.12.2026, qwen3:4b + qwen2.5vl:3b, Stand a7fcb97)
 
 20 Aufgaben, 17 Freigaben, 3 leere Antworten, 17:41 min, 93 Modellaufrufe, 81 Werkzeugaufrufe, 16 Kontextkürzungen. Kein offizieller Score: Ohne Referenzdatei ist nur die Antwortquote messbar, nicht die Richtigkeit. Grundlage sind `results.jsonl` und `events.jsonl` des Laufs (nur lokal, nicht im Repository).

@@ -92,6 +92,76 @@ def same_number(a, b):
         return False
 
 
+NUMBER = r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)"
+
+
+def numeric_value(text):
+    """The value of a quote or answer that is one bare number ("3", "-2.5", "0"), else None."""
+    m = re.fullmatch(r"\s*[\"'\u201c\u201d]?\s*(" + NUMBER + r")\s*[\"'\u201c\u201d]?\s*", str(text))
+    return m[1] if m else None
+
+
+def program_output(f):
+    """The final printed number of a successful, reproducible program run, else None.
+
+    Only the last non-empty output line counts: a number printed earlier (progress, debug
+    output, an error text) is never the final output.
+    """
+    if f.get("source") != "python_run" or not f.get("deterministic"):
+        return None
+    lines = [line.strip() for line in str(f.get("stdout", "")).splitlines() if line.strip()]
+    numbers = re.findall(r"(?<![\w.])" + NUMBER + r"(?![\w]|\.\d)", lines[-1]) if lines else []
+    return numbers[-1] if numbers else None
+
+
+def structured_values(f):
+    """Values a fact holds as deterministic data: a final program output or a checked row count."""
+    out = []
+    value = program_output(f)
+    if value is not None:
+        out.append(value)
+    counted = f.get("row_count")
+    if isinstance(counted, dict) and isinstance(counted.get("count"), int) \
+            and counted["count"] == len(counted.get("rows") or []):
+        out.append(str(counted["count"]))
+    return out
+
+
+def structured_quote(quote, f, answer=""):
+    """A bare-number quote is backed by the fact's own structured value (never by any
+    occurrence in its text); with a numeric answer, the value must also be the answer."""
+    value = numeric_value(quote)
+    if value is None or not f:
+        return False
+    if numeric_value(answer) is not None and not same_number(value, numeric_value(answer)):
+        return False
+    return any(same_number(value, v) for v in structured_values(f))
+
+
+MONTH_NAMES = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|" \
+              r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?"
+
+
+def numeric_noise(value, text):
+    """True if every digit occurrence of value in text is an outline number, a page number or a
+    day of a date: such numbers never prove a counted or computed answer."""
+    hits = [m for m in re.finditer(r"(?<![\w.,])" + re.escape(value) + r"(?![\w]|[.,]\d)", text)]
+    if not hits:
+        return False
+    outline = re.fullmatch(r"\s*" + re.escape(value) + r"(?:\.\d+)*\.?\s+[^\d|.!?]{1,60}", text)
+
+    def noise(m):
+        before, after = text[:m.start()], text[m.end():]
+        if outline and m.start() == len(text) - len(text.lstrip()):
+            return True
+        if re.search(r"\b(?:p|pp|page|pages|s)\.?\s*$", before, re.I):
+            return True
+        return bool(re.match(r"\s*(?:st|nd|rd|th)?\s+" + MONTH_NAMES + r"\b", after, re.I)
+                    or re.search(r"\b" + MONTH_NAMES + r"\s+$", before, re.I))
+
+    return all(noise(m) for m in hits)
+
+
 def variants(answer):
     """Answer phrasings with documented abbreviations, e.g. Saint <-> St. Never global."""
     words = tokens(answer)
@@ -151,12 +221,18 @@ def answer_link(question, answer, cited, p):
     if not texts or any(f["source"] in PRIMARY_EXEMPT or f.get("row_count") for f in primary(cited)):
         return []
     out = []
+    # A counted or computed number needs a statement of it, not an outline, page or date number.
+    computed = bool(re.search(r"\bhow many\b|\bnumber of\b", question, re.I))
     for item in answer_items(question, answer, p):
         found = None
         metadata_only = None
+        value = numeric_value(item) if computed else None
         for f in texts:
             for u in units(f["text"]):
                 if phrase_in(item, u.text):
+                    if value is not None and (u.kind == "heading" or numeric_noise(value, u.text)
+                                              or (u.kind == "sentence" and not re.search(r"[^\W\d_]", u.text))):
+                        continue
                     if u.kind == "sentence" and is_metadata(u.text):
                         metadata_only = metadata_only or (f, u)
                         continue
@@ -469,6 +545,27 @@ def name_field(question, name):
     if re.search(r"\b(?:first name|given name)\b", question, re.I):
         return words[0]
     return name
+
+
+NAME_TITLES = {"dr", "mr", "mrs", "ms", "prof", "sir", "dame", "rev", "lord", "lady"}
+
+
+def requested_name(question, answer):
+    """The name part an explicit format asks for ("Give only the first name"), taken from the
+    verified full name. Anything that does not look like one personal name stays unchanged:
+    lists, numbers, lowercase particles, both parts or the full name asked."""
+    first = re.search(r"\b(?:first|given) name\b", question, re.I)
+    last = re.search(r"\b(?:surname|last name|family name)\b", question, re.I)
+    if bool(first) == bool(last) or re.search(r"\bfull name\b", question, re.I):
+        return answer
+    if re.search(r"[,;\d]", answer):
+        return answer
+    words = answer.split()
+    while len(words) > 1 and words[0].rstrip(".").lower() in NAME_TITLES:
+        words = words[1:]
+    if not 2 <= len(words) <= 4 or not all(w[:1].isupper() for w in words):
+        return answer
+    return name_field(question, " ".join(words))
 
 
 def distinct_people(cands):
@@ -854,11 +951,35 @@ def check_program(answer, cited):
     run = runs[-1]
     if not run.get("deterministic", False):
         return Check(condition, "open", run["id"], reason=run.get("reason") or "program output was not reproducible")
-    out = re.findall(r"[+-]?\d+(?:\.\d+)?", run.get("stdout", ""))
-    if out and same_number(answer, out[-1]):
-        return Check(condition, "supported", run["id"], None, run.get("stdout", "")[-120:])
+    final = program_output(run)
+    if final is None:
+        return Check(condition, "open", run["id"], None, run.get("stdout", "")[-120:],
+                     "the last output line holds no number", "cite the bounded program run")
+    if same_number(answer, final):
+        return Check(condition, "supported", run["id"], None, run.get("stdout", "")[-120:], value=final,
+                     value_type="program_output")
     return Check(condition, "contradicted", run["id"], None, run.get("stdout", "")[-120:],
                  "the answer differs from the final printed number")
+
+
+def check_count(question, answer, cited):
+    """A counted answer equals the checked row count of the cited table (rows in the asked period)."""
+    from .counting import checked_count, describe
+
+    counted = [f for f in primary(cited) if f.get("row_count")]
+    if not counted:
+        return None
+    condition = "the answer is the number of table rows in the asked period"
+    f = counted[-1]
+    rc = checked_count(f["row_count"], question)
+    if rc is None:
+        return Check(condition, "open", f["id"], reason="the row count does not match its rows or the asked period",
+                     next_step="read the complete table of the asked period", code="WRONG_AGGREGATION")
+    quote = describe(dict(rc, heading=rc["heading"] or "table"))[:240]
+    if same_number(answer, str(rc["count"])):
+        return Check(condition, "supported", f["id"], None, quote, value=str(rc["count"]), value_type="row_count")
+    return Check(condition, "contradicted", f["id"], None, quote, f"the cited rows give {rc['count']}",
+                 code="WRONG_AGGREGATION")
 
 
 def amount(text):
@@ -1198,6 +1319,9 @@ def code_checks(question, p, answer, cited, facts, name=""):
         out.append(check_list(p["list"], question, answer))
     if name.lower().endswith(".py"):
         out.append(check_program(answer, cited))
+    from .counting import count_period
+    if count_period(question):
+        out += [c for c in [check_count(question, answer, cited)] if c]
     structured = any(c.status == "supported" and c.fact_id for c in out if c.quote.startswith("|"))
     spoken = any(c.condition.startswith(("each item is named as in the source", "the answer is the reply"))
                  and c.status == "supported" for c in out)
@@ -1280,9 +1404,9 @@ def derive(question, p, facts):
         if f.get("source") == "operation_table" and f.get("involved"):
             return dict(answer=", ".join(f["involved"]), citations=[f["id"]], method="operation_table")
         if f.get("source") == "python_run" and f.get("deterministic"):
-            out = re.findall(r"[+-]?\d+(?:\.\d+)?", f.get("stdout", ""))
-            if out and re.search(r"\bnumeric|number|output\b", question, re.I):
-                return dict(answer=out[-1], citations=[f["id"]], method="python_run")
+            final = program_output(f)
+            if final is not None and re.search(r"\bnumeric|number|output\b", question, re.I):
+                return dict(answer=final, citations=[f["id"]], method="python_run")
     return None
 
 
@@ -1392,6 +1516,12 @@ def validate_quotes(conditions, cited, opened=(), answer="", anchors=(), repairs
         if pos >= 0:
             out.append(Check(c.condition, "supported", c.fact_id, pos, c.quote[:200], source="model"))
             continue
+        if structured_quote(c.quote, f, answer):
+            # A bare number ("0", "3") is too short to locate in text; it counts only as the
+            # cited fact's own deterministic value (final program output, checked row count).
+            out.append(Check(c.condition, "supported", c.fact_id, None, c.quote[:200], source="model",
+                             relation=f"structured value of fact {c.fact_id}"))
+            continue
         found = relocate(c.quote, c.fact_id, cited, opened, answer, c.condition, anchors)
         if found and found["status"] == "moved":
             if repairs is not None:
@@ -1431,15 +1561,17 @@ def adjudicate(verdict, checks, frame_conditions, cited, doubt, answer="", opene
     anchors = {c.fact_id for c in checks if c.status == "supported" and c.fact_id}
     model = validate_quotes(getattr(verdict, "conditions", []) or [], cited, opened, answer, anchors, repairs)
     problems = [c for c in checks if c.status != "supported"]
-    proven = bool(answer) and any(c.status == "supported" and c.fact_id for c in checks)
     by_id = {f["id"]: f for f in primary(cited)}
 
     def settled(c):
-        if not (proven and c.status == "open" and c.source == "model" and c.quote and not c.code == "MISATTRIBUTED_QUOTE"):
+        # Only a code check that proves the answer from the same fact settles the model's doubt.
+        if not (answer and c.fact_id in anchors and c.status == "open" and c.source == "model" and c.quote
+                and not c.code == "MISATTRIBUTED_QUOTE"):
             return False
         f = by_id.get(c.fact_id)
         quote = c.quote.strip().strip('"\u201c\u201d')
-        return bool(f) and phrase_in(answer, quote) and locate(quote, f["text"]) >= 0
+        return bool(f) and phrase_in(answer, quote) and (locate(quote, f["text"]) >= 0
+                                                         or structured_quote(quote, f, answer))
 
     problems += [c for c in model if c.status != "supported" and not settled(c)]
     for wanted in frame_conditions:

@@ -29,12 +29,12 @@ from webagent.workflow import SAFE, Verdict as BaseVerdict
 
 from .calculation import source_for_calculation, validate_calculation
 from .checks import (ConditionCheck, adjudicate, canonical, code_checks, column_plan, derive, lookups,
-                     next_step, role_terms)
+                     next_step, requested_name, role_terms)
 from .frame import QuestionFrame, frame_question, multi_step
 from .sandbox import analyze as analyze_program
-from .spans import norm, terms, tokens, units, windows
+from .spans import norm, tables as text_tables, terms, tokens, units, windows
 from .tables import ENTITY_WORDS, METRICS, commutativity, leader, rank, scope_terms, scope_years
-from .counting import count_period, count_rows, describe, source_text
+from .counting import checked_count, count_period, count_rows, describe, source_text
 from .errors import (
     DuplicateActionError,
     NoProgressError,
@@ -49,6 +49,7 @@ from .memory import recall, schedule
 from .reliability import history as source_history
 from .resources import MissingResource, download_enabled, ensure_video
 from .toolcheck import check_arguments
+from . import fetching
 from .fetching import host_of
 from .failures import STRATEGY, category as failure_category, fingerprint, seen_content, strategy as next_strategy
 from .pages import cutoff
@@ -280,6 +281,16 @@ def fresh_answer(rejected, answer, version, citations=None):
     return True
 
 
+def stale_rejection(state):
+    """True if every rejected answer was rejected for its content (not only a citation) and no
+    opened evidence came in since the newest rejection."""
+    rejected = state.get("rejected") or {}
+    if not rejected or len(forbidden_answers(rejected, limit=len(rejected))) != len(rejected):
+        return False
+    versions = [a.get("version") for e in rejected.values() for a in (e.get("attempts") or [e])]
+    return bool(versions) and max(v or 0 for v in versions) == evidence_version(state.get("facts") or [])
+
+
 def forbidden_answers(rejected, limit=6):
     """Rejected values that the final prompt may name. A pure citation problem forbids nothing."""
     out = [e.get("answer") or k for k, e in (rejected or {}).items()
@@ -335,6 +346,24 @@ def section_wants(metric, entity, scope, target=""):
     return dict(metric=terms(" ".join(aliases)), entity=set(ENTITY_WORDS.get(norm(entity), {norm(entity)})),
                 scope={t for t in terms(scope) if not t.isdigit()}, columns=columns,
                 terms=terms(" ".join(aliases)) | terms(entity) | terms(scope))
+
+
+def shows_columns(text, want):
+    """A table of the text has a column for the asked measure (a header cell, cleaned)."""
+    return any({norm(c).strip(" .") for c in t["header"]} & want["columns"] for t in text_tables(text))
+
+
+def dry_section_jumps(facts, url, automatic_reads, want):
+    """Section jumps on one page whose read showed no table with the asked columns."""
+    count = 0
+    for f in facts:
+        args = f.get("arguments") or {}
+        if f.get("source") != "open_source" or args.get("url") != url or not args.get("offset"):
+            continue
+        key = state_key("open_source", {"url": url, "offset": args["offset"]})
+        if automatic_reads.get("section:" + key) and not shows_columns(f.get("text", ""), want):
+            count += 1
+    return count
 
 
 def section_score(item, want):
@@ -738,6 +767,8 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
                         "error_class": "MISSING_RESOURCE" if isinstance(exc, MissingResource) else
                         ("INFRASTRUCTURE_ERROR" if not isinstance(exc, (httpx.HTTPError, KeyError)) else
                          "TOOL_EXECUTION_ERROR"),
+                        **({"cause": exc.cause, "attempts": exc.attempts}
+                           if isinstance(exc, MissingResource) and getattr(exc, "cause", "") else {}),
                         **failure(exc),
                     }
                 )
@@ -753,7 +784,8 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
                     + "; check with: python -m gaia_agent doctor --dataset <tasks.json>")
             cause = "MISSING_RESOURCE" if missing else "INFRASTRUCTURE_ERROR"
             trace.append(dict(action="video_unavailable", video=identifier, download=download, hint=hint,
-                              error_class=cause))
+                              error_class=cause,
+                              **({"cause": missing.cause} if getattr(missing, "cause", "") else {})))
             trace.append(dict(action="partial", reason="video_unavailable", error_class=cause,
                               error_type="VideoUnavailable",
                               error_message=f"No usable frames of video {identifier}. {hint}"))
@@ -968,6 +1000,11 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
                     f"No verified answer ({reason}): no primary evidence"
                 )
             require_date(q, facts)
+            if stale_rejection(result):
+                # No opened evidence since the last rejected answer: a final compose would only
+                # write the rejected value again. The draft stays the rejected candidate.
+                trace.append(dict(action="compose_skipped", reason="no new evidence since the last rejection"))
+                raise NoProgressError("no new evidence since the last rejected answer")
             draft = await finish_draft(result["decision"], facts, result)
             draft_answer = draft.answer
             answer = validate_answer(q, clean(draft.answer), draft.citations, facts)
@@ -1287,15 +1324,46 @@ def search_query(fact):
     return str((fact.get("arguments") or {}).get("query", ""))
 
 
+def anchor_terms(*texts):
+    """Specific words of a question or query: years and capitalized names, not the first word of
+    a sentence. A hit about the asked subject repeats at least one of them."""
+    out = set()
+    for text in texts:
+        for sentence in re.split(r"(?<=[.?!])\s+", str(text)):
+            words = re.findall(r"[^\W_][\w'’.-]*", sentence)
+            for i, w in enumerate(words):
+                if re.fullmatch(r"1[5-9]\d\d|20\d\d", w) or (i and w[:1].isupper()):
+                    out |= {t for t in terms(w) if not t.isdigit() or len(t) == 4}
+    return out
+
+
+# Words of a question or query that name no subject ("how many", "a list of the data").
+SCAFFOLD = {"many", "much", "most", "least", "number", "total", "same", "list", "lists", "data", "table", "tables",
+            "each", "specific", "other", "information", "details", "value", "values", "result", "results"}
+
+
+def on_subject(url, text, wanted):
+    """A hit shares a subject word: a content word of the question or a name or year of the query."""
+    if not wanted:
+        return True
+    return bool(wanted & terms(text + " " + re.sub(r"[/_:.?=&%+-]+", " ", url)))
+
+
 def relevant_leads(fact, leads, q=""):
     """URLs of a search worth opening, best match first: hits sharing no term of the question or
-    query are dropped (full-text search noise); if no hit shares any, only the provider's top hit."""
+    query are dropped (full-text search noise); if no hit shares any, only the provider's top hit.
+    A hit must also name the subject (a content word of the question, a name or year of the query),
+    so that generic pages of a full-text search (glossaries, unrelated lists) are never leads; with
+    no such hit the caller searches again with a better query instead."""
     hits = leads.get(str(fact.get("id")), {})
     if fact.get("source") != "web_search":
         return list(hits)
-    scored = [(hit_score(url, text, search_query(fact), q), i, url) for i, (url, text) in enumerate(hits.items())]
+    anchors = anchor_terms(q, search_query(fact))
+    wanted = (anchors | terms(q)) - SCAFFOLD if anchors else set()  # no names or years: nothing to test
+    scored = [(hit_score(url, text, search_query(fact), q), i, url) for i, (url, text) in enumerate(hits.items())
+              if on_subject(url, text, wanted)]
     good = [url for score, _, url in sorted(scored, key=lambda x: (-x[0], x[1])) if score > 0]
-    return good or list(hits)[:1]
+    return good or [url for _, i, url in scored if i == 0]
 
 
 def unopened_hits(facts, leads, seen, q):
@@ -1376,6 +1444,12 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
         focus_terms = " ".join(role_terms(pats["role_noun"]["role"]))
     elif "chain" in pats:
         focus_terms = pats["chain"]["target"]
+
+    def source_unavailable(url):
+        """A URL that would not be requested: paused in the source history, or failed or
+        restricted earlier in this run (path or host, as the fetch policy decides)."""
+        return bool((sources is not None and sources.blocked(url))
+                    or fetching.STATS.earlier_failure(url) or fetching.STATS.restricted(url))
 
     def context(s):
         return {
@@ -1703,6 +1777,11 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             key = state_key("open_source", args)
             if key in s["seen"] or automatic_reads.get("section:" + key):
                 continue
+            if item.get("kind") != "table" and dry_section_jumps(pf, url, automatic_reads, want) >= DRY_LIMIT:
+                # A matching heading alone is not enough: after two section reads of this page
+                # without a table of the asked columns, the next step is another source or the
+                # table view, not a further section with a similar title.
+                continue
             automatic_reads["section:" + key] = 1
             label = item.get("heading") or item.get("columns", "")
             trace.append(dict(action="section_jump", url=url, offset=item["offset"], heading=label[:120], score=score))
@@ -1946,9 +2025,12 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 key = state_key(d.tool, args)
             except (TypeError, AttributeError, KeyError, ValueError):
                 key = None
-            if key in seen and (key not in automatic_reads or d.tool == "web_search"
-                                or unopened_hits(s["facts"], leads, seen, q)):
-                ref = seen[key]
+            # A path or host paused after an access failure is not requested: choose its replacement now
+            # instead of spending a step on a SourcePaused refusal.
+            paused = d.tool == "open_source" and key is not None and source_unavailable(str(args.get("url", "")))
+            if paused or (key in seen and (key not in automatic_reads or d.tool == "web_search"
+                                           or unopened_hits(s["facts"], leads, seen, q))):
+                ref = seen.get(key)
                 prior = s["facts"][ref - 1] if ref else {}
                 alternatives = [
                     {"url": url}
@@ -1980,6 +2062,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 if not alternatives and "open_source" in catalog:
                     # A repeated call that cannot add evidence: open what earlier searches found instead.
                     alternatives = unopened_hits(s["facts"], leads, seen, q)
+                alternatives = [a for a in alternatives if not source_unavailable(str(a.get("url", "")))]
                 if alternatives and "open_source" in catalog:
                     automatic_reads[key] = automatic_reads.get(key, 0) + 1
                     replacement = alternatives[0]
@@ -2361,6 +2444,12 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                         + "\n"
                         + fact["text"]
                     )
+                    counted = None if fact.get("row_count") else checked_count(data["calculation"], q)
+                    if counted:
+                        # The tool counted the rows of the whole table: the same structured count
+                        # as a count of the read rows, checked against the question's period.
+                        fact["row_count"] = counted
+                        event["row_count"] = counted["count"]
                 if len(fact["text"]) > fact_chars():
                     fact["text"] = passage(fact["text"], "", q)
                 if "hits" in data:
@@ -2464,6 +2553,14 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 trace.append(dict(action="verify_error", **failure(exc)))
             break
         rejected = dict(s.get("rejected") or {})
+        again = False
+        if repeat and answer and norm(answer) in rejected:
+            # The same answer on the same evidence a second time in a row: the planner has nothing
+            # new to offer, so the loop ends now instead of spending further model calls on it.
+            entry = dict(rejected[norm(answer)])
+            again = entry.get("repeated_at") == version
+            entry["repeated_at"] = version
+            rejected[norm(answer)] = entry
         if answer and fresh(answer, s, citations) and not repeat:
             rejected = remember_rejection(rejected, answer, version, citations, feedback, code,
                                           fingerprint([f for f in s["facts"] if f["id"] in citations]),
@@ -2478,7 +2575,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             if open_task is not None:
                 open_task = dict(open_task, strategy=category)
         # An identical resubmission costs a stall, not one of the three verification attempts.
-        update = {"feedback": feedback, "stalls": s["stalls"] + 1,
+        update = {"feedback": feedback, "stalls": max(s["stalls"] + 1, 4 if again else 0),
                   "rejections": s["rejections"] + (0 if repeat else 1), "open_task": open_task}
         if open_task:
             trace.append(dict(action="open_task", missing=open_task["missing"], next=open_task["next"],
@@ -2575,6 +2672,13 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             if ok:
                 if citations != list(dict.fromkeys(d.citations)):
                     trace.append(dict(action="verified_citations", citations=citations))
+                if frame.answer_type == "person":
+                    # The full identity was checked; the output keeps only the asked name part.
+                    shown = requested_name(q, answer)
+                    if shown != answer:
+                        trace.append(dict(action="answer_format", verified=answer[:120], answer=shown,
+                                          output_format=frame.output_format[:120]))
+                        answer = shown
                 return {"answer": answer}
             if v.supported and v.complete and not problems:
                 trace.append(dict(action="verify_doubt", feedback=v.feedback[:300]))

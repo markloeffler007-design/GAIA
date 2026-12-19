@@ -31,10 +31,12 @@ ATTACHMENT_TYPES = {".png", ".jpg", ".jpeg", ".txt", ".csv", ".py", ".json", ".m
 class MissingResource(ValueError):
     """A file, model or program the task needs is not available (infrastructure, not the model)."""
 
-    def __init__(self, message, resource="", fix=""):
+    def __init__(self, message, resource="", fix="", cause="", attempts=0):
         super().__init__(message)
         self.resource = resource
         self.fix = fix
+        self.cause = cause  # timeout, dns, http_<status>, connection, access, invalid_file, other
+        self.attempts = attempts
 
 
 def data_root():
@@ -144,8 +146,53 @@ def video_path(identifier):
     return path
 
 
-def download_video(identifier, downloader=None):
-    """Download one YouTube video into GAIA_DATA/<id>.mp4, validate it, keep it only if valid."""
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+SECRET_QUERY = re.compile(r"(https?://[^\s?'\"<>]+)\?[^\s'\"<>]*")
+SECRET_PARAM = re.compile(r"\b(sig|signature|lsig|key|token|n|expire|ip|ei|pot|sparams)=[^&\s'\"]+", re.I)
+OBJECT_ADDRESS = re.compile(r" at 0x[0-9a-fA-F]+")
+DOWNLOAD_ATTEMPTS = 2  # attempts of the whole download; yt-dlp adds its own single retry per request
+TRANSIENT = {"timeout", "connection", "http_5xx"}
+
+
+def clean_error(text, limit=600):
+    """Error text for logs: no colour codes, no signed URL parameters or tokens, no object addresses."""
+    text = ANSI.sub("", str(text)).replace("\r", " ")
+    text = SECRET_QUERY.sub(lambda m: m[1] + "?<redacted>", text)
+    text = SECRET_PARAM.sub(lambda m: m[1] + "=<redacted>", text)
+    text = OBJECT_ADDRESS.sub("", text)
+    return " ".join(text.split())[:limit]
+
+
+def download_cause(text):
+    """Class of a download failure; only timeouts, broken connections and HTTP 5xx are temporary."""
+    t = text.lower()
+    status = re.search(r"http error (\d{3})|\bhttp (\d{3})\b|status(?: code)?:? (\d{3})", t)
+    code = next((int(g) for g in status.groups() if g), 0) if status else 0
+    if re.search(r"sign in to confirm|private video|members-only|video unavailable|not available in your country|"
+                 r"age-restricted|copyright|removed by the uploader", t) or code in (401, 403, 451):
+        return "access"
+    if code >= 500:
+        return "http_5xx"
+    if code:
+        return f"http_{code}"
+    if re.search(r"getaddrinfo|name or service not known|nodename nor servname|failed to resolve|"
+                 r"name resolution|no address associated|nameresolutionerror", t):
+        return "dns"
+    if re.search(r"timed out|timeout", t):
+        return "timeout"
+    if re.search(r"connection (?:refused|reset|aborted)|remote ?disconnected|max retries exceeded|"
+                 r"unable to connect|connectionerror|broken pipe|network is unreachable|eof occurred|"
+                 r"incompleteread|connection to .* failed", t):
+        return "connection"
+    return "other"
+
+
+def download_video(identifier, downloader=None, sleep=time.sleep):
+    """Download one YouTube video into GAIA_DATA/<id>.mp4, validate it, keep it only if valid.
+
+    Only a temporary network failure (timeout, broken connection, HTTP 5xx) is tried once more;
+    access restrictions, DNS errors and invalid files are reported at once with their cause.
+    """
     target = video_path(identifier)
     root = target.parent
     root.mkdir(parents=True, exist_ok=True)
@@ -166,18 +213,33 @@ def download_video(identifier, downloader=None):
                 info = client.extract_info(url, download=True)
                 return Path(client.prepare_filename(info))
 
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            return _download_once(identifier, downloader, target, root)
+        except MissingResource as exc:
+            exc.attempts = attempt
+            if exc.cause not in TRANSIENT or attempt == DOWNLOAD_ATTEMPTS:
+                raise
+            sleep(2.0 * attempt)
+    raise AssertionError("unreachable")
+
+
+def _download_once(identifier, downloader, target, root):
+    # Each attempt writes into its own temporary folder; a valid file replaces the target atomically.
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         try:
             got = Path(downloader("https://www.youtube.com/watch?v=" + identifier, tmp))
         except MissingResource:
             raise
         except Exception as exc:  # noqa: BLE001 - every downloader failure is a missing resource
-            raise MissingResource(f"download failed: {type(exc).__name__}: {str(exc)[:160]}", identifier,
-                                  f"place {identifier}.mp4 in {root}") from exc
+            detail = clean_error(f"{type(exc).__name__}: {exc}")
+            cause = download_cause(detail)
+            raise MissingResource(f"download failed ({cause}): {detail}", identifier,
+                                  f"place {identifier}.mp4 in {root}", cause=cause) from exc
         state = check_video(got)
         if not state["ok"]:
             raise MissingResource(f"downloaded video is invalid: {state.get('error')}", identifier,
-                                  f"place a valid {identifier}.mp4 in {root}")
+                                  f"place a valid {identifier}.mp4 in {root}", cause="invalid_file")
         if got.suffix.lower() != ".mp4":
             ffmpeg = ffmpeg_path()
             converted = Path(tmp) / "clip.mp4"
@@ -185,7 +247,7 @@ def download_video(identifier, downloader=None):
                            capture_output=True, timeout=300)
             if not check_video(converted)["ok"]:
                 raise MissingResource("download could not be stored as mp4", identifier,
-                                      f"place {identifier}.mp4 in {root}")
+                                      f"place {identifier}.mp4 in {root}", cause="invalid_file")
             got = converted
         os.replace(got, target)
     return target

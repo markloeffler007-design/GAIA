@@ -14,6 +14,21 @@ import sys
 from pathlib import Path
 
 
+def structured_count(ev, question):
+    """The tool's structured row count in front of a page read, checked as the agent checks it."""
+    try:
+        from gaia_agent.counting import checked_count
+    except ImportError:  # an older checkout without structured counts
+        return None
+    first = str(ev.get("text", "")).split("\n", 1)[0]
+    if not first.startswith('{"period"'):
+        return None
+    try:
+        return checked_count(json.loads(first), question)
+    except ValueError:
+        return None
+
+
 def attempts(events):
     tasks = {}
     for line in Path(events).read_text(encoding="utf-8").splitlines():
@@ -29,7 +44,19 @@ def attempts(events):
             continue
         ev = e.get("evidence")
         if isinstance(ev, dict) and isinstance(ev.get("id"), int):
-            t["facts"][ev["id"]] = ev
+            t["facts"][ev["id"]] = dict(ev)
+            counted = structured_count(ev, t["question"])
+            if counted:
+                t["facts"][ev["id"]]["row_count"] = counted
+        if e.get("action") == "python_run" and isinstance(e.get("id"), int):
+            # The attachment run is not in the events; its output tail is in the recorded code check.
+            t["facts"][e["id"]] = dict(id=e["id"], source="python_run", arguments={}, text="", stdout="",
+                                       deterministic=bool(e.get("deterministic")), ran=e.get("ran"))
+        if e.get("action") == "verify":
+            for c in e.get("conditions", []):
+                run = t["facts"].get(c.get("fact_id"))
+                if c.get("source") == "code" and run and run["source"] == "python_run" and not run["stdout"]:
+                    run.update(stdout=str(c.get("quote", "")), text=json.dumps({"stdout": c.get("quote", "")}))
         if e.get("action") == "verify" and e.get("supported") and e.get("citations"):
             t["citations"] = e["citations"]
         if e.get("action") == "verify" and e.get("method") != "code" and "conditions" in e:
@@ -42,7 +69,9 @@ def readjudicate(t, p, facts, answer_of):
     """Recorded model verdicts adjudicated again with the current code (no model call).
 
     A model claim recorded as "quote not found" was a supported claim with an unlocated quote;
-    it is restored as supported, so that the current quote check decides again."""
+    it is restored as supported, so that the current quote check decides again. Tasks without a
+    frame pattern are replayed too (counts, program output); an attachment program run is
+    rebuilt from the output tail of its recorded code check."""
     from types import SimpleNamespace
 
     from gaia_agent.checks import ConditionCheck, adjudicate, code_checks
@@ -105,7 +134,7 @@ def main(events, results):
                 row["derived"] = None if not d else (d["answer"] == answer if answer else "candidate")
             except Exception as exc:  # noqa: BLE001
                 row["derived"] = f"error {type(exc).__name__}"
-        if t.get("verdicts") and p:
+        if t.get("verdicts"):
             draft = drafts.get(k, "")
             row["verdicts"] = readjudicate(t, p, facts, lambda v: answer or draft)
         out.append(row)

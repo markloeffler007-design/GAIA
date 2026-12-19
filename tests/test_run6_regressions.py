@@ -181,7 +181,9 @@ def test_hits_are_ranked_by_shared_terms_and_noise_is_dropped():
                    "https://c.example/articles/x": "Sky Weekly, by Carla Moss, 2021"}}
     assert core.relevant_leads(search, leads, q) == ["https://c.example/articles/x", "https://b.example/Polska_strona"]
     junk = {"1": {"https://a.example/Venus": "Venus planet", "https://b.example/Mars": "Mars planet"}}
-    assert core.relevant_leads(search, junk, q) == ["https://a.example/Venus"]  # only the provider's top hit
+    # Run 12: a hit that names nothing of the subject is never opened, not even the provider's top
+    # hit; the agent searches again instead (see test_run12_regressions).
+    assert core.relevant_leads(search, junk, q) == []
 
 
 def test_failed_hosts_go_last():

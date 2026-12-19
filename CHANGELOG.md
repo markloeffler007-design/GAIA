@@ -1,5 +1,27 @@
 # Änderungen
 
+## 2.2.1 – nach Lauf 12 (19.12.2026)
+
+Grundlage: Lauf 12 auf 3e28cc0 (qwen3:4b + qwen2.5vl:3b, 20 Aufgaben, 16 Freigaben, 4 leer, 1368 s) im Vergleich mit Lauf 11 (17 Freigaben). Gezielter Fehlerkorrektur-Stand: keine Modell-, Prompt-, Kontext- oder Limitänderung, keine Aufgaben-IDs oder Referenzantworten im Code.
+
+### Behoben
+- **Kurze Zahlen als Beleg** (`checks.validate_quotes`, `adjudicate`, `check_count`, `counting.checked_count`): Ein Zitat aus einer bloßen Zahl („0“, „3“) ist zu kurz für die Textsuche (`spans.locate` bleibt unverändert). Es gilt nur, wenn es der deterministische Wert des zitierten Belegs selbst ist: letzte Ausgabezeile eines erfolgreichen, reproduzierbaren Programmlaufs oder eine geprüfte Zeilenzählung (Zeitraum der Frage, Jahre im Zeitraum, `count` = Zeilenzahl), bei Zahlenantworten zusätzlich gleich der Antwort. Die strukturierte Zählung des Werkzeugs (`period`/`rows`/`count`) wird wie eine Zählung gelesener Zeilen behandelt und per Code gegen die Antwort geprüft. `settled` in `adjudicate` braucht eine Code-Bestätigung desselben Belegs.
+- **Zahlen aus Gliederung, Datum, Seitenzahl** (`checks.answer_link`): Bei Zähl- und Rechenfragen belegen Gliederungsnummern („3 Death“), Tageszahlen eines Datums, Seitenzahlen und bloße Zahlenfragmente die Antwort nicht mehr.
+- **Programmausgabe** (`checks.program_output`, `check_program`, `derive`): Endergebnis ist die Zahl der letzten Ausgabezeile; frühere Debug-Zahlen zählen nicht.
+- **Verlangter Namensteil** (`checks.requested_name`, `core.check_answer`): Nach der Prüfung der vollständigen Identität wird bei „first name“/„last name“/„surname“ nur der verlangte Teil ausgegeben (Titel entfernt, Bindestrich und Unicode bleiben; Listen, Partikelnamen und „full name“ unverändert). Ereignis `answer_format`.
+- **Video-Download** (`resources.download_video`): vollständige, bereinigte Fehlermeldung (ohne Farbcodes, signierte URL-Parameter, Objektadressen), Ursache `timeout`/`dns`/`http_…`/`connection`/`access`/`invalid_file`; nur Timeout, Verbindungsabbruch und HTTP 5xx werden genau einmal wiederholt (yt-dlp-Einstellungen unverändert). Jeder Versuch schreibt in einen eigenen Temp-Ordner; eine gültige Datei wird nicht überschrieben.
+- **Ersatzquellen** (`core.relevant_leads`): Enthält eine Frage Namen oder Jahre, muss ein Treffer ein Inhaltswort der Frage oder einen Namen/ein Jahr der Suchanfrage nennen; reine Volltext-Treffer (Glossar, allgemeine Sportseite, fremde Listen) werden nicht geöffnet, sondern neu gesucht.
+- **Pausierte Quellen** (`core.plan`): Gesperrte Pfade/Hosts (Quellenhistorie, gescheiterte URLs, Hostsperre des Laufs) werden schon bei der Auswahl ersetzt statt mit `SourcePaused` einen Schritt zu verbrauchen.
+- **Abschnittssprünge** (`core.section_order`): Nach zwei Abschnitten einer Seite ohne Tabelle mit den gefragten Spalten folgt kein weiterer Abschnitt nur wegen einer passenden Überschrift; Tabellenköpfe mit den Spalten bleiben erlaubt.
+- **Wiederholungen** (`core.verify`, `stale_rejection`): Die zweite unveränderte Wiederholung derselben Antwort auf denselben Belegen beendet die Schleife; ohne neue Belege seit der letzten inhaltlichen Ablehnung entfällt der abschließende Compose-Aufruf (`compose_skipped`).
+
+### Unverändert geprüft
+- Tabellenparser (`tables.py`, `headers.py`): Die MLB-Tabelle aus Lauf 11 offline nachgespielt: BB/AB erkannt, Spielerzeile mit dem höchsten BB, AB aus derselben Zeile; keine Änderung nötig.
+- JSON-Fehler der Planung wurde bereits abgefangen (`typed_call`); keine Änderung.
+
+### Tests
+- 60 neue Tests in `tests/test_run12_regressions.py` (synthetische Daten); `scripts/recheck_run.py` spielt jetzt auch Aufgaben ohne Frame-Muster (Zählung, Programmausgabe) nach. Ein Test in `test_run6_regressions.py` erwartete den Volltext-Top-Treffer ohne Themenbezug als Lead; er erwartet jetzt eine neue Suche.
+
 ## 2.2.0 – nach Lauf 11 (19.12.2026)
 
 Grundlage: Lauf 11 auf a7fcb97 (qwen3:4b + qwen2.5vl:3b, 20 Aufgaben, 17 Freigaben, 3 leer, 17:41 min). Alle Änderungen sind generisch; keine Aufgaben-IDs, keine Referenzantworten, keine gelockerten Prüfungen.

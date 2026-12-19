@@ -86,3 +86,28 @@ def describe(result):
         f"Counted rows in '{result['heading']}' with year {first} to {last}: "
         f"{result['count']} ({rows})"
     )
+
+
+def checked_count(result, question):
+    """A structured count from a tool (period, rows, count), accepted only if it fits.
+
+    The period must be the question's period, every row year must lie inside it, rows must not
+    repeat and count must equal the number of rows. Returns the row_count form or None.
+    """
+    period = count_period(question)
+    if not period or not isinstance(result, dict):
+        return None
+    try:
+        first, last = (int(x) for x in result["period"])
+        rows = [(str(year).strip(), str(name).strip()) for year, name in result["rows"]]
+        count = result["count"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if isinstance(count, bool) or not isinstance(count, int) or (first, last) != period:
+        return None
+    if count != len(rows) or len(set(rows)) != len(rows):
+        return None
+    if not all(re.fullmatch(r"\d{4}", year) and first <= int(year) <= last for year, _ in rows):
+        return None
+    return {"heading": str(result.get("heading") or ""), "period": [first, last], "rows": rows,
+            "count": count}
