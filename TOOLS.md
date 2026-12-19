@@ -44,6 +44,24 @@ Vor dem Verwerfen einer Spitze werden die Nachbarbilder (±2 s) zusätzlich gepr
 
 `gaia_agent/reliability.py` speichert lokal in SQLite nur technische Angaben: Host, Pfad ohne Query und Fragment, Fehlerart, HTTP-Status, Zeit, Dauer, letzte erfolgreiche Nutzung und Pausenende. Keine Seiteninhalte, Suchanfragen oder Antworten. HTTP 404/410 pausiert nur den Pfad (7 Tage), 401/403 den Pfad für 6 Stunden. Timeouts, Verbindungsfehler, HTTP 202/429 und 5xx pausieren den Host 120 bis 300 Sekunden, bei Folgefehlern verdoppelt bis höchstens eine Stunde; ein Erfolg hebt die Pause auf. Leere `find`-Treffer und intern blockierte Aufrufe zählen nicht. Ein pausierter Abruf wird ohne Anfrage als `source_paused` gemeldet. Abschalten mit `GAIA_SOURCE_HISTORY=off`, für Vergleichsläufe eine eigene Datei je Lauf setzen. `doctor` zeigt Pfad, aktive Pausen und Hosts.
 
+## Seitenabruf und Argumentprüfung (seit Lauf 11)
+
+`open_source` normalisiert jede URL (Schema und Host klein, mobile Wikipedia → Desktop, Standardport, Fragment und Tracking-Parameter entfernt, Query sortiert) und liest über `fetching.read_with_policy`:
+
+| Fehler | Reaktion |
+| --- | --- |
+| 500–504 | bis zu zwei Wiederholungen mit Backoff 0,5 s und 1 s |
+| Timeout | eine Wiederholung |
+| 429/202 | einmal warten, `Retry-After` höchstens 8 s, sonst 1 s |
+| leerer Inhalt | einmal im anderen Extraktionsmodus lesen (Volltext ↔ nur Tabellen, `extraction=alternative`, nicht bei `as_of`) |
+| 400/422 | keine Wiederholung, Hinweis: Argumente und URL prüfen |
+| 401/403/451 | keine Wiederholung, Hinweis: frei zugängliche Alternativquelle suchen; nach zwei gesperrten Pfaden wird der Host im Lauf pausiert (Zugriffsbeschränkungen werden nicht umgangen) |
+| 404/410 | Hinweis: neue URL recherchieren |
+
+Eine im Lauf gescheiterte URL wird 30 Minuten lang nicht erneut abgerufen („BLOCKED earlier failure in this run“). Erfolge und Fehler je Domain stehen in `diagnostics.domains` der Ergebnisse. Die Fehlermeldung nennt Status, Host, Anzahl der Versuche und die empfohlene Alternative; der Graph wiederholt solche Meldungen nicht noch einmal.
+
+Vor jedem Werkzeugaufruf prüft `toolcheck.check_arguments` die Argumente gegen das MCP-Schema. Unbekannte Namen (Tippfehler), fehlende Pflichtfelder und falsche Typen werden ohne Aufruf abgelehnt (`MODEL_ARGUMENT_ERROR`, Planer erhält die Meldung). Verlustfreie Umwandlungen („3“ → 3 bei Integer) werden als `argument_repair` protokolliert. `test-tools` prüft alle Schemas sowie gültige und ungültige Aufrufe offline, `test-tools --llm` die Auswahl und Argumente des lokalen Modells.
+
 ## Werkzeugdaten aufzeichnen und wiedergeben
 
 `scripts/tool_tape.py` umhüllt `fastmcp.Client.call_tool` und startet `python -m gaia_agent` aus einem wählbaren Checkout. `record` speichert jedes Werkzeugergebnis (auch Fehler), `replay` liefert nur Aufgezeichnetes (sonst Fehler „not recorded“), `replay-record` ruft Fehlendes live auf und ergänzt es. Modellaufrufe und Videobilder werden nicht aufgezeichnet. Die Bänder enthalten Seitentexte und bleiben lokal (`gaia-tapes/` ist von Git ausgenommen).

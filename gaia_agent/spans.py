@@ -8,6 +8,8 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from .headers import clean_headers
+
 STOP = set(
     """a an and are as at be been by did do does for from had has have how in is it its
     of on or that the their there this to was were what when where which who whom whose
@@ -249,16 +251,19 @@ def tables(text):
     found = {}
     for u in units(text):
         if u.kind == "header":
-            found[u.table] = {"header": cells(u.text), "rows": [], "positions": [],
+            raw = cells(u.text)
+            # Header labels are cleaned (duplicate labels, sort icons, entities); the raw
+            # labels and all data cells stay as read, so positions and quotes are unchanged.
+            found[u.table] = {"header": clean_headers(raw), "raw_header": raw, "rows": [], "positions": [],
                               "start": u.start, "heading": ""}
         elif u.kind == "row" and u.table in found:
             t = found[u.table]
             row = cells(u.text)
             if all(GENERIC_HEADER.match(h.strip()) for h in t["header"]):
                 if _is_label_row(row):
-                    t["header"], t["rows"], t["positions"] = row, [], []
+                    t["header"], t["raw_header"], t["rows"], t["positions"] = clean_headers(row), row, [], []
                 continue
-            if row == t["header"] or (len(t["header"]) >= 3 and sum(1 for c in row if c.strip()) <= 1):
+            if row == t["raw_header"] or row == t["header"] or (len(t["header"]) >= 3 and sum(1 for c in row if c.strip()) <= 1):
                 continue
             row = _align(row, t["header"])
             key = tuple(row)

@@ -16,15 +16,18 @@ from webagent.rowcheck import (
 
 from .checks import phrase_in
 from .errors import PlannerFormatError
+from .fetching import normalize_url
 from .pages import cutoff
 
 
 def action_key(tool, args):
     args = dict(args)
     if tool == "web_search":
-        args["query"] = " ".join(args["query"].split()).casefold()
+        # Punctuation that search engines ignore does not make a new search ("leader's?" == "leader s").
+        query = re.sub(r"[^\w\s\":.\-]+", " ", str(args["query"])).strip(" ?.")
+        args["query"] = " ".join(query.split()).casefold()
     if tool == "open_source":
-        u = urlsplit(canonical(args["url"]))
+        u = urlsplit(canonical(normalize_url(args["url"])))
         args["url"] = u._replace(
             query=urlencode(sorted(parse_qsl(u.query, keep_blank_values=True)))
         ).geturl()

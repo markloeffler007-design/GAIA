@@ -33,6 +33,22 @@ Für freie Fragen Ollama lokal starten (bei fehlendem Dienst in einem separaten 
 & $py -m pytest -q tests/test_autonomous.py::test_recovery
 ~~~
 
+### Ressourcen und Werkzeuge prüfen (seit Lauf 11)
+
+~~~powershell
+& $py -m gaia_agent doctor --dataset .\gaia20.json            # vollständige Ressourcenprüfung
+& $py -m gaia_agent doctor --dataset .\gaia20.json --strict   # Exitcode 1 bei fehlenden Ressourcen
+& $py -m gaia_agent doctor --dataset .\gaia20.json --no-probe # ohne Testbild an das Bildmodell
+& $py -m gaia_agent test-tools                                 # Werkzeuge und Argumentprüfung offline
+& $py -m gaia_agent test-tools --llm                           # Werkzeugauswahl mit dem lokalen Modell
+& $py -m gaia_agent test-tools --llm --model qwen3:4b
+& $py -m gaia_agent test-tools --llm --web                     # zusätzlich Such- und Seitenaufrufe live
+~~~
+
+`doctor --dataset` prüft Ollama (Erreichbarkeit, installierte Modelle je Rolle, Bildfähigkeit und einen echten Bildtest), lokale Anhänge, Videos (ffprobe und Dekodierprobe), FFmpeg/FFprobe, Tesseract, Stockfish, Python-Pakete, Download-Einstellungen und Schreibrechte. Jede Meldung trägt eine Fehlerklasse: `MISSING_RESOURCE` (Datei, Modell, Paket fehlt), `INFRASTRUCTURE_ERROR` (Dienst nicht erreichbar, Ordner nicht beschreibbar) oder `MODEL_REASONING_ERROR` (Bildmodell antwortet falsch). Mit `$env:GAIA_VIDEO_DOWNLOAD = "1"` lädt der Agent erlaubte Videos (yt-dlp, höchstens 720p und 150 MB) nach `GAIA_DATA`, prüft sie und verwendet nur vollständig dekodierbare Dateien. Ohne diese Einstellung wird kein Video geladen.
+
+`test-tools --llm` beendet sich mit Exitcode 2, wenn Ollama oder das Modell fehlt (Infrastruktur), und mit 1, wenn das Modell ein Werkzeug falsch wählt oder falsche Argumente liefert (Modellfehler). Die Fehlerklasse steht je Fall in der Ausgabe.
+
 [Architektur und Variablen](ARCHITECTURE.md) · [Werkzeuge](TOOLS.md) · [Benchmark](BENCHMARK.md) · [Stand und Grenzen](PROJECT_STATUS.md)
 
 Die folgenden Abschnitte beschreiben den bisherigen Webagenten mit eigenem Modellrouting und eigenen Downloadregeln.

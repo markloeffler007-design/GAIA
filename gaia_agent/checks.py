@@ -62,8 +62,8 @@ class Check:
     source: str = "code"
     action: dict | None = None
     repair: str = ""
-    # Machine-readable failure: MISSING_CITATION, WRONG_ENTITY_TYPE, WRONG_AGGREGATION,
-    # CONTRADICTION, MISSING_INFORMATION or FORMAT_ERROR. Control flow reads these fields,
+    # Machine-readable failure: MISSING_CITATION, MISATTRIBUTED_QUOTE, WRONG_ENTITY_TYPE,
+    # WRONG_AGGREGATION, WRONG_ROLE, CONTRADICTION, MISSING_INFORMATION or FORMAT_ERROR. Control flow reads these fields,
     # never the English reason text.
     code: str = ""
     required: list | None = None  # fact IDs that must be cited together (MISSING_CITATION)
@@ -212,10 +212,29 @@ def role_binding(text, answer, stem):
 
 def agent_names(text, stem):
     names = []
-    for m in re.finditer(r"\b" + re.escape(stem) + r"\w*(" + CONNECT + r")([A-Z][\w.'’-]+(?:\s+[A-Z][\w.'’-]+){0,2})", text):
+    # The role word may start a line ("Nominator(s): X"): its case is free, the name's is not.
+    for m in re.finditer(r"\b(?i:" + re.escape(stem) + r")\w*((?i:" + CONNECT + r"))([A-Z][\w.'’-]+(?:\s+[A-Z][\w.'’-]+){0,2})", text):
         if len(m[1]) <= 40:
             names.append(m[2])
     return names
+
+
+def agent_candidates(facts, p):
+    """Agents of the asked action ('Nominator(s): X', 'nominated by X') inside entries about the
+    topic, grouped by normalized name. Lines naming another action (promoted by) never count."""
+    out = {}
+    for f in primary(facts):
+        text = f["text"]
+        for a, b in entries(text):
+            block = text[a:b]
+            if not p["topic"] or not topic_in(block, p["topic"]):
+                continue
+            heading = block.split("\n", 1)[0].lstrip("# ").strip()
+            for name in agent_names(block, p["verb"]):
+                if not role_binding(block, name, p["verb"]):
+                    continue
+                out.setdefault(norm(name), []).append(dict(name=name, fact_id=f["id"], heading=heading))
+    return out
 
 
 def topic_in(block, topic):
@@ -315,7 +334,7 @@ def table_hint(cited, stem, topic):
     return out
 
 
-def check_agent(p, answer, cited, question=""):
+def check_agent(p, answer, cited, question="", opened=()):
     stem, topic = p["verb"], p["topic"]
     condition = f"answer is who {stem}ed the item, in the same entry as the topic"
     period = asked_period(question)
@@ -354,7 +373,9 @@ def check_agent(p, answer, cited, question=""):
     if seen_other:
         f, pos, line = seen_other
         hint = table_hint(cited, stem, topic)
-        for g in primary(cited):
+        cited_ids = {g["id"] for g in cited}
+        # The hint may come from any opened fact of the task: the right agent is often already read.
+        for g in primary(cited) + [g for g in primary(opened) if g["id"] not in cited_ids]:
             for a, b in entries(g["text"]):
                 if topic_in(g["text"][a:b], topic):
                     hint += agent_names(g["text"][a:b], stem)
@@ -676,15 +697,19 @@ def check_leader(p, answer, cited, facts):
         action = None
         if "fact_id" not in hint:
             # A page about the scope was read as prose: read its tables next, else search for one.
+            tabled = {canonical(str((f.get("arguments") or {}).get("url", ""))) for f in primary(facts)
+                      if (f.get("arguments") or {}).get("tables_only")}
             page = next((f for f in reversed(primary(facts)) if f.get("source") == "open_source"
                          and not (f.get("arguments") or {}).get("tables_only")
+                         and canonical(str((f.get("arguments") or {}).get("url", ""))) not in tabled
                          and all(t in norm(str((f.get("arguments") or {}).get("url", "")).replace("_", " "))
                                  for t in scope if t.isdigit())), None)
             action = ({"tool": "open_source", "arguments": {"url": f["arguments"]["url"], "tables_only": True}}
                       if (f := page) else
                       search_action(f"{p['member']} {p['scope']} {p['metric']} {p['target']} statistics",
                                     f"{p['scope']} {p['member']}"))
-        return Check(condition, "open", reason=found["reason"], next_step=step, action=action)
+        return Check(condition, "open", reason=found["reason"], next_step=step, action=action,
+                     code=found.get("code", ""))
     if found["ties"] > 1:
         return Check(condition, "open", found["fact_id"], reason=f"{found['ties']} rows tie on {found['metric_column']}",
                      next_step="find the tie rule or a more specific table")
@@ -1112,8 +1137,38 @@ def check_place(p, answer, cited):
                  next_step=f"find the sentence that says where it was {p['verb']}")
 
 
+def check_excluded_role(question, answer, cited):
+    """The answer is bound only to a role the question excludes (editor for author, CEO for
+    founder, promoter for nominator ...): contradicted with WRONG_ROLE. None when the evidence
+    binds the answer to the asked relation, or binds it to no role at all."""
+    from .frame import role_constraints
+
+    relation, excluded = role_constraints(question)
+    if not relation or not excluded or not answer.strip():
+        return None
+    wrong = []
+    for f in primary(cited):
+        text = f["text"]
+        if any(role_binding(text, answer, stem) for stem in relation):
+            return None
+        for stem, label in excluded.items():
+            units_ = role_binding(text, answer, stem)
+            if units_:
+                wrong.append((f, label, units_[0]))
+    if not wrong:
+        return None
+    f, label, u = wrong[0]
+    return Check(f"the answer has the asked role ({relation[0]}), not an excluded one", "contradicted", f["id"],
+                 u.start, u.text[:200], f"the evidence names the answer only as {label}", code="WRONG_ROLE",
+                 next_step=f"find who is named with the asked role ({relation[0]}) in the same source")
+
+
 def code_checks(question, p, answer, cited, facts, name=""):
     out = []
+    if not {"agent", "chain", "leader", "rank", "list", "aggregate"} & set(p):
+        wrong_role = check_excluded_role(question, answer, cited)
+        if wrong_role:
+            out.append(wrong_role)
     if "reply" in p:
         out += [c for c in [check_reply(p["reply"], answer, cited)] if c]
     if "place" in p:
@@ -1125,7 +1180,7 @@ def code_checks(question, p, answer, cited, facts, name=""):
     if "aggregate" in p:
         out.append(check_aggregate(p["aggregate"], answer, cited, facts, name))
     if "agent" in p:
-        out.append(check_agent(p["agent"], answer, cited, question))
+        out.append(check_agent(p["agent"], answer, cited, question, facts))
     if "role_noun" in p:
         out.append(check_role_noun(p["role_noun"], answer, cited))
     if "chain" in p:
@@ -1161,6 +1216,13 @@ def derive(question, p, facts):
             c = cands[0]
             return dict(answer=name_field(question, c["name"]), citations=[c["fact_id"]], method="role_sentence",
                         detail={"name": c["name"], "role": c["role"], "position": c["position"]})
+    if "agent" in p:
+        found = agent_candidates(pf, p["agent"])
+        if len(found) == 1:
+            # Every entry about the topic names the same agent of the asked action.
+            (name, hits), = found.items()
+            return dict(answer=hits[0]["name"], citations=[hits[0]["fact_id"]], method="agent_entry",
+                        detail={"heading": hits[0]["heading"][:80], "entries": len(hits)})
     if "aggregate" in p:
         plan = column_plan(facts)
         for f in reversed(pf):
@@ -1307,8 +1369,17 @@ def lookups(question, p, facts):
     return out
 
 
-def validate_quotes(conditions, cited):
-    """Model claims are checked against the text that was actually opened."""
+def validate_quotes(conditions, cited, opened=(), answer="", anchors=(), repairs=None):
+    """Model claims are checked against the text that was actually opened.
+
+    A quote that is not in its claimed fact is searched in the other opened facts
+    (quotes.relocate). A unique, meaning-preserving place in a cited fact corrects the ID
+    (logged in repairs); a place in an uncited opened fact becomes MISATTRIBUTED_QUOTE with
+    the fact IDs to cite, so the whole answer is checked again with them. Contradicted or
+    open claims are never changed.
+    """
+    from .quotes import CODE, relocate
+
     by_id = {f["id"]: f for f in primary(cited)}
     out = []
     for c in conditions:
@@ -1317,34 +1388,54 @@ def validate_quotes(conditions, cited):
                              reason="verifier marked it " + c.status, next_step=c.condition))
             continue
         f = by_id.get(c.fact_id)
-        if not f:
-            out.append(Check(c.condition, "open", c.fact_id, quote=c.quote[:200], source="model",
-                             reason=f"fact {c.fact_id} is not cited opened evidence",
+        pos = locate(c.quote, f["text"]) if f else -1
+        if pos >= 0:
+            out.append(Check(c.condition, "supported", c.fact_id, pos, c.quote[:200], source="model"))
+            continue
+        found = relocate(c.quote, c.fact_id, cited, opened, answer, c.condition, anchors)
+        if found and found["status"] == "moved":
+            if repairs is not None:
+                repairs.append(dict(code=CODE, condition=c.condition[:160], from_id=c.fact_id,
+                                    to_id=found["fact_id"], position=found["position"],
+                                    candidates=found["candidates"]))
+            out.append(Check(c.condition, "supported", found["fact_id"], found["position"], c.quote[:200],
+                             source="model", relation=f"quote moved from fact {c.fact_id}"))
+            continue
+        if found and found["status"] == "uncited":
+            out.append(Check(c.condition, "open", c.fact_id, quote=c.quote[:200], source="model", code=CODE,
+                             required=found["required"],
+                             reason=f"quote is in opened fact {found['fact_id']}, not in fact {c.fact_id}",
+                             next_step=f"cite fact {found['fact_id']} for this condition"))
+            continue
+        if found and found["status"] == "ambiguous":
+            ids = ", ".join(str(x["fact_id"]) for x in found["candidates"])
+            out.append(Check(c.condition, "open", c.fact_id, quote=c.quote[:200], source="model", code=CODE,
+                             reason=f"quote not in fact {c.fact_id}; found in facts {ids} with different context",
                              next_step=c.condition))
             continue
-        pos = locate(c.quote, f["text"])
-        if pos < 0:
-            out.append(Check(c.condition, "open", c.fact_id, quote=c.quote[:200], source="model",
-                             reason=f"quote not found in fact {c.fact_id}", next_step=c.condition))
-        else:
-            out.append(Check(c.condition, "supported", c.fact_id, pos, c.quote[:200], source="model"))
+        reason = (f"fact {c.fact_id} is not cited opened evidence" if not f
+                  else f"quote not found in fact {c.fact_id}")
+        out.append(Check(c.condition, "open", c.fact_id, quote=c.quote[:200], source="model",
+                         reason=reason, next_step=c.condition))
     return out
 
 
-def adjudicate(verdict, checks, frame_conditions, cited, doubt, answer=""):
+def adjudicate(verdict, checks, frame_conditions, cited, doubt, answer="", opened=(), repairs=None):
     """Accept only with model approval, no failed code check and no open model claim.
 
     One exception: the model approved overall but left a condition "open" while quoting
     opened text that holds the answer, and a code check already proves that answer. The
     model's hesitation then adds nothing the code did not check. Contradictions always block.
+    Quotes with a wrong fact ID are corrected only by validate_quotes (exact text, same meaning).
     """
-    model = validate_quotes(getattr(verdict, "conditions", []) or [], cited)
+    anchors = {c.fact_id for c in checks if c.status == "supported" and c.fact_id}
+    model = validate_quotes(getattr(verdict, "conditions", []) or [], cited, opened, answer, anchors, repairs)
     problems = [c for c in checks if c.status != "supported"]
     proven = bool(answer) and any(c.status == "supported" and c.fact_id for c in checks)
     by_id = {f["id"]: f for f in primary(cited)}
 
     def settled(c):
-        if not (proven and c.status == "open" and c.source == "model" and c.quote):
+        if not (proven and c.status == "open" and c.source == "model" and c.quote and not c.code == "MISATTRIBUTED_QUOTE"):
             return False
         f = by_id.get(c.fact_id)
         quote = c.quote.strip().strip('"\u201c\u201d')

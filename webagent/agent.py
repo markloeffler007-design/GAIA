@@ -12,6 +12,8 @@ from datetime import date
 from typing import Literal, TypedDict
 from urllib.parse import urlsplit
 
+import time
+
 import httpx
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
@@ -168,17 +170,29 @@ def prompt_content(prompt, data, num_ctx=None):
     if before <= budget:
         return content
 
+    # Evidence the task already depends on (open task, confirmed partial facts, the previous
+    # decision's citations) is trimmed last, so a cut never drops the proof of a found value.
+    protected = set()
+    task = payload.get("open_task") or {}
+    protected.update(i for i in (task.get("evidence") or []) if isinstance(i, int))
+    protected.update(x.get("fact_id") for x in payload.get("partial_facts") or [] if isinstance(x, dict))
+    previous = payload.get("previous") or {}
+    if isinstance(previous, dict):
+        protected.update(i for i in previous.get("citations") or [] if isinstance(i, int))
     for key in ("facts", "evidence"):
         if not payload.get(key):
             continue
         facts = payload[key] = list(payload[key])
-        for i, fact in enumerate(facts[:-1]):
-            if tokens(content) <= budget:
-                break
-            facts[i] = {k: fact[k] for k in ("id", "source", "arguments", "revision_timestamp",
-                                             "snapshot_date") if k in fact}
-            facts[i]["text"] = fact.get("text", "")[:300]
-            content = encode()
+        for keep in (True, False):
+            for i, fact in enumerate(facts[:-1]):
+                if tokens(content) <= budget:
+                    break
+                if keep and fact.get("id") in protected or len(fact.get("text", "")) <= 300:
+                    continue
+                facts[i] = {k: fact[k] for k in ("id", "source", "arguments", "revision_timestamp",
+                                                 "snapshot_date") if k in fact}
+                facts[i]["text"] = fact.get("text", "")[:300]
+                content = encode()
     if tokens(content) > budget and payload.get("tools"):
         payload["tools"] = {
             name: {"description": spec.get("description", "")[:100],
@@ -192,7 +206,9 @@ def prompt_content(prompt, data, num_ctx=None):
             content = encode()
     for key in ("facts", "evidence"):
         while tokens(content) > budget and len(payload.get(key, [])) > 1:
-            payload[key].pop(0)
+            items = payload[key]
+            drop = next((i for i, f in enumerate(items[:-1]) if f.get("id") not in protected), 0)
+            items.pop(drop)
             content = encode()
     if tokens(content) > budget:
         for key in ("previous", "feedback", "blocked_actions"):
@@ -217,7 +233,7 @@ def prompt_content(prompt, data, num_ctx=None):
             content = json.dumps(payload, ensure_ascii=False)
     if trace is not None:
         trace.append(dict(action="context_trim", before=round(before), after=round(tokens(content)),
-                          budget=int(budget), ratio=ratio))
+                          budget=int(budget), ratio=ratio, protected=sorted(i for i in protected if i is not None)))
     if tokens(content) > budget:
         raise ValueError("Kontextbudget trotz Kürzung überschritten.")
     return content
@@ -253,14 +269,17 @@ async def generate(model: str, prompt: str, data: dict, schema: type[Schema], *,
                 + json.dumps(payload["format"])
             )
         async def send():
+            started = time.monotonic()
             response = await http.post(url, json=payload)
             trace = usage_log.get()
             if response.is_success and trace is not None:
                 body = response.json()
                 count = body.get("prompt_eval_count")
                 size = payload["options"]["num_ctx"]
+                # Duration and phase (schema) per model call, for per-phase run times.
                 trace.append(dict(action="usage", model=model, prompt=count,
-                                  completion=body.get("eval_count")))
+                                  completion=body.get("eval_count"), phase=schema.__name__,
+                                  duration_ms=round((time.monotonic() - started) * 1000)))
                 if count is not None and count >= size * 0.95:
                     trace.append(dict(action="context_overflow", model=model,
                                       prompt_eval_count=count, num_ctx=size))

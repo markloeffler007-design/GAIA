@@ -3,7 +3,8 @@
     python scripts/recheck_run.py gaia-runs/<run>/events.jsonl gaia-runs/<run>/results.jsonl
 
 For every task (last attempt, split at "start"), the opened evidence from the events and the
-released answer from the results go through code_checks and derive. The output names only
+released answer from the results go through code_checks and derive. Recorded model verdicts
+are adjudicated again with the current code (quote locations, citation repairs). The output names only
 statuses and booleans, never answers or page text, so it can be shared. No model is called.
 Run it once with an old checkout (PYTHONPATH=<old>) and once with the new one to compare.
 """
@@ -31,18 +32,60 @@ def attempts(events):
             t["facts"][ev["id"]] = ev
         if e.get("action") == "verify" and e.get("supported") and e.get("citations"):
             t["citations"] = e["citations"]
+        if e.get("action") == "verify" and e.get("method") != "code" and "conditions" in e:
+            # A recorded model verdict, kept for re-adjudication with the current code.
+            t.setdefault("verdicts", []).append(dict(e, known=sorted(t["facts"])))
     return tasks
+
+
+def readjudicate(t, p, facts, answer_of):
+    """Recorded model verdicts adjudicated again with the current code (no model call).
+
+    A model claim recorded as "quote not found" was a supported claim with an unlocated quote;
+    it is restored as supported, so that the current quote check decides again."""
+    from types import SimpleNamespace
+
+    from gaia_agent.checks import ConditionCheck, adjudicate, code_checks
+
+    out = []
+    for v in t.get("verdicts", []):
+        opened = [f for f in facts if f["id"] in v["known"]]
+        cited = [f for f in opened if f["id"] in v["citations"]]
+        if len(cited) != len(set(v["citations"])):
+            # Evidence that is not in the event log (question text, attachments): not replayable.
+            out.append(dict(recorded=None, now=None, replayable=False))
+            continue
+        answer = answer_of(v)
+        claims = []
+        for c in v.get("conditions", []):
+            if c.get("source") != "model":
+                continue
+            status = "supported" if str(c.get("reason", "")).startswith("quote not found") else c["status"]
+            claims.append(ConditionCheck(condition=c["condition"][:200], status=status,
+                                         fact_id=c.get("fact_id") or 0, quote=str(c.get("quote", ""))[:300]))
+        verdict = SimpleNamespace(supported=v.get("supported"), complete=v.get("complete"), conditions=claims)
+        checks = code_checks(t["question"], p, answer, cited, opened, t["file"]) if answer else []
+        repairs = []
+        try:
+            ok, _, _ = adjudicate(verdict, checks, [], cited, None, answer, opened=opened, repairs=repairs)
+        except TypeError:  # an older checkout (PYTHONPATH=<old>) without quote relocation
+            ok, _, _ = adjudicate(verdict, checks, [], cited, None, answer)
+        out.append(dict(recorded=bool(v.get("supported") and v.get("complete") and not
+                                      any(c.get("status") != "supported" for c in v.get("conditions", []))),
+                        now=ok, quote_repairs=len(repairs)))
+    return out
 
 
 def main(events, results):
     from gaia_agent.checks import code_checks, derive
     from gaia_agent.frame import frame_question
 
-    released = {}
+    released, drafts = {}, {}
     for line in Path(results).read_text(encoding="utf-8").splitlines():
         if line.strip():
             r = json.loads(line)
             released[r["task_id"]] = r.get("answer", "") if r.get("status") == "ok" else ""
+            drafts[r["task_id"]] = r.get("draft", "")
     out = []
     for k, t in attempts(events).items():
         facts = [t["facts"][i] for i in sorted(t["facts"])]
@@ -62,6 +105,9 @@ def main(events, results):
                 row["derived"] = None if not d else (d["answer"] == answer if answer else "candidate")
             except Exception as exc:  # noqa: BLE001
                 row["derived"] = f"error {type(exc).__name__}"
+        if t.get("verdicts") and p:
+            draft = drafts.get(k, "")
+            row["verdicts"] = readjudicate(t, p, facts, lambda v: answer or draft)
         out.append(row)
     print(json.dumps(out, indent=1))
 

@@ -7,28 +7,8 @@ row can never be combined with a selection made on another row.
 import re
 from decimal import Decimal, InvalidOperation
 
+from .headers import METRICS, column  # noqa: F401 - shared header logic (computation and checks)
 from .spans import norm, tables, terms
-
-# Common statistic names and their abbreviations in sports tables.
-METRICS = {
-    "walks": ["bb", "walks", "bases on balls", "base on balls"],
-    "at bats": ["ab", "at bats", "at-bats", "at bat"],
-    "hits": ["h", "hits"],
-    "home runs": ["hr", "home runs", "homers"],
-    "runs batted in": ["rbi", "runs batted in"],
-    "runs": ["r", "runs"],
-    "strikeouts": ["so", "k", "strikeouts"],
-    "stolen bases": ["sb", "stolen bases"],
-    "games": ["g", "gp", "games", "games played"],
-    "goals": ["g", "gls", "goals"],
-    "assists": ["a", "ast", "assists"],
-    "points": ["pts", "p", "points"],
-    "wins": ["w", "wins"],
-    "losses": ["l", "losses"],
-    "athletes": ["athletes", "competitors", "number of athletes", "no. of athletes"],
-    "saves": ["sv", "saves"],
-    "innings": ["ip", "innings pitched", "innings"],
-}
 
 # States that no longer exist, with the years they existed. Renamed states that
 # continue to exist (e.g. a new official name) are deliberately not listed.
@@ -59,22 +39,6 @@ def number(cell):
         return Decimal(text) if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", text) else None
     except InvalidOperation:
         return None
-
-
-def column(header, name):
-    """Index of the column that names the requested statistic, or None."""
-    wanted = norm(name).strip()
-    names = METRICS.get(wanted) or next(
-        (v for k, v in METRICS.items() if k in wanted or wanted in v), [wanted]
-    )
-    folded = [norm(h).strip(" .") for h in header]
-    for alias in names:
-        if alias in folded:
-            return folded.index(alias)
-    for i, h in enumerate(folded):
-        if len(wanted) > 3 and (wanted in h or h in names):
-            return i
-    return None
 
 
 def name_column(header):
@@ -168,6 +132,7 @@ def leader(facts, metric, target, extreme, scope_terms=(), unit=""):
     best = None
     reasons = []
     codes = []
+    unmatched = []  # headers of opened tables without both requested columns
     years = [s for s in scope_terms if re.fullmatch(r"1[89]\d\d|20\d\d", s)]
     for f in joined_pages(facts):
         source = norm(" ".join(str(f.get(k, "")) for k in ("url", "title")) + " " + f.get("text", "")[:400])
@@ -175,6 +140,7 @@ def leader(facts, metric, target, extreme, scope_terms=(), unit=""):
         for t in found:
             m, c = column(t["header"], metric), column(t["header"], target)
             if m is None or c is None or m == c:
+                unmatched.append(t["header"])
                 continue
             # Rows split off by a gap in the text form a "table" whose header is a data row:
             # the table above is then only partly visible.
@@ -239,6 +205,11 @@ def leader(facts, metric, target, extreme, scope_terms=(), unit=""):
     out = {"reason": "; ".join(reasons) or f"no opened table has columns for {metric} and {target}"}
     if codes:
         out["code"] = "WRONG_ENTITY_TYPE" if "WRONG_ENTITY_TYPE" in codes else codes[0]
+    elif unmatched and not reasons:
+        # Tables were read, but no header names both statistics: a parser or source-format
+        # problem (prepare the data again), not missing research.
+        out["code"] = "COLUMNS_NOT_FOUND"
+        out["headers"] = [h[:12] for h in unmatched[:3]]
     return out
 
 
