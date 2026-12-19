@@ -21,6 +21,7 @@ from webagent.heuristics import enabled
 
 from .core import models, solve
 from .errors import UnsupportedAttachmentError, failure
+from .failures import classify_event, final_cause
 
 
 def folder(run):
@@ -343,7 +344,8 @@ async def execute(root):
                             counts[field] += e[field]
             append(
                 root / "results.jsonl",
-                dict(**row, seconds=time.monotonic() - start, counts=counts),
+                dict(**row, seconds=time.monotonic() - start, counts=counts,
+                     diagnostics=task_diagnostics(row, trace)),
             )
 
             print(
@@ -352,6 +354,37 @@ async def execute(root):
 
     await asyncio.gather(*(one(i, t) for i, t in enumerate(cfg["tasks"], 1)))
     return evaluate(root)
+
+
+TECHNICAL = {"MISSING_RESOURCE", "INFRASTRUCTURE_ERROR", "TIMEOUT"}
+
+
+def task_diagnostics(row, trace):
+    """Final failure class, failure classes of events, tool success per tool and domain, repairs,
+    model and tool time per phase. No answers, questions or page text."""
+    tools_, domains, phases, classes = {}, {}, Counter(), Counter()
+    repairs = Counter()
+    for e in trace:
+        action = e.get("action")
+        if action == "tool":
+            name = e.get("tool") or "?"
+            t = tools_.setdefault(name, {"ok": 0, "failed": 0})
+            t["ok" if e.get("success") else "failed"] += 1
+            if e.get("host"):
+                d = domains.setdefault(e["host"], {"ok": 0, "failed": 0})
+                d["ok" if e.get("success") else "failed"] += 1
+            phases["tool_ms"] += int(e.get("duration_ms") or 0)
+        elif action == "usage":
+            phases["model_ms:" + str(e.get("phase") or "other")] += int(e.get("duration_ms") or 0)
+        elif action in ("repair_citations", "repair_quote", "repair_answer", "argument_repair", "section_jump",
+                        "reserved_correction", "derive"):
+            repairs[action] += 1
+        cls = classify_event(e)
+        if cls:
+            classes[cls] += 1
+    return dict(failure_class=final_cause(row, trace), error_classes=dict(classes), tools=tools_,
+                domains=domains, repairs=dict(repairs), phases_ms=dict(phases),
+                context_trims=sum(e.get("action") == "context_trim" for e in trace))
 
 
 def evaluate(root, gold=None):
@@ -382,6 +415,37 @@ def evaluate(root, gold=None):
         "timeout_rate": sum(r["status"] == "timeout" for r in latest.values())
         / len(times),
     }
+    # Answer rate, unanswered tasks and technical failures are reported apart; accuracy needs gold.
+    answered = [r for r in latest.values() if r["status"] == "ok" and str(r.get("answer", "")).strip()]
+    diags = [r.get("diagnostics") or {} for r in latest.values()]
+    failure_classes = Counter(d.get("failure_class") for d in diags if d.get("failure_class"))
+    tool_totals, domain_totals, phase_totals, repair_totals = {}, {}, Counter(), Counter()
+    for d in diags:
+        for name, c in (d.get("tools") or {}).items():
+            t = tool_totals.setdefault(name, {"ok": 0, "failed": 0})
+            t["ok"] += c.get("ok", 0)
+            t["failed"] += c.get("failed", 0)
+        for host, c in (d.get("domains") or {}).items():
+            t = domain_totals.setdefault(host, {"ok": 0, "failed": 0})
+            t["ok"] += c.get("ok", 0)
+            t["failed"] += c.get("failed", 0)
+        phase_totals.update(d.get("phases_ms") or {})
+        repair_totals.update(d.get("repairs") or {})
+    m.update(
+        answered=len(answered),
+        unanswered=len(times) - len(answered),
+        answer_rate=len(answered) / len(times),
+        technical_failures=sum(v for k, v in failure_classes.items() if k in TECHNICAL),
+        failure_classes=dict(failure_classes),
+        tool_success={k: dict(v, rate=ratio(v["ok"], v["ok"] + v["failed"])) for k, v in sorted(tool_totals.items())},
+        domains=dict(sorted(domain_totals.items(), key=lambda kv: -kv[1]["failed"])[:20]),
+        phases_ms=dict(phase_totals),
+        repairs=dict(repair_totals),
+    )
+    config = load(root / "config.json")
+    meta = config.get("metadata") or {}
+    m["model_config"] = dict(roles=config.get("models"), commit=meta.get("commit"), dirty=meta.get("dirty"),
+                             num_ctx=meta.get("num_ctx"), num_predict=meta.get("num_predict"))
     if gold:
         refs = load(gold)
         first = {r["task_id"]: r for r in reversed(rows)}
@@ -396,7 +460,11 @@ def evaluate(root, gold=None):
                 len(group),
             )
 
+        graded = [r for r in answered if r["task_id"] in refs]
+        correct = sum(r["answer"].strip() == str(refs[r["task_id"]]).strip() for r in graded)
         m.update(
+            correct=correct,
+            wrong_answers=len(graded) - correct,
             scoring="exact-match",
             accuracy=score(list(latest.values())),
             pass_at_1=score(list(first.values())),
@@ -419,10 +487,10 @@ def report(root, baseline=None, gold=None):
     With an authorized gold file, answers are compared by local exact match only. That
     is not the official scorer. Without gold, correctness stays unknown.
     """
-    latest = {r["task_id"]: r for r in records(root)}
+    latest = backfill(root, {r["task_id"]: r for r in records(root)})
     if not latest:
         raise ValueError("Empty run")
-    before = {r["task_id"]: r for r in records(baseline)} if baseline else {}
+    before = backfill(baseline, {r["task_id"]: r for r in records(baseline)}) if baseline else {}
     refs = load(gold) if gold else {}
     rows = []
     summary = Counter()
@@ -435,6 +503,7 @@ def report(root, baseline=None, gold=None):
             repeats=c.get("duplicate", 0) + c.get("repeat_rejection", 0),
             code_rejections=c.get("verify_override", 0), tool_calls=c.get("tool", 0),
             late_accept=bool(c.get("late_accept", 0)),
+            failure_class=(r.get("diagnostics") or {}).get("failure_class"),
         )
         if k in before:
             b = before[k]
@@ -472,11 +541,35 @@ def report(root, baseline=None, gold=None):
         model_calls=sum(r["model_calls"] for r in rows), tokens=sum(r["tokens"] for r in rows),
         tool_calls=sum(r["tool_calls"] for r in rows), late_accepts=sum(r["late_accept"] for r in rows),
         open_seconds=round(sum(r["seconds"] for r in rows if not r["answer"].strip()), 1),
+        failure_classes=dict(Counter(r["failure_class"] for r in rows if r.get("failure_class"))),
+        technical_failures=sum(r.get("failure_class") in TECHNICAL for r in rows),
         metadata=load(root / "config.json").get("metadata", {}) if (root / "config.json").exists() else {},
         rows=rows,
     )
     save(root / "report.json", result)
     return result
+
+
+def backfill(root, latest):
+    """Diagnostics for results recorded before they existed, rebuilt from events.jsonl."""
+    missing = {k for k, r in latest.items() if "diagnostics" not in r}
+    path = Path(root) / "events.jsonl"
+    if not missing or not path.exists():
+        return latest
+    traces = {}
+    with path.open(encoding="utf8") as events:
+        for line in events:
+            record = json.loads(line)
+            k = record.get("task_id")
+            if k not in missing:
+                continue
+            e = record["event"]
+            if e.get("action") == "start":
+                traces[k] = []  # only the last attempt counts
+            traces.setdefault(k, []).append(e)
+    for k in missing:
+        latest[k] = dict(latest[k], diagnostics=task_diagnostics(latest[k], traces.get(k, [])))
+    return latest
 
 
 def tasks_from_run(root):

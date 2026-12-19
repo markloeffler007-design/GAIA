@@ -51,6 +51,41 @@ Für visuelle Artenzählungen eine erlaubte MP4 unter `GAIA_DATA/VIDEO_ID.mp4` b
 
 `python -m gaia_agent diagnose --run-id demo` liest vorhandene Ergebnisse und Ereignisse ohne Modellaufrufe und ohne Antworten auszugeben. Die Anzeige enthält nur den letzten Versuch je Aufgabe. Bei älteren Protokollen prüft sie abgelehnte Rechenausdrücke erneut mit dem lokalen Parser. Fehlende Ereignisse lassen sich nicht rekonstruieren. Neue Läufe melden Start und Ende jeder Aufgabe auf stderr. Das Ende wegen Schrittlimit oder Stillstand ist als stop-Ereignis erkennbar. Ein fehlgeschlagener Werkzeugaufruf kann durch Neuplanung korrigiert werden.
 
+## Vergleich nach Lauf 11
+
+Lauf 11 (a7fcb97) ist die Ausgangsbasis. Unter `runs\` den Ordner von Lauf 11 als `lauf11` ablegen (results.jsonl und events.jsonl reichen; `report` ergänzt die Diagnosen alter Läufe aus den Ereignissen). Zuerst Ressourcen prüfen: Ein fehlendes Video ist ein Infrastrukturfehler, kein Modellfehler.
+
+```powershell
+cd C:\GAIA
+git pull
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m gaia_agent doctor
+python -m gaia_agent doctor --dataset .\gaia20.json --strict
+python -m gaia_agent test-tools
+python -m pytest -q
+python -m gaia_agent test-tools --web
+
+$textModel = "qwen3:4b"
+foreach ($role in "MODEL","PLAN_MODEL","REASONING_MODEL","REVIEW_MODEL","RESEARCH_MODEL","EXTRACTION_MODEL","ANALYZER_MODEL") {
+  Set-Item -Path "Env:$role" -Value $textModel }
+$env:VISION_MODEL = "qwen2.5vl:3b"
+python -m gaia_agent test-tools --llm --model qwen3:4b
+
+# Video nur bei eigener Entscheidung laden lassen (yt-dlp, höchstens 720p/150 MB), sonst MP4 unter gaia-files ablegen
+$env:GAIA_VIDEO_DOWNLOAD = "1"
+python -m gaia_agent doctor --dataset .\gaia20.json --strict
+
+python -m gaia_agent benchmark --dataset .\gaia20.json --mode auto --jobs 1 --run-id lauf12
+python -m gaia_agent report --run-id lauf12 --baseline lauf11
+python -m gaia_agent diagnose --run-id lauf12
+# nur mit autorisierter lokaler Referenzdatei: richtige und falsche Antworten getrennt
+python -m gaia_agent report --run-id lauf12 --baseline lauf11 --gold ..\private\gaia20-gold.json
+python scripts\recheck_run.py runs\lauf12\events.jsonl runs\lauf12\results.jsonl
+```
+
+`report` zeigt jetzt Antwortquote (`answer_rate`), unbeantwortete Aufgaben, technische Fehler (`technical_failures`: fehlende Ressourcen, Infrastruktur, Quellenzugriff, Timeout) getrennt von inhaltlichen Fehlerklassen (`failure_classes`), Werkzeugerfolg je Werkzeug, Fehler je Domain, Zeit je Phase und Modellschema, Reparaturen sowie Modellkonfiguration und Git-Commit. Richtige und falsche Antworten (`correct`, `wrong_answers`) nur mit `--gold`. Die 16 Fehlerklassen stehen in `gaia_agent/failures.py`.
+
 ## Vergleich nach Lauf 10
 
 Erst alter und neuer Code mit denselben 20 Aufgaben, Dateien, Werkzeugdaten, Budgets und Modellen, dann Live-Recherche getrennt. Jede Gruppe bekommt eine neue Run-ID; Lauf 10 bleibt der historische Vergleich. `LAUF10` durch den Ordnernamen des Laufs 10 unter `runs\` ersetzen. Die Quellenhistorie ist für den A/B-Vergleich aus, damit beide Seiten denselben Zustand haben.

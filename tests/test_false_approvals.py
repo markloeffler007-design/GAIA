@@ -237,6 +237,9 @@ async def test_positive_control_is_released(monkeypatch, q, pages, wrong, right)
 
 @pytest.mark.asyncio
 async def test_identical_rejection_is_not_checked_again(monkeypatch):
+    # Code derivation of the agent (core.derive) would answer at once; switch it off here to
+    # test the rejection store alone (the derivation has its own tests in test_run11_*).
+    monkeypatch.setattr(core, "derive", lambda *a, **k: None)
     calls = []
     result, trace = await run(monkeypatch, NOM_Q, {"https://example.org/log": NOM_LOG},
                               "Odile Varga", [1], calls)

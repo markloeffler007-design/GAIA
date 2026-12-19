@@ -23,6 +23,11 @@ class QuestionFrame(Schema):
     steps: list[str] = Field(default_factory=list, max_length=6)
     selection: str = Field(default="", max_length=160)
     output_format: str = Field(default="", max_length=160)
+    # Structured task conditions, used in planning, research, extraction, answer and verification.
+    answer_type: str = Field(default="", max_length=40)
+    relation: str = Field(default="", max_length=120)
+    excluded_roles: list[str] = Field(default_factory=list, max_length=6)
+    required_evidence: list[str] = Field(default_factory=list, max_length=4)
 
     @classmethod
     def model_json_schema(cls, *args, **kwargs):
@@ -210,6 +215,72 @@ def patterns(q, name=""):
     return found
 
 
+# Roles that are easily confused with the asked one. relation: stems that bind the answer to the
+# asked role; excluded: stems of the confusable roles (with a readable label). Only sentence
+# structures and role words, never names or task data.
+ROLE_RULES = [
+    (r"\bnominat", dict(relation=["nominat"], excluded={"promot": "promoter (promoted by)",
+                                                          "review": "reviewer", "clos": "closer"})),
+    (r"\bpromot(?:ed|er)\b", dict(relation=["promot"], excluded={"nominat": "nominator"})),
+    (r"\b(?:who wrote|written by|author of|who (?:is|was) the author)\b",
+     dict(relation=["author", "writ", "wrote"], excluded={"edit": "editor", "publish": "publisher",
+                                                          "translat": "translator", "illustrat": "illustrator"})),
+    (r"\b(?:who edited|edited by|editor of|who (?:is|was) the editor)\b",
+     dict(relation=["edit"], excluded={"author": "author", "publish": "publisher"})),
+    (r"\b(?:who published|publisher of)\b", dict(relation=["publish"], excluded={"author": "author",
+                                                                                     "edit": "editor"})),
+    (r"\b(?:who founded|founder of|co-?founded)\b",
+     dict(relation=["found", "co-found"], excluded={"ceo": "chief executive (CEO)", "chief executive": "chief executive",
+                                                    "president": "president", "chair": "chairman"})),
+    (r"\b(?:ceo|chief executive)\b", dict(relation=["ceo", "chief executive"], excluded={"found": "founder"})),
+    (r"\b(?:who directed|director of)\b", dict(relation=["direct"], excluded={"produc": "producer",
+                                                                                 "screenwrit": "screenwriter"})),
+    (r"\b(?:who composed|composer of)\b", dict(relation=["compos"], excluded={"lyric": "lyricist",
+                                                                                 "perform": "performer"})),
+    (r"\b(?:voice actor|voiced|dubbed|dubbing)\b", dict(relation=["voice", "dub"], excluded={})),
+    (r"\b(?:actor|actress)\b.*\b(?:played|portrayed)\b", dict(relation=["play", "portray", "as"],
+                                                                  excluded={"voice": "voice actor (dubbing)",
+                                                                            "dub": "voice actor (dubbing)"})),
+]
+
+
+def role_constraints(q):
+    """(relation stems, excluded stems with labels) for the first role rule the question matches."""
+    text = " ".join(q.split())
+    for pattern, rule in ROLE_RULES:
+        if re.search(pattern, text, re.I):
+            excluded = dict(rule["excluded"])
+            # A role the question itself names is never excluded ("voice actor who played ...").
+            excluded = {k: v for k, v in excluded.items() if not re.search(r"\b" + re.escape(k), text, re.I)}
+            return rule["relation"], excluded
+    return [], {}
+
+
+def answer_type(q, p):
+    text = " ".join(q.split())
+    if "list" in p or "ingredients" in p or re.search(r"comma[- ]separated|\blist\b", text, re.I):
+        return "list"
+    if "leader" in p or re.search(r"^\s*(?:how many|how much)\b|\bnumber of\b", text, re.I):
+        return "number"
+    if "rank" in p and p["rank"]["code"]:
+        return "code"
+    if "rank" in p:
+        return p["rank"]["entity"]
+    if re.search(r"\b(?:first name|last name|surname|given name|full name)\b|^\s*who\b|\bwhose\b|"
+                 r"^\s*(?:which|what) (?:actor|actress|person|player|author|writer|artist|singer|composer|director|"
+                 r"scientist|politician|athlete|pitcher|editor|founder)\b", text, re.I):
+        return "person"
+    if re.search(r"^\s*where\b|\bwhich (?:city|place|town|location)\b|\bcity name\b", text, re.I):
+        return "place"
+    if re.search(r"\bwhich country\b|\bwhat country\b", text, re.I):
+        return "country"
+    if re.search(r"^\s*when\b|\b(?:what|which) (?:year|date)\b", text, re.I):
+        return "date"
+    if re.search(r"\bcode\b", text, re.I):
+        return "code"
+    return ""
+
+
 def frame_question(q, name=""):
     """Deterministic frame. Fields stay empty when the sentence gives no clear value."""
     p = patterns(q, name)
@@ -271,6 +342,37 @@ def frame_question(q, name=""):
         f["steps"] += ["classify every column header against the question's category",
                        "sum every data row of the included columns; skip total rows"]
         f["conditions"].append("the total covers every data row of every included column")
+    f["answer_type"] = answer_type(q, p)
+    relation, excluded = role_constraints(q)
+    if "agent" in p:
+        f["relation"] = p["agent"]["verb"] + "ed (the agent of this action)"
+    elif "chain" in p:
+        f["relation"] = f"role played in {p['chain']['target']}"
+    elif "leader" in p:
+        lp = p["leader"]
+        f["relation"] = f"{lp['target']} in the row of the {lp['member']} with the {lp['extreme']} {lp['metric']}"
+    elif "role_noun" in p:
+        f["relation"] = "described as " + p["role_noun"]["role"]
+    elif "place" in p:
+        f["relation"] = "place where it was " + p["place"]["verb"]
+    elif relation:
+        f["relation"] = relation[0]
+    f["excluded_roles"] = list(dict.fromkeys(excluded.values()))[:6]
+    if "leader" in p:
+        f["excluded_roles"] = (f["excluded_roles"] + (["team totals or league rows"] if p["leader"]["unit"] == "individual"
+                                                      else ["individual player rows"]))[:6]
+    evidence = []
+    if "agent" in p:
+        evidence.append(f"an opened entry about the topic that names the answer as the one who {p['agent']['verb']}ed it")
+    if "leader" in p:
+        evidence.append("one opened table row with both columns, from a complete table of the compared rows")
+    if "role_noun" in p:
+        evidence.append("a body-text sentence that links the person to the role")
+    if "place" in p:
+        evidence.append("the sentence that names the place")
+    if "chain" in p:
+        evidence.append("both links of the chain, each in an opened source")
+    f["required_evidence"] = (evidence or ["an opened source sentence or table row that states the answer"])[:4]
     return QuestionFrame(**{k: v[:8] if isinstance(v, list) else v for k, v in f.items()}), p
 
 

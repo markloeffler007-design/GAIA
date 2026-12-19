@@ -23,6 +23,8 @@ from webagent.research import fact_chars, usable_url
 from webagent.server import calculate, web_search
 
 from .errors import ToolError
+from .fetching import normalize_url, read_with_policy
+from .headers import clean_headers
 from .pages import cutoff, end_date, outline, read_text, window
 
 app = FastMCP("GAIA")
@@ -70,7 +72,9 @@ async def open_source(
         raise ToolError("Invalid source")
     entry = dict(tables_only=tables_only, as_of=end_date(as_of) if as_of else cutoff(focus))
     try:
-        text = await read_text(url, entry)
+        # Normalized URL, status-specific retries, failed-URL cache and domain statistics.
+        text, filled = await read_with_policy(read_text, normalize_url(url), entry)
+        entry.update(filled)
     except ToolError:
         raise
     except (TimeoutError, httpx.TimeoutException) as exc:
@@ -141,7 +145,7 @@ def matching_rows(text, needle, key_column):
                  if line.startswith("| ") and line.endswith(" |")]
         if len(lines) < 3 or lines[1][0] != "---":
             continue
-        header = lines[0]
+        header = clean_headers(lines[0])
         keys = {normalized(key_column)} if key_column else NUMBER_HEADERS
         key = next((h for h in header if normalized(h) in keys), None)
         rows = [dict(zip(header, row)) for row in lines[2:]]

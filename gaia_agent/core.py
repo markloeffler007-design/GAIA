@@ -47,6 +47,10 @@ from .errors import (
 )
 from .memory import recall, schedule
 from .reliability import history as source_history
+from .resources import MissingResource, download_enabled, ensure_video
+from .toolcheck import check_arguments
+from .fetching import host_of
+from .failures import STRATEGY, category as failure_category, fingerprint, seen_content, strategy as next_strategy
 from .pages import cutoff
 from .roster import is_pitchers, linked_profiles, official_rows
 from .classify import PROPERTY_PROMPT, VEGETABLE_PARTS, PropertyVotes, classify, classify_parts
@@ -242,13 +246,17 @@ def evidence_version(facts):
     return sum(f.get("source") != "web_search" for f in facts)
 
 
-def remember_rejection(rejected, answer, version, citations=None, reason="", code=""):
-    """Record one rejected attempt: answer value, normalized citation set and evidence version."""
+def remember_rejection(rejected, answer, version, citations=None, reason="", code="", evidence=None,
+                       repairs=()):
+    """Record one rejected attempt: answer value, normalized citation set, evidence version,
+    fingerprint of the cited text, cause code, cause category and the repairs already tried."""
     key = norm(answer)
     entry = dict(rejected.get(key) or {})
     attempts = list(entry.get("attempts") or [])
     attempts.append(dict(version=version, citations=sorted(set(citations)) if citations is not None else None,
-                         code=code or ""))
+                         code=code or "", category=failure_category(code),
+                         **({"fingerprint": evidence} if evidence else {}),
+                         **({"repairs": list(repairs)[:4]} if repairs else {})))
     entry.update(answer=answer[:200], version=version, reason=reason[:200], code=code or "", attempts=attempts[-6:])
     rejected[key] = entry
     return rejected
@@ -279,14 +287,18 @@ def forbidden_answers(rejected, limit=6):
     return out[:limit]
 
 
+CITATION_CODES = {"MISSING_CITATION", "MISATTRIBUTED_QUOTE"}
+
+
 def citation_repair(problems, facts, citations):
-    """Fact IDs to add when every failed check is a proven but uncited relation.
+    """Fact IDs to add when every failed check is a proven but uncited relation
+    (MISSING_CITATION) or a correct quote under an uncited fact ID (MISATTRIBUTED_QUOTE).
 
     The IDs must belong to this task's evidence and be opened, nonempty sources. Returns
     the IDs to add, or None when the failure is not a pure citation problem.
     """
     hard = [c for c in problems if c.status != "supported"]
-    if not hard or any(c.code != "MISSING_CITATION" or not c.required for c in hard):
+    if not hard or any(c.code not in CITATION_CODES or not c.required for c in hard):
         return None
     by_id = {f["id"]: f for f in facts}
     need = {i for c in hard for i in c.required}
@@ -408,6 +420,9 @@ DOUBT = re.compile(
     r"|\bcannot be (?:confirmed|verified|determined)\b|\bunrelated\b",
     re.I,
 )
+
+
+REPEATED_STRATEGY = STRATEGY["repeated"]
 
 
 class OpenTask(ValueError):
@@ -694,14 +709,25 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
         if len(identifiers) == 1:
             identifier = identifiers.pop()
             sample = None
+            missing = None
             try:
+                # Missing infrastructure is settled before any model call: a valid local file, or an
+                # explicitly allowed download that is validated and stored in GAIA_DATA.
+                stored = await asyncio.to_thread(ensure_video, identifier, None, None, False)
+                trace.append(dict(action="video_resource", video=identifier, path=stored.name,
+                                  download=download_enabled()))
+            except (MissingResource, ValueError) as exc:
+                missing = exc
+            try:
+                if missing:
+                    raise missing
                 sample = await specialists.sample_species(
                     q,
                     identifier,
                     roles["vision"],
                     trace,
                     llm,
-                    os.getenv("GAIA_VIDEO_DOWNLOAD") == "1",
+                    False,
                 )
             except Exception as exc:
                 trace.append(
@@ -709,6 +735,9 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
                         "action": "video_error",
                         "video": identifier,
                         "error": type(exc).__name__,
+                        "error_class": "MISSING_RESOURCE" if isinstance(exc, MissingResource) else
+                        ("INFRASTRUCTURE_ERROR" if not isinstance(exc, (httpx.HTTPError, KeyError)) else
+                         "TOOL_EXECUTION_ERROR"),
                         **failure(exc),
                     }
                 )
@@ -718,11 +747,14 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
             # A count of what is on camera at one moment needs frames of this video. Titles,
             # captions, other videos or a number in a text never prove it, so research
             # cannot replace the missing file.
-            download = os.getenv("GAIA_VIDEO_DOWNLOAD") == "1"
+            download = download_enabled()
             hint = (f"Place {identifier}.mp4 in GAIA_DATA"
-                    + ("" if download else " or set GAIA_VIDEO_DOWNLOAD=1"))
-            trace.append(dict(action="video_unavailable", video=identifier, download=download, hint=hint))
-            trace.append(dict(action="partial", reason="video_unavailable",
+                    + ("" if download else " or set GAIA_VIDEO_DOWNLOAD=1")
+                    + "; check with: python -m gaia_agent doctor --dataset <tasks.json>")
+            cause = "MISSING_RESOURCE" if missing else "INFRASTRUCTURE_ERROR"
+            trace.append(dict(action="video_unavailable", video=identifier, download=download, hint=hint,
+                              error_class=cause))
+            trace.append(dict(action="partial", reason="video_unavailable", error_class=cause,
                               error_type="VideoUnavailable",
                               error_message=f"No usable frames of video {identifier}. {hint}"))
             return ""
@@ -849,7 +881,12 @@ async def graph(client, q, name, limit, trace, llm, mode="planned"):
                 QuestionFrame,
             )
             if isinstance(refined, QuestionFrame):
-                frame = refined.model_copy(update={"conditions": refined.conditions[:4]})
+                # Deterministic task conditions (answer type, relation, excluded roles, required
+                # evidence) stay when the model leaves them empty.
+                keep = {k: getattr(frame, k) for k in ("answer_type", "relation", "excluded_roles", "required_evidence",
+                                                       "output_format", "period")
+                        if not getattr(refined, k) and getattr(frame, k)}
+                frame = refined.model_copy(update={"conditions": refined.conditions[:4], **keep})
                 trace.append(dict(action="frame", method="model", **frame.model_dump()))
         except (ValueError, KeyError, httpx.HTTPError) as exc:
             trace.append(dict(action="frame_error", **failure(exc)))
@@ -1372,7 +1409,7 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
 
         budget = max(2400, min(13500, int((context_size() * 0.8 - 1200) * 3.5 * 0.8)))
         wanted = {t: 1 for t in terms(q)}
-        for t in terms(" ".join([frame.target, frame.role, frame.entity, frame.selection, *missing])):
+        for t in terms(" ".join([frame.target, frame.role, frame.entity, frame.selection, frame.relation, *missing])):
             wanted[t] = max(wanted.get(t, 0), 2)
         for t in tokens(answer):
             wanted[t] = 4
@@ -2134,6 +2171,16 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
             args = json.loads(d.arguments_json)
             if not isinstance(args, dict) or d.tool not in tools:
                 raise ValueError("Invalid call")
+            # Arguments are checked against the advertised schema before anything runs:
+            # wrong names, missing parameters and wrong types are model argument errors.
+            if d.tool == "open_source" and isinstance(args.get("url"), str):
+                event["host"] = host_of(args["url"])  # per-domain success statistics
+            args, arg_errors, arg_repairs = check_arguments(tools[d.tool].inputSchema or {}, args)
+            if arg_repairs:
+                trace.append(dict(action="argument_repair", tool=d.tool, repairs=arg_repairs))
+            if arg_errors:
+                event["error_class"] = "MODEL_ARGUMENT_ERROR"
+                raise ValueError(f"Invalid call: {d.tool} " + "; ".join(arg_errors)[:300])
             if d.tool in FILES and (not name or args.get("name") != name):
                 raise ValueError("File scope")
             if (
@@ -2201,7 +2248,9 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                     result = await asyncio.wait_for(client.call_tool(d.tool, params), timeout)
                     break
                 except Exception as exc:
-                    if not transient_error(exc):
+                    if not transient_error(exc) or "attempt(s):" in str(exc):
+                        # open_source applies its own status-specific retry policy (fetching.py):
+                        # its final errors are not retried a second time here.
                         raise
                     event.update(transient=True, retry=retry)
                     if retry + 1 == attempts:
@@ -2270,6 +2319,8 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 for k in (
                     "offset",
                     "next_offset",
+                    "attempts",
+                    "extraction",
                     "revision_id", "revision_timestamp", "snapshot_date", "source_kind", "url",
                     "revision",
                     "timestamp",
@@ -2382,6 +2433,8 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
         open_task = None
         code = ""
         repaired = False
+        repeat = False
+        mark = len(trace)
         while True:
             cited = [f for f in s["facts"] if f["id"] in citations]
             try:
@@ -2392,7 +2445,9 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 added = None if repaired else citation_repair(exc.checks, s["facts"], citations)
                 if added:
                     repaired = True
-                    trace.append(dict(action="repair_citations", code="MISSING_CITATION", added=added,
+                    trace.append(dict(action="repair_citations",
+                                      code=next((c.code for c in exc.checks if c.code in CITATION_CODES),
+                                                "MISSING_CITATION"), added=added,
                                       citations=sorted(set(citations) | set(added)),
                                       relation=next((c.relation for c in exc.checks if c.relation), "")))
                     citations = sorted(set(citations) | set(added))
@@ -2403,19 +2458,34 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 trace.append(dict(action="verify_error", **failure(exc)))
             except ValueError as exc:
                 answer = getattr(exc, "answer", "")
+                repeat = bool(getattr(exc, "repeat", False))
                 code = "FORMAT_ERROR" if isinstance(exc, PlannerFormatError) else getattr(exc, "code", "") or "REJECTED"
                 feedback = str(exc)[:400]
                 trace.append(dict(action="verify_error", **failure(exc)))
             break
-        update = {"feedback": feedback, "stalls": s["stalls"] + 1, "rejections": s["rejections"] + 1,
-                  "open_task": open_task}
+        rejected = dict(s.get("rejected") or {})
+        if answer and fresh(answer, s, citations) and not repeat:
+            rejected = remember_rejection(rejected, answer, version, citations, feedback, code,
+                                          fingerprint([f for f in s["facts"] if f["id"] in citations]),
+                                          [e["action"] for e in trace[mark:] if e.get("action", "").startswith("repair")])
+        # The next step follows the cause (source, parser, logic, missing, repeated), not a generic retry.
+        category, instruction = next_strategy(rejected, answer, code) if answer else (failure_category(code), "")
+        if repeat:
+            category, instruction = "repeated", REPEATED_STRATEGY
+        if instruction:
+            feedback = (feedback + " Strategy: " + instruction)[:600]
+            trace.append(dict(action="strategy", category=category, code=code, reason=instruction[:160]))
+            if open_task is not None:
+                open_task = dict(open_task, strategy=category)
+        # An identical resubmission costs a stall, not one of the three verification attempts.
+        update = {"feedback": feedback, "stalls": s["stalls"] + 1,
+                  "rejections": s["rejections"] + (0 if repeat else 1), "open_task": open_task}
         if open_task:
             trace.append(dict(action="open_task", missing=open_task["missing"], next=open_task["next"],
                               evidence=open_task["evidence"], next_action=open_task.get("action"),
-                              code=open_task.get("code", "")))
-        if answer and fresh(answer, s, citations):
-            update["rejected"] = remember_rejection(dict(s.get("rejected") or {}), answer, version, citations,
-                                                    feedback, code)
+                              code=open_task.get("code", ""), strategy=open_task.get("strategy", "")))
+        if rejected:
+            update["rejected"] = rejected
         return update
 
     async def check_answer(s, d, citations, cited, version):
@@ -2456,12 +2526,17 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 # Only frame observations of the asked video count; a title or text number never does.
                 raise ValueError("A count of what is on camera at one moment needs frame observations of "
                                  "the video; titles, captions or other pages cannot prove it.")
-            if not fresh(answer, s, citations):
+            if not fresh(answer, s, citations) or seen_content(s.get("rejected"), answer, fingerprint(cited)):
+                # Failure memory: the same value on the same evidence content is not checked again.
                 prior = s["rejected"][norm(answer)]
                 trace.append(dict(action="repeat_rejection", answer=answer[:120], version=version,
-                                  citations=citations))
-                raise ValueError(f"{answer!r} was already rejected on this evidence ({prior['reason'][:160]}). "
+                                  citations=citations, code=prior.get("code", ""),
+                                  error_class="REPEATED_ACTION"))
+                exc = ValueError(f"{answer!r} was already rejected on this evidence ({prior['reason'][:160]}). "
                                  "Find new evidence or a different answer.")
+                exc.repeat = True
+                exc.code = prior.get("code", "") or "REJECTED"
+                raise exc
             checks = code_checks(q, pats, answer, cited, s["facts"], name)
             hard = [c for c in checks if c.status != "supported"]
             repairs = {c.repair for c in hard if c.repair}
@@ -2488,7 +2563,13 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 Verdict,
             )
             model_frame = [] if pats else list(frame.conditions)
-            ok, problems, model = adjudicate(v, checks, model_frame, cited, DOUBT.search(v.feedback or ""), answer)
+            moved = []
+            ok, problems, model = adjudicate(v, checks, model_frame, cited, DOUBT.search(v.feedback or ""), answer,
+                                             opened=s["facts"], repairs=moved)
+            for r in moved:
+                # A correct quote under a wrong cited ID: the ID is corrected in code, logged, and the
+                # adjudication above already ran on the corrected claim.
+                trace.append(dict(action="repair_quote", **r))
             trace.append(dict(action="verify", citations=citations, supported=v.supported, complete=v.complete,
                               feedback=v.feedback, conditions=[c.as_dict() for c in checks + model]))
             if ok:
@@ -2501,7 +2582,10 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                 trace.append(dict(action="verify_override", problems=[c.as_dict() for c in problems][:4]))
             feedback = next_step(problems) or v.feedback
             if problems:
-                exc = OpenTask(feedback, task_of(checks + model, problems), [])
+                # Pure citation problems travel with the exception, so that verify can cite the
+                # named opened facts and run the complete check again (no new research).
+                citation_only = all(c.code in CITATION_CODES and c.required for c in problems)
+                exc = OpenTask(feedback, task_of(checks + model, problems), problems if citation_only else [])
             else:
                 exc = ValueError(feedback or "verifier did not approve")
             exc.code = "CONTRADICTION" if any(c.status == "contradicted" for c in problems) else "MISSING_INFORMATION"

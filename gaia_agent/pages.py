@@ -44,7 +44,7 @@ def cutoff(question):
 
 def render(html, tables_only=False):
     soup = BeautifulSoup(html, "html.parser")
-    for tag in soup.select("script,style,.mw-editsection,.navbox,sup.reference"):
+    for tag in soup.select("script,style,svg,.mw-editsection,.navbox,sup.reference"):
         tag.decompose()
     for table in reversed(soup.select("table")):
         rows = []

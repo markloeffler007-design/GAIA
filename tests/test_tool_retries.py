@@ -71,4 +71,8 @@ async def test_mcp_rate_limit(monkeypatch):
     trace = []
     assert await core.solve("Which bird?", trace, llm=model) == "Lark"
     assert calls == [URL, URL]
-    assert [event["retry"] for event in trace if event.get("transient")] == [0, 1]
+    # The rate limit is retried once inside open_source (fetching.read_with_policy); the
+    # graph does not retry the same call a second time.
+    assert [event["retry"] for event in trace if event.get("transient")] == []
+    opened = next(e for e in trace if e.get("action") == "tool" and e.get("success"))
+    assert opened["evidence"]["attempts"] == 2

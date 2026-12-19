@@ -193,6 +193,12 @@ def observations(*rows):
                              for s, sp, c, n in rows], "frames": [], "species": []}
 
 
+def local_video(monkeypatch):
+    """The video file is present (resource check passes); frames come from the patched sampler."""
+    from pathlib import Path
+    monkeypatch.setattr(core, "ensure_video", lambda identifier, *a, **k: Path(identifier + ".mp4"))
+
+
 def video_model(ids, supported=True):
     async def model(model, prompt, data, schema, **kw):
         assert schema is core.VideoVerdict
@@ -209,6 +215,7 @@ async def test_count_needs_a_confirmed_observation_of_the_asked_video(monkeypatc
         return observations((4, ["skua", "petrel"], True, 2), (5, ["skua", "petrel", "adelie penguin"], True, 2),
                             (6, ["skua", "petrel", "adelie penguin"], True, 2))
     monkeypatch.setattr(specialists, "sample_species", sample)
+    local_video(monkeypatch)
     assert await core.solve(COUNT_Q, [], llm=video_model(["t5"])) == "3"
     assert seen == [VID]
     # An invented id, or a cited frame that does not show the peak, leaves only a draft.
@@ -223,6 +230,7 @@ async def test_unconfirmed_short_peak_is_a_lower_bound(monkeypatch):
     async def sample(*args):
         return observations((5, ["skua", "petrel", "adelie penguin"], False, 2), (6, ["skua"], True, 2))
     monkeypatch.setattr(specialists, "sample_species", sample)
+    local_video(monkeypatch)
     trace = []
     assert await core.solve(COUNT_Q, trace, llm=video_model(["t5"])) == ""
     assert trace[-1]["reason"] == "video_coverage"

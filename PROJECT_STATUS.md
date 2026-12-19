@@ -4,6 +4,26 @@ Der bisherige Webagent bleibt verfügbar. Die neue CLI gaia_agent ergänzt ihn. 
 
 Erledigt sind die Bestandsaufnahme, die Integration der ZIP-Adapter, ein zustandsbasierter Planungs- und Prüfzyklus, die CLI sowie ein lokaler Runner mit Wiederaufnahme und getrennter Auswertung. Dateien im Paket sind core.py für LangGraph, memory.py für Belegauswahl und Abhängigkeiten, tools.py für MCP, benchmark.py für Läufe und __main__.py für die Bedienung. webagent/agent.py erfasst Tokenzahlen aufgabenspezifisch.
 
+## Auswertung von Lauf 11 (19.12.2026, qwen3:4b + qwen2.5vl:3b, Stand a7fcb97)
+
+20 Aufgaben, 17 Freigaben, 3 leere Antworten, 17:41 min, 93 Modellaufrufe, 81 Werkzeugaufrufe, 16 Kontextkürzungen. Kein offizieller Score: Ohne Referenzdatei ist nur die Antwortquote messbar, nicht die Richtigkeit. Grundlage sind `results.jsonl` und `events.jsonl` des Laufs (nur lokal, nicht im Repository).
+
+| Offener Fall | Tatsächliche Ursache | Fehlerklasse | Geänderte Funktion | Nachprüfung mit den Ereignissen von Lauf 11 |
+| --- | --- | --- | --- | --- |
+| Video zählen | Lokales Video fehlte, Download aus | MISSING_RESOURCE | `resources.py` (`ensure_video`, `doctor --dataset`), `core` Videopfad | Abbruch ohne Modellaufruf mit Hinweis auf `doctor --dataset`; Download nur mit `GAIA_VIDEO_DOWNLOAD=1` |
+| Nominierung | Prüfmodell zitierte Beleg 4, die Zitate stehen in Beleg 2 und 6 („quote not found“); vorher zweimal Förderer statt Nominierender, Wiederholung als dritte Ablehnung gezählt | CITATION_ERROR, REPEATED_ACTION | `quotes.py`, `checks.validate_quotes`/`adjudicate`, `check_excluded_role`, `agent_candidates`, `failures.py`, `core.verify` | Urteil mit zwei `repair_quote` (4 → 2) freigegeben; Code leitet die Person bereits nach Beleg 2 ab |
+| Spitzenwert Tabelle | Kopf `PLAYER PLAYER … caret-up caret-down AB … BB BB` nicht erkannt; zwei Quellen 403/422 je dreimal; gleicher Arbeitsauftrag wiederholt | TABLE_PARSER_ERROR, SOURCE_ACCESS_ERROR | `headers.py`, `spans.tables`, `tables.leader` (`COLUMNS_NOT_FOUND`), `checks.check_leader`, `fetching.py` | Kopf bereinigt, `check_leader` bestätigt den Wert aus der Spielerzeile; 403/422 ohne Wiederholung mit Alternativhinweis |
+
+Weitere Befunde: Aufgaben mit 185 s und 263 s Laufzeit wiederholten Planeraufrufe mit fast gleichem Inhalt (38 von 66 Planungen waren Strategiewechsel) und kürzten Kontext bis zu siebenmal. Kürzungen schonen jetzt die Belege, auf die Arbeitsauftrag, Teilfakten oder vorherige Zitate verweisen; Wiederholungen derselben Antwort mit denselben Belegen kosten keinen Prüfaufruf mehr.
+
+Gegenprüfung der Freigaben: `scripts/recheck_run.py` mit altem (a7fcb97) und neuem Code auf Lauf 11 und sieben älteren lokalen Läufen. Alle Code-Prüfungen freigegebener Antworten haben unter beiden Ständen denselben Status; die nachgespielten Modellurteile sind identisch bis auf die Nominierungsfrage (jetzt freigegeben). Keine neue Fehlfreigabe gefunden.
+
+Offen: Die Tabellenseite der Spitzenwertfrage ist paginiert (Seite 2 ungelesen); `leader` erkennt Seitennummerierung noch nicht als unvollständige Tabelle. Für Ortsfragen gibt es noch keine Code-Ableitung. Planer-Wiederholungen mit leicht geänderter Formulierung werden nur über `action_key` (normalisierte Suchanfrage, kanonische URL) erkannt.
+
+## Prüfung vom 19.12.2026 (nach Lauf 11)
+
+Python 3.13 in der Cloud-Umgebung. Vorher (a7fcb97): 516 Tests bestanden, `test-tools` bestanden, `doctor` ohne Ollama, `test-tools --web` durch die Netzwerkrichtlinie blockiert. Nachher: 575 Tests bestanden (59 neu in `test_run11_requirements.py`), `test-tools` bestanden (Schemas, drei gültige und drei ungültige Aufrufe), `test-tools --llm` meldet korrekt `INFRASTRUCTURE_ERROR` (kein Ollama), `doctor --dataset … --strict` meldet fehlende Ressourcen mit Fehlerklassen und Exitcode 1, `test-tools --web` weiter blockiert. Nicht gemessen: Lauf mit qwen3:4b, Live-Recherche, Windows. Befehle in BENCHMARK.md unter „Vergleich nach Lauf 11“.
+
 ## Auswertung von Lauf 10 (19.12.2026, qwen3:4b + qwen2.5vl:3b)
 
 Lauf 10 laut Auftrag: 20 Aufgaben, 16 interne Freigaben, 4 leere Endantworten, 884 Ereignisse, 773.127 Token, 115 min 12 s Aufgabenzeit, davon 50 min 22 s in den vier offenen Aufgaben. Kein offizieller Score. Die Dateien `events(10).jsonl` und `results(10).jsonl` lagen für diese Auswertung nicht vor; Grundlage sind die Befunde des Auftrags und die aufgezeichneten Belege früherer Läufe (nur lokal). Die Funktionsnachtests beziehen sich auf 606bed3.

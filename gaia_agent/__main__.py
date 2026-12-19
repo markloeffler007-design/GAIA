@@ -71,6 +71,14 @@ async def main():
             p.add_argument("--mode", choices=["auto", *BUDGET], default="auto")
         if cmd == "test-tools":
             p.add_argument("--web", action="store_true", help="Zusätzlich die Websuche live testen")
+            p.add_argument("--llm", action="store_true",
+                           help="Modellgestützte Tests: wählt das Modell das richtige Tool, mit gültigen Argumenten, "
+                                "und verarbeitet es das Ergebnis richtig?")
+            p.add_argument("--model", default="", help="Ollama-Modell für --llm (Standard: PLAN_MODEL bzw. qwen3:4b)")
+        if cmd == "doctor":
+            p.add_argument("--dataset", help="Lokale Aufgabenliste (z. B. gaia20.json): Dateien, Videos, Modelle prüfen")
+            p.add_argument("--no-probe", action="store_true", help="Keinen Testaufruf an das Vision-Modell senden")
+            p.add_argument("--strict", action="store_true", help="Exit-Code 1 bei blockierenden Problemen")
         if cmd == "ask":
             p.add_argument("question")
             p.add_argument("--file", default="")
@@ -134,17 +142,32 @@ async def main():
         if a.cmd == "tools":
             return print(json.dumps({t.name: t.inputSchema for t in tools}, indent=2))
         if a.cmd == "test-tools":
-            for key, args, expected in [
-                ("calculate", {"expression": "17*23"}, {"result": "391"}),
-                (
-                    "date_difference",
-                    {"start": "2024-02-28", "end": "2024-03-01"},
-                    {"days": 2},
-                ),
-            ]:
-                if (await c.call_tool(key, args)).data != expected:
-                    raise RuntimeError(key)
-                print(key, "OK")
+            from .toolcheck import llm_cases, offline, summary
+
+            for row in await offline(c):
+                if not row["ok"]:
+                    raise RuntimeError(f"{row['test']}: {row.get('problems') or row.get('errors') or row.get('result')}")
+                print(row["test"], "OK")
+            if a.llm:
+                model = a.model or models()["planner"]
+                try:
+                    async with httpx.AsyncClient(trust_env=False, timeout=4) as probe:
+                        tags = (await probe.get("http://127.0.0.1:11434/api/tags")).raise_for_status().json()
+                except (httpx.HTTPError, ValueError) as exc:
+                    print(json.dumps({"error_class": "INFRASTRUCTURE_ERROR", "detail": f"Ollama: {type(exc).__name__}",
+                                      "fix": "ollama serve"}, ensure_ascii=False))
+                    return 2
+                if model not in {m["name"] for m in tags.get("models", [])}:
+                    print(json.dumps({"error_class": "MISSING_RESOURCE", "detail": f"model {model} not installed",
+                                      "fix": f"ollama pull {model}"}, ensure_ascii=False))
+                    return 2
+                rows = await llm_cases(c, model, web=a.web)
+                for row in rows:
+                    print(json.dumps(row, ensure_ascii=False, default=str))
+                result = summary(rows)
+                print(json.dumps({"model": model, **result}, ensure_ascii=False))
+                if result["passed"] != result["cases"]:
+                    return 1
             if a.web:
                 result = (await c.call_tool("web_search", {"query": "Berlin Germany"})).data
                 hits = result.get("hits", [])
@@ -155,6 +178,15 @@ async def main():
                     "errors": result.get("errors", {}),
                 }, ensure_ascii=False))
             return
+    if a.cmd == "doctor" and (a.dataset or a.strict):
+        from .resources import doctor as full_doctor
+
+        report_ = await asyncio.to_thread(full_doctor, models(), a.dataset, not a.no_probe)
+        report_.update(warnings=model_warnings(report_["roles"]), python=sys.version, mcp=len(tools),
+                       planner_schema=os.getenv("GAIA_PLANNER_SCHEMA", "compact"),
+                       source_history=(h.summary() if (h := source_history()) else "off"))
+        print(json.dumps(report_, indent=2, ensure_ascii=False))
+        return 1 if a.strict and not report_["ok"] else 0
     status = {"roles": models()}
     try:
         async with httpx.AsyncClient(

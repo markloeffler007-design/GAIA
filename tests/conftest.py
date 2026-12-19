@@ -23,3 +23,12 @@ def no_live_ddgs(monkeypatch):
 def no_source_history(monkeypatch):
     """The source reliability history is a local file; tests use their own or none."""
     monkeypatch.setenv("GAIA_SOURCE_HISTORY", "off")
+
+
+@pytest.fixture(autouse=True)
+def fresh_domain_stats():
+    """Failed URLs and restricted hosts are remembered per process; tests start clean."""
+    from gaia_agent import fetching
+    fetching.STATS.reset()
+    yield
+    fetching.STATS.reset()

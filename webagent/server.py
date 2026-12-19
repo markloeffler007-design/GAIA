@@ -271,12 +271,28 @@ async def public_address(url):
     return addresses[0][4][0]
 
 
+class HTTPFailure(ValueError):
+    """A non-200 page response. The message stays 'HTTP <status>, MIME <type>' (logs, history);
+    status and Retry-After are kept as attributes for the retry policy."""
+
+    def __init__(self, message, status=None, retry_after=None):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
+
+def retry_after_seconds(value):
+    """Seconds from a Retry-After header (delta seconds only; dates are ignored)."""
+    value = (value or "").strip()
+    return float(value) if re.fullmatch(r"\d{1,6}(?:\.\d+)?", value) else None
+
+
 async def fetch_page(url, *, detailed=False):
     limit = 5000000 if detailed else MAX_BYTES
 
-    def reject(reason):
+    def reject(reason, status=None, retry_after=None):
         if detailed:
-            raise ValueError(reason)
+            raise HTTPFailure(reason, status, retry_after) if status else ValueError(reason)
         return None
 
     target = httpx.URL(url)
@@ -315,7 +331,8 @@ async def fetch_page(url, *, detailed=False):
                 if response.status_code != 200 or (
                     mime != "text/html" and not (detailed and mime == "application/pdf")
                 ):
-                    return reject(f"HTTP {response.status_code}, MIME {mime}")
+                    return reject(f"HTTP {response.status_code}, MIME {mime}", response.status_code,
+                                  retry_after_seconds(response.headers.get("retry-after")))
                 if (
                     response.headers.get("content-encoding", "identity").lower()
                     != "identity"
