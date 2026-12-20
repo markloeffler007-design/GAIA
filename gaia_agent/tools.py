@@ -84,8 +84,7 @@ async def open_source(
             raise
         # An empty message still names the exception type and the source host.
         raise ToolError(f"{type(exc).__name__} reading {urlsplit(url).hostname or 'source'}") from exc
-    # Table offsets must address contiguous rows. A focused prose excerpt can skip the middle.
-    result = window(text, offset, section, find, "" if entry["tables_only"] else focus, expression, max_chars)
+    result = window(text, offset, section, find, focus, expression, max_chars)
     if not find and (result.get("next_offset") is not None or offset):
         # Long page: list its sections so that a later relevant part can be read directly.
         result["outline"] = outline(text)
