@@ -693,35 +693,6 @@ def names_with_surname(text, surname):
     return list(dict.fromkeys(out))
 
 
-def filmography_role(p, facts):
-    """Propose a unique dated credit on the identified actor's own page."""
-    people = intermediates(facts, p["role"], with_ids=True)
-    if len(people) != 1:
-        return None
-    person, cast_id = people[0]
-    cast = next(f for f in facts if f["id"] == cast_id)
-    source = re.sub(r"^(?:the )?\S+-language version of ", "", p["source"], flags=re.I)
-    if not phrase_in(source, page_head(cast) + "\n" + cast["text"]):
-        return None
-    credit = re.compile(
-        r"\s*\d{4}(?:\s*[-–—−]\s*\d{4})?\s*:\s*(?i:" + re.escape(p["target"]) +
-        r")\s+[-–—−]\s+(?:as\s+)?(" + NAME + r")(?:,\s+[a-z].*)?\s*"
-    )
-    roles = {}
-    for f in facts:
-        if f["id"] == cast_id or not phrase_in(person, page_head(f)):
-            continue
-        for line in f["text"].splitlines():
-            match = credit.fullmatch(line)
-            if match:
-                roles.setdefault(norm(match[1]), (match[1], f))
-    if len(roles) != 1:
-        return None
-    role, film = next(iter(roles.values()))
-    if check_chain(p, role, [cast, film], facts).status == "supported":
-        return dict(answer=role, citations=[cast_id, film["id"]], method="filmography_role")
-
-
 def check_chain(p, answer, cited, facts):
     condition = f"answer is the role in {p['target']}, reached through the {p['intermediate']}"
     people = intermediates(facts, p["role"], with_ids=True)
@@ -849,15 +820,9 @@ def check_leader(p, answer, cited, facts):
         return Check(condition, "open", found["fact_id"], reason=f"{found['ties']} rows tie on {found['metric_column']}",
                      next_step="find the tie rule or a more specific table")
     if found.get("incomplete"):
-        last_id = found["fact_ids"][-1]
-        if not any(f["id"] == last_id and f.get("next_offset") is not None for f in cited):
-            return Check(condition, "open", found["fact_id"],
-                         reason=f"only {found['compared']} complete rows at the end of the source",
-                         next_step="find another complete table for the same scope",
-                         action=search_action(f"{p['scope']} {p['member']} complete {p['metric']} {p['target']} table"))
         return Check(condition, "open", found["fact_id"],
                      reason=f"only {found['compared']} complete rows were read; the table goes on or rows are cut",
-                     next_step=f"read the rest of the table (next_offset of fact {last_id})")
+                     next_step=f"read the rest of the table (next_offset of fact {found['fact_ids'][-1]})")
     row = found["rows"][0]
     quote = "| " + " | ".join(row) + " |"
     a, v = number(answer), number(found["value"])
@@ -1377,10 +1342,6 @@ def code_checks(question, p, answer, cited, facts, name=""):
 def derive(question, p, facts):
     """Answers that code can select from opened evidence, with their citations."""
     pf = primary(facts)
-    if "chain" in p:
-        credit = filmography_role(p["chain"], pf)
-        if credit:
-            return credit
     if "role_noun" in p:
         cands = role_candidates(pf, p["role_noun"]["role"])
         if len(distinct_people(cands)) == 1:
