@@ -176,3 +176,16 @@ def test_ambiguous_repeat_of_a_proven_condition_does_not_block():
     alone = verdict(v.conditions[1])
     ok, problems, _ = adjudicate(alone, [], [], facts, None, "Fort Worth", opened=facts)
     assert not ok and problems
+
+
+def test_unlocated_parts_of_a_proven_compound_condition_do_not_block():
+    title = fact(2, PAGE)
+    both = COND + "; the museum from that sentence"
+    checks = [Check(both, "supported", 2, 0, TITLE)]
+    v = verdict(ConditionCheck(condition=COND, status="supported", fact_id=2, quote="BB BB | 73 | 4"),
+                ConditionCheck(condition="the museum from that sentence", status="supported", fact_id=2,
+                               quote="AB AB | 600 | 90"))
+    ok, problems, _ = adjudicate(v, checks, [], [title], None, "Fort Worth", opened=[title])
+    assert ok and not problems
+    ok, problems, _ = adjudicate(v, [], [], [title], None, "Fort Worth", opened=[title])
+    assert not ok and problems

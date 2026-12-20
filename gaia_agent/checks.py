@@ -1643,6 +1643,8 @@ def adjudicate(verdict, checks, frame_conditions, cited, doubt, answer="", opene
     proven = {norm(c.condition) for c in checks + model
               if c.status == "supported" and c.fact_id
               and (getattr(c, "position", None) is not None or getattr(c, "relation", ""))}
+    # The model may split a proven compound condition ("a; b") into its parts.
+    proven |= {norm(part) for c in proven for part in c.split(";") if part.strip()}
     model = [c for c in model if not (any(c is u for u in unlocated) and norm(c.condition) in proven)]
     problems = [c for c in checks if c.status != "supported"]
     by_id = {f["id"]: f for f in primary(cited)}
