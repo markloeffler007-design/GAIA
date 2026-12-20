@@ -161,3 +161,18 @@ def test_filmography_requires_unique_actor_and_role_in_opened_sources():
                   [dict(cast, text=CAST_PAGE + "Erik Kiss as Bobby"), film],
                   [cast, dict(film, text="2001: Quiet River – as Károly Fenyvesi")]):
         assert not derive(CHAIN_Q, p, facts)
+
+
+def test_ambiguous_repeat_of_a_proven_condition_does_not_block():
+    title, again = fact(2, PAGE), fact(5, "Catalogue entry: " + TITLE + " (second copy)")
+    other = fact(8, "All beetles were sorted by A. Smith into the main collection.")
+    facts = [title, again, other]
+    checks = [Check(COND, "supported", 2, 0, TITLE)]
+    v = verdict(ConditionCheck(condition=COND, status="supported", fact_id=2, quote=TITLE),
+                ConditionCheck(condition=COND, status="supported", fact_id=8, quote=TITLE))
+    ok, problems, _ = adjudicate(v, checks, [], facts, None, "Fort Worth", opened=facts)
+    assert ok and not problems
+    # Without a located proof of the condition, the ambiguous quote still blocks.
+    alone = verdict(v.conditions[1])
+    ok, problems, _ = adjudicate(alone, [], [], facts, None, "Fort Worth", opened=facts)
+    assert not ok and problems
