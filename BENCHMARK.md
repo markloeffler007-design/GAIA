@@ -86,6 +86,23 @@ python scripts\recheck_run.py runs\lauf12\events.jsonl runs\lauf12\results.jsonl
 
 `report` zeigt jetzt Antwortquote (`answer_rate`), unbeantwortete Aufgaben, technische Fehler (`technical_failures`: fehlende Ressourcen, Infrastruktur, Quellenzugriff, Timeout) getrennt von inhaltlichen Fehlerklassen (`failure_classes`), Werkzeugerfolg je Werkzeug, Fehler je Domain, Zeit je Phase und Modellschema, Reparaturen sowie Modellkonfiguration und Git-Commit. Richtige und falsche Antworten (`correct`, `wrong_answers`) nur mit `--gold`. Die 16 Fehlerklassen stehen in `gaia_agent/failures.py`.
 
+## Vergleich nach Lauf 14
+
+Lauf 14 (afa51d5) ist die Vergleichsbasis. Der Ordner `lauf14` liegt unter `runs\`. Modelle und Limits bleiben unverändert. Das in Lauf 14 geladene Video hat die niedrige Auflösung und wird sonst wiederverwendet: vorher einmal löschen (Ordner aus `GAIA_DATA`, Standard `gaia-files`).
+
+```powershell
+cd C:\GAIA
+git pull
+.\.venv\Scripts\Activate.ps1
+python -m pytest -q
+Remove-Item .\gaia-files\*.mp4 -ErrorAction SilentlyContinue   # Videos werden in 720p neu geladen
+$env:GAIA_VIDEO_DOWNLOAD = "1"
+python -m gaia_agent doctor --dataset .\gaia20.json --strict
+python -m gaia_agent benchmark --dataset .\gaia20.json --mode auto --jobs 1 --run-id lauf15
+python -m gaia_agent report --run-id lauf15 --baseline lauf14
+python -m gaia_agent diagnose --run-id lauf15
+```
+
 ## Vergleich nach Lauf 12
 
 Lauf 12 (3e28cc0) ist die Vergleichsbasis, Lauf 11 die Regressionskontrolle. Unter `runs\` die Ordner `lauf12` und `lauf11` ablegen. Modelle und Limits bleiben unverändert.

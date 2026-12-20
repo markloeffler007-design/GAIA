@@ -1134,7 +1134,12 @@ async def video_answer(q, identifier, sample, infer, trace):
     problems = []
     if invented:
         problems.append("unknown observation ids: " + ", ".join(invented[:4]))
-    peak = next((r for r in cited if r["count"] == observed), None)
+    # Every cited observation with the maximum is a candidate peak; the best checked one decides.
+    # (Taking only the first one rejected a confirmed peak when the model listed an unconfirmed one first.)
+    cited_peaks = [r for r in cited if r["count"] == observed]
+    peak = next((r for r in cited_peaks if r.get("confirmed") and (r.get("neighbors_checked")
+                                                                   or not sample.get("observations"))),
+                next((r for r in cited_peaks if r.get("confirmed")), cited_peaks[0] if cited_peaks else None))
     if not peak:
         problems.append(f"no cited observation shows {observed} species")
     elif not peak.get("confirmed"):
