@@ -2054,7 +2054,11 @@ def graph_nodes(client, q, name, limit, trace, tools, images, decoded, infer, fr
                     if read >= PAGE_CHUNKS:
                         # A page read this far without an answer: try the other search hits first.
                         alternatives += unopened_hits(s["facts"], leads, seen, q)
-                    if prior.get("next_offset") is not None and dry_chunks(s["facts"], args.get("url")) < DRY_LIMIT:
+                    if prior.get("next_offset") is not None and args.get("tables_only"):
+                        # A table read that stops mid-table is continued before anything else: the
+                        # rows after the cut decide the leader, other hits cannot complete this table.
+                        alternatives.insert(0, dict(args, offset=prior["next_offset"]))
+                    elif prior.get("next_offset") is not None and dry_chunks(s["facts"], args.get("url")) < DRY_LIMIT:
                         alternatives.append(dict(args, offset=prior["next_offset"]))
                     if not args.get("find"):
                         target = adjacent_subject(q)

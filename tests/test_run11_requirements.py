@@ -689,3 +689,35 @@ def test_context_trim_keeps_protected_evidence(monkeypatch):
     kept = {f["id"]: f for f in json.loads(content)["facts"]}
     assert 2 in kept and len(kept[2]["text"]) > 300
     assert actions(trace, "context_trim")[0]["protected"] == [2]
+
+
+@pytest.mark.asyncio
+async def test_cut_table_read_is_continued_before_other_hits(monkeypatch):
+    """Full run on 047382a: after several reads of the stats page, a repeated tables_only read was
+    replaced by another search hit instead of the table's next part, and the leader stayed open."""
+    from tests.test_work_orders import approving, decision
+
+    url = "https://example.org/owls/stats/1988"
+    other = "https://example.org/owls/news"
+    filler = "".join(f"| Bench Player{i} | OWL | 3 | 4 | 0 | 1 | 0 |\n" for i in range(120))
+    page = ("# Owls 1988 batting\n| Player | Team | G | AB | IBB | BB | HR |\n| --- | --- | --- | --- | --- | --- | --- |\n"
+            + filler + "| Ben Marsh | OWL | 148 | 577 | 2 | 88 | 31 |\n| Cy Dorn | OWL | 120 | 402 | 14 | 63 | 9 |\n")
+    assert len(page) > 3600 and page.index("577") > 3600
+    web(monkeypatch, {url: page, other: "Owls news without statistics."},
+        {"Owls": [dict(url=other, title="Owls 1988 news", excerpt="Owls 1988")]})
+
+    def plan(data):
+        if not data["facts"]:
+            return decision("web_search", query="Owls 1988 batting walks at bats")
+        reads = [dict(find="Bench Player1 "), dict(find="Bench Player2 "), dict(find="Bench Player3 "), dict(find="Bench Player4 ")]
+        n = len(data["facts"]) - 1
+        if n < len(reads):
+            return decision("open_source", url=url, **reads[n])
+        return decision("open_source", url=url, tables_only=True)
+
+    model, _ = approving(plan)
+    trace = []
+    await core.solve(LEAD_Q, trace, mode="planned", llm=model)
+    changes = [e for e in trace if e["action"] == "strategy_change"
+               and '"tables_only": true' in e.get("blocked", "")]
+    assert changes and changes[0]["replacement"].get("offset") == 3600
