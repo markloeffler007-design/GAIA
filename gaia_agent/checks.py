@@ -806,6 +806,19 @@ def search_action(query, prefer=""):
     return {"tool": "web_search", "arguments": {"query": query}, **({"prefer": prefer} if prefer else {})}
 
 
+def prose_scope_page(facts, scope, skip=None):
+    """The latest opened page about the scope (its years in the URL) that was read only as prose,
+    so its tables were never parsed as tables. skip(f) leaves out pages already known to be wrong."""
+    tabled = {canonical(str((f.get("arguments") or {}).get("url", ""))) for f in primary(facts)
+              if (f.get("arguments") or {}).get("tables_only")}
+    return next((f for f in reversed(primary(facts)) if f.get("source") == "open_source"
+                 and not (f.get("arguments") or {}).get("tables_only")
+                 and canonical(str((f.get("arguments") or {}).get("url", ""))) not in tabled
+                 and all(t in norm(str((f.get("arguments") or {}).get("url", "")).replace("_", " "))
+                         for t in scope if t.isdigit())
+                 and not (skip and skip(f))), None)
+
+
 def check_leader(p, answer, cited, facts):
     condition = f"row with the {p['extreme']} {p['metric']} for {p['member']} in {p['scope']}; {p['target']} from that row"
     scope = scope_terms(p["scope"]) + [t for t in terms(p["member"]) if not t.isdigit()][:1]
@@ -819,10 +832,21 @@ def check_leader(p, answer, cited, facts):
                          next_step=f"fact {hint['fact_id']} has the {unit} table: cite it",
                          required=hint["fact_ids"])
         kind = "player" if unit == "individual" else "team"
+        # Another opened page about the scope was read only as prose: read its tables before a new
+        # search (pages whose own table has the wrong kind of rows are left out).
+        def known_wrong(f):
+            url = canonical(str((f.get("arguments") or {}).get("url", "")))
+            same = [g for g in primary(facts) if canonical(str((g.get("arguments") or {}).get("url", ""))) == url]
+            return "|" not in " ".join(g.get("text", "") for g in same) or leader(
+                same, p["metric"], p["target"], p["extreme"], scope, unit=unit).get("code") in (
+                "WRONG_ENTITY_TYPE", "WRONG_AGGREGATION")
+
+        page = prose_scope_page(facts, scope, known_wrong)
         return Check(condition, "open", reason=found["reason"], code=found["code"],
                      next_step=f"open a per-{kind} {p['scope']} table for {p['member']} with columns "
                                f"{p['metric']} and {p['target']} (not team totals)",
-                     action=search_action(f"{p['scope']} {p['member']} {kind} statistics {p['metric']} {p['target']}",
+                     action={"tool": "open_source", "arguments": {"url": page["arguments"]["url"], "tables_only": True}}
+                     if page else search_action(f"{p['scope']} {p['member']} {kind} statistics {p['metric']} {p['target']}",
                                           f"{p['scope']} {p['member']} {kind} batting statistics"))
     if "reason" in found:
         hint = leader(primary(facts), p["metric"], p["target"], p["extreme"], scope, unit=unit)
@@ -832,13 +856,7 @@ def check_leader(p, answer, cited, facts):
         action = None
         if "fact_id" not in hint:
             # A page about the scope was read as prose: read its tables next, else search for one.
-            tabled = {canonical(str((f.get("arguments") or {}).get("url", ""))) for f in primary(facts)
-                      if (f.get("arguments") or {}).get("tables_only")}
-            page = next((f for f in reversed(primary(facts)) if f.get("source") == "open_source"
-                         and not (f.get("arguments") or {}).get("tables_only")
-                         and canonical(str((f.get("arguments") or {}).get("url", ""))) not in tabled
-                         and all(t in norm(str((f.get("arguments") or {}).get("url", "")).replace("_", " "))
-                                 for t in scope if t.isdigit())), None)
+            page = prose_scope_page(facts, scope)
             action = ({"tool": "open_source", "arguments": {"url": f["arguments"]["url"], "tables_only": True}}
                       if (f := page) else
                       search_action(f"{p['member']} {p['scope']} {p['metric']} {p['target']} statistics",
@@ -1595,6 +1613,8 @@ def validate_quotes(conditions, cited, opened=(), answer="", anchors=(), repairs
             out.append(Check(c.condition, "open", c.fact_id, quote=c.quote[:200], source="model", code=CODE,
                              reason=f"quote not in fact {c.fact_id}; found in facts {ids} with different context",
                              next_step=c.condition))
+            if unlocated is not None:
+                unlocated.append(out[-1])  # dropped only if the condition is proven elsewhere
             continue
         reason = (f"fact {c.fact_id} is not cited opened evidence" if not f
                   else f"quote not found in fact {c.fact_id}")
