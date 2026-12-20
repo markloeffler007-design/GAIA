@@ -9,10 +9,11 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from gaia_agent import core, resources
-from gaia_agent.checks import Check, ConditionCheck, adjudicate, check_chain
+from gaia_agent.checks import Check, ConditionCheck, adjudicate, check_chain, derive
 from gaia_agent.frame import frame_question
 from gaia_agent.spans import locate
-from tests.test_run10_requirements import CAST_PAGE, CAST_URL, CHAIN_Q, fact
+from tests.test_run10_requirements import CAST_PAGE, CAST_URL, CHAIN_Q, FILM_URL, fact
+from tests.test_work_orders import approving, decision, web
 
 VIDEO_Q = "How many bird species are on camera at once?"
 
@@ -122,3 +123,41 @@ def test_short_name_form_of_the_actor_is_not_the_role():
     c = check_chain(p["chain"], "Karcsi", [cast, news], [cast, news])
     assert c.status == "contradicted" and "intermediate" in c.reason
     assert c.action and "Quiet River" in c.action["arguments"]["query"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credit", ["2005 – 2007 : Quiet River − as Áron Nagy",
+                                    "2005–2007: Quiet River – Áron Nagy, a doctor"])
+async def test_filmography_supplies_verified_role_before_actor_is_repeated(monkeypatch, credit):
+    film = "Hungarian actor\n## Filmography\n2004: Quiet River Returns – as Emil Kiss\n" + credit
+    opened = web(monkeypatch, {CAST_URL: CAST_PAGE, FILM_URL: film})
+
+    def plan(data):
+        if not data["facts"]:
+            return decision("open_source", url=CAST_URL)
+        if len(data["facts"]) == 1:
+            return decision("open_source", url=FILM_URL)
+        return decision(answer="Károly Fenyvesi", citations=[2])
+
+    model, calls = approving(plan)
+    trace = []
+    assert await core.solve(CHAIN_Q, trace, llm=model) == "Áron"
+    assert opened == [CAST_URL, FILM_URL] and calls.count("Verdict") == 1
+    assert any(e["action"] == "verify" and e["citations"] == [1, 2] for e in trace)
+    assert any(e["action"] == "answer_format" and e["verified"] == "Áron Nagy" for e in trace)
+
+
+def test_filmography_requires_unique_actor_and_role_in_opened_sources():
+    _, p = frame_question(CHAIN_Q)
+    cast = fact(1, CAST_PAGE, CAST_URL)
+    credit = "2001: Quiet River – as Péter Nagy"
+    film = fact(2, credit, FILM_URL)
+    for facts in ([film], [cast, dict(film, source="web_search")],
+                  [dict(cast, text="Károly Fenyvesi as Bobby"), film],
+                  [cast, dict(film, text=credit.replace("Quiet River", "Quiet River Returns"))],
+                  [cast, dict(film, text=credit + ", Imre Kiss")],
+                  [cast, fact(2, credit, "https://example.org/Other_Fenyvesi")],
+                  [cast, dict(film, text=credit + "\n2004: Quiet River – as Imre Kiss")],
+                  [dict(cast, text=CAST_PAGE + "Erik Kiss as Bobby"), film],
+                  [cast, dict(film, text="2001: Quiet River – as Károly Fenyvesi")]):
+        assert not derive(CHAIN_Q, p, facts)
