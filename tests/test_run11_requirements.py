@@ -81,6 +81,23 @@ STATS_PAGE = """# Batting
 LEAD_Q = "How many at bats did the Owl with the most walks in the 1988 regular season have that same season?"
 
 
+@pytest.mark.asyncio
+async def test_focused_table_reads_keep_rows_across_offsets(monkeypatch):
+    """Run 16: a focused tables_only read skipped the middle of the table, so the leader stayed open."""
+    url = "https://example.org/owls/stats/1988"
+    web(monkeypatch, {url: STATS_PAGE})
+    budget = STATS_PAGE.index("577") + 1  # the leading row is split inside the requested value
+    args = dict(tables_only=True, focus=LEAD_Q, max_chars=budget)
+    first = await tools.open_source(url, **args)
+    second = await tools.open_source(url, offset=first["next_offset"], **args)
+    assert first["text"] + second["text"] == STATS_PAGE
+    facts = [dict(page, id=i, source="open_source", arguments={"url": url, "tables_only": True})
+             for i, page in enumerate((first, second), 1)]
+    _, p = frame_question(LEAD_Q)
+    assert check_leader(p["leader"], "577", facts[:1], facts[:1]).status == "open"
+    assert check_leader(p["leader"], "577", facts, facts).status == "supported"
+
+
 def test_doubled_headers_are_parsed_once_and_rows_stay_original():
     t = tables(STATS_PAGE)[0]
     assert t["header"] == ["PLAYER", "TEAM", "G", "AB", "IBB", "BB", "HR"]
