@@ -81,6 +81,35 @@ STATS_PAGE = """# Batting
 LEAD_Q = "How many at bats did the Owl with the most walks in the 1988 regular season have that same season?"
 
 
+@pytest.mark.asyncio
+async def test_focused_table_reads_keep_rows_across_offsets(monkeypatch):
+    url = "https://example.org/owls/stats/1988"
+    web(monkeypatch, {url: STATS_PAGE})
+    # Split the leading player's row inside the requested value.
+    budget = STATS_PAGE.index("577") + 1
+    args = dict(tables_only=True, focus=LEAD_Q, max_chars=budget)
+    first = await tools.open_source(url, **args)
+    second = await tools.open_source(url, offset=first["next_offset"], **args)
+    assert first["text"] + second["text"] == STATS_PAGE
+    assert second["next_offset"] is None
+    facts = [dict(page, id=i, source="open_source", arguments={"url": url, "tables_only": True})
+             for i, page in enumerate((first, second), 1)]
+    _, p = frame_question(LEAD_Q)
+    partial = check_leader(p["leader"], "577", facts[:1], facts[:1])
+    assert partial.status == "open" and "next_offset" in partial.next_step
+    assert derive(LEAD_Q, p, facts)["answer"] == "577"
+    assert check_leader(p["leader"], "577", facts, facts).status == "supported"
+
+
+def test_incomplete_table_at_end_does_not_request_nonexistent_offset():
+    _, p = frame_question(LEAD_Q)
+    page = fact(1, STATS_PAGE.split("Cy C")[0] + "Cy | 7 |", "https://example.org/owls/1988",
+                next_offset=None)
+    check = check_leader(p["leader"], "577", [page], [page])
+    assert check.status == "open" and "next_offset" not in check.next_step
+    assert check.action["tool"] == "web_search"
+
+
 def test_doubled_headers_are_parsed_once_and_rows_stay_original():
     t = tables(STATS_PAGE)[0]
     assert t["header"] == ["PLAYER", "TEAM", "G", "AB", "IBB", "BB", "HR"]

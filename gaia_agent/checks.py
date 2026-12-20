@@ -820,9 +820,15 @@ def check_leader(p, answer, cited, facts):
         return Check(condition, "open", found["fact_id"], reason=f"{found['ties']} rows tie on {found['metric_column']}",
                      next_step="find the tie rule or a more specific table")
     if found.get("incomplete"):
+        last_id = found["fact_ids"][-1]
+        if not any(f["id"] == last_id and f.get("next_offset") is not None for f in cited):
+            return Check(condition, "open", found["fact_id"],
+                         reason=f"only {found['compared']} complete rows at the end of the source",
+                         next_step="find another complete table for the same scope",
+                         action=search_action(f"{p['scope']} {p['member']} complete {p['metric']} {p['target']} table"))
         return Check(condition, "open", found["fact_id"],
                      reason=f"only {found['compared']} complete rows were read; the table goes on or rows are cut",
-                     next_step=f"read the rest of the table (next_offset of fact {found['fact_ids'][-1]})")
+                     next_step=f"read the rest of the table (next_offset of fact {last_id})")
     row = found["rows"][0]
     quote = "| " + " | ".join(row) + " |"
     a, v = number(answer), number(found["value"])
