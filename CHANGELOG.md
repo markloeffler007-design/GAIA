@@ -1,5 +1,19 @@
 # Änderungen
 
+## 2.2.2 – nach Lauf 14 (20.12.2026)
+
+Grundlage: Lauf 14 auf afa51d5 (qwen3:4b + qwen2.5vl:3b, 20 Aufgaben, 18 Freigaben, 2 leer). Nur die drei gefundenen Fehler sind korrigiert; keine Modell-, Prompt-, Kontext- oder Limitänderung, keine Aufgaben-IDs oder Referenzantworten im Code.
+
+### Behoben
+- **Videobilder** (`resources.download_video`): Der Download wählt wieder dasselbe Format wie der Bildpfad der Läufe, in denen die Videozählung funktioniert hat (`webagent.specialists.video_file`): `bestvideo[height<=720]/best[height<=720]/bestvideo/best`. Seit 2.2.0 stand `best[ext=mp4]` vorne; das ist bei YouTube meist der kombinierte 360p-Strom, auf dessen Bildern das Vision-Modell die Arten nicht mehr sicher unterscheidet. Andere Formate als mp4 werden wie bisher verlustfrei nach `<id>.mp4` umgepackt. **Eine bereits gespeicherte `<id>.mp4` wird weiterverwendet und muss einmal gelöscht werden.**
+- **Videospitze** (`core.video_answer`): Zitiert das Prüfmodell mehrere Beobachtungen mit dem Höchstwert, entscheidet eine bestätigte Spitze mit geprüften Nachbarsekunden. Bisher zählte nur die erste zitierte; war die unbestätigt, blieb die Antwort leer, obwohl spätere zitierte Spitzen bestätigt waren. Ohne bestätigte Spitze bleibt es beim Entwurf.
+- **Fenstermarken in Zitaten** (`spans.locate`): Belegfenster tragen Positionsmarken (`[@1520] …`). Kopiert das Modell eine Marke ins Zitat, wird sie wie `…` behandelt statt als Quelltext gesucht.
+- **Wiederholte Bedingung mit unauffindbarem Zitat** (`checks.validate_quotes`, `adjudicate`): Ist eine Bedingung schon durch ein im Beleg gefundenes Zitat (Code oder Modell) bewiesen, blockiert eine zusätzliche Modellangabe derselben Bedingung mit nicht auffindbarem Zitat nicht mehr. Offene oder widersprochene Angaben des Modells blockieren weiter; ohne bewiesene Bedingung blockiert auch das unauffindbare Zitat weiter.
+- **Rollenkette** (`checks.check_chain`): Ist die Antwort Teil einer bestätigten Namensform der Mittelsperson (Kurzform/Spitzname mit gleichem Nachnamen), ist sie die Person und nicht die Rolle: Widerspruch mit Arbeitsauftrag „Rolle dieser Person in der Zielserie suchen“. Bisher wurde so eine Antwort freigegeben.
+
+### Tests
+- `tests/test_run14_regressions.py` (synthetische Daten). Offline nachgespielt mit den Ereignissen von Lauf 14: Videourteil jetzt freigegeben, Ortsurteil jetzt freigegeben, Rollenkette jetzt Widerspruch.
+
 ## 2.2.1 – nach Lauf 12 (19.12.2026)
 
 Grundlage: Lauf 12 auf 3e28cc0 (qwen3:4b + qwen2.5vl:3b, 20 Aufgaben, 16 Freigaben, 4 leer, 1368 s) im Vergleich mit Lauf 11 (17 Freigaben). Gezielter Fehlerkorrektur-Stand: keine Modell-, Prompt-, Kontext- oder Limitänderung, keine Aufgaben-IDs oder Referenzantworten im Code.

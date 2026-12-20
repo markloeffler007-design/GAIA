@@ -207,7 +207,10 @@ def download_video(identifier, downloader=None, sleep=time.sleep):
                 "noplaylist": True, "quiet": True, "retries": 1, "socket_timeout": 15,
                 "compat_opts": ["no-certifi"] if os.getenv("SSL_CERT_FILE") else [],
                 "max_filesize": 150_000_000,
-                "format": "best[ext=mp4][height<=720]/bestvideo[ext=mp4][height<=720]/best[height<=720]/best",
+                # Same choice as the frame path of the runs where the count worked (webagent.specialists.video_file):
+                # the best video-only stream up to 720p. "best[ext=mp4]" picked the combined 360p stream,
+                # and its frames gave the vision model too little detail to tell species apart.
+                "format": "bestvideo[height<=720]/best[height<=720]/bestvideo/best",
                 "outtmpl": str(Path(folder) / "clip.%(ext)s"),
             }) as client:
                 info = client.extract_info(url, download=True)

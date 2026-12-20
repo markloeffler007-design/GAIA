@@ -328,6 +328,9 @@ def locate(quote, text):
 
     Returns -1 when the quote is not in the text. Each elided part must occur in order.
     """
+    # Evidence windows carry position markers ("[@1520] ..."); a model that copies one quotes
+    # the window, not the source. A marker inside a quote is a jump, like "...".
+    quote = re.sub(r"\s*\[@\d+\]\s*", " … ", quote)
     at = _locate(quote, text, False)
     if at < 0:
         # JSON tool outputs: a quote may drop or change quotes, brackets and colons.

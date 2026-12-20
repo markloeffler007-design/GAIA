@@ -732,6 +732,15 @@ def check_chain(p, answer, cited, facts):
                         if not kind:
                             unverified = unverified or (f, a + u.start, u.text, form, person)
                             continue
+                        if set(tokens(answer)) <= set(tokens(form)):
+                            # The answer is a name form of the person itself ("Bartek X" = "Bartłomiej X"),
+                            # not the role that this line names.
+                            return Check(condition, "contradicted", f["id"], a + u.start, u.text[:200],
+                                         f"'{answer}' is the {p['intermediate']} ({form} = {person}), "
+                                         "the intermediate step",
+                                         f"find the role that {person} played in {p['target']}",
+                                         action=search_action(f'"{person}" {p["target"]}',
+                                                              f"{person} {p['target']}"))
                         if source_id not in cited_ids:
                             if len({norm(x) for x, _ in people}) > 1:
                                 # Two people are linked to the role: citing one of them proves nothing.
@@ -1493,14 +1502,15 @@ def lookups(question, p, facts):
     return out
 
 
-def validate_quotes(conditions, cited, opened=(), answer="", anchors=(), repairs=None):
+def validate_quotes(conditions, cited, opened=(), answer="", anchors=(), repairs=None, unlocated=None):
     """Model claims are checked against the text that was actually opened.
 
     A quote that is not in its claimed fact is searched in the other opened facts
     (quotes.relocate). A unique, meaning-preserving place in a cited fact corrects the ID
     (logged in repairs); a place in an uncited opened fact becomes MISATTRIBUTED_QUOTE with
     the fact IDs to cite, so the whole answer is checked again with them. Contradicted or
-    open claims are never changed.
+    open claims are never changed. Claims the model called supported whose quote is found
+    nowhere are also collected in unlocated (if given).
     """
     from .quotes import CODE, relocate
 
@@ -1547,6 +1557,8 @@ def validate_quotes(conditions, cited, opened=(), answer="", anchors=(), repairs
                   else f"quote not found in fact {c.fact_id}")
         out.append(Check(c.condition, "open", c.fact_id, quote=c.quote[:200], source="model",
                          reason=reason, next_step=c.condition))
+        if unlocated is not None:
+            unlocated.append(out[-1])
     return out
 
 
@@ -1559,7 +1571,16 @@ def adjudicate(verdict, checks, frame_conditions, cited, doubt, answer="", opene
     Quotes with a wrong fact ID are corrected only by validate_quotes (exact text, same meaning).
     """
     anchors = {c.fact_id for c in checks if c.status == "supported" and c.fact_id}
-    model = validate_quotes(getattr(verdict, "conditions", []) or [], cited, opened, answer, anchors, repairs)
+    unlocated = []
+    model = validate_quotes(getattr(verdict, "conditions", []) or [], cited, opened, answer, anchors, repairs,
+                            unlocated)
+    # A condition already proven by a quote located in a cited fact (code or model) stays proven when
+    # the model repeats it with one more quote that cannot be found: that extra claim adds nothing.
+    # Contradicted or open claims of the model are never dropped.
+    proven = {norm(c.condition) for c in checks + model
+              if c.status == "supported" and c.fact_id
+              and (getattr(c, "position", None) is not None or getattr(c, "relation", ""))}
+    model = [c for c in model if not (any(c is u for u in unlocated) and norm(c.condition) in proven)]
     problems = [c for c in checks if c.status != "supported"]
     by_id = {f["id"]: f for f in primary(cited)}
 
