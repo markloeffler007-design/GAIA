@@ -1475,10 +1475,20 @@ def descriptive(title):
     return len(rest) >= 4
 
 
+def front_page(f):
+    """A site's front page (no path): it lists links to many stories, none of them is the asked paper."""
+    from urllib.parse import urlsplit
+
+    url = str(f.get("url") or (f.get("arguments") or {}).get("url", ""))
+    return not urlsplit(url).path.strip("/")
+
+
 def publication_links(facts):
     """Links of opened pages that point to a paper, best first, without duplicates."""
     out, keys = [], set()
     for f in primary(facts):
+        if front_page(f):
+            continue
         for link in f.get("links") or []:
             url, title = link.get("url", ""), link.get("title", "")
             if not PUBLICATION.search(url) and len(title.split()) < 6:

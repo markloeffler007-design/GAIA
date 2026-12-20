@@ -337,3 +337,16 @@ async def test_adaptive_votes_keep_the_result_with_fewer_calls(monkeypatch, tmp_
     assert adaptive_calls < control_calls
     # Frames that could raise the maximum still get every pass.
     assert adaptive["frames"][adaptive["counts"].index(3)] == peak
+
+
+def test_front_page_links_are_not_followed_as_the_paper():
+    """A site's front page lists other stories; following its links led to unrelated papers."""
+    from gaia_agent.checks import lookups
+
+    _, p = frame_question(AWARD_Q)
+    front = dict(id=1, source="open_source", url="https://skynotes.example/", text="Sky Notes. Latest stories.",
+                 links=[{"url": "https://skynotes.example/articles/other-story", "title": "Other story"},
+                        {"url": "https://arxiv.org/abs/2601.00001", "title": "Unrelated preprint"}])
+    assert not [o for o in lookups(AWARD_Q, p, [front]) if o["tool"] == "open_source"]
+    article = dict(front, url=ARTICLE, links=[{"url": DOI, "title": TITLE}])
+    assert [o["arguments"]["url"] for o in lookups(AWARD_Q, p, [article])] == [DOI]
