@@ -55,16 +55,18 @@ async def test_shared_deadline_preserves_hits(monkeypatch):
         return [{"url": "https://example.org", "excerpt": "Example"}]
 
     async def slow(*args):
-        await asyncio.sleep(5)
+        await asyncio.sleep(30)
 
     def providers(http, q):
         yield "first", hits()
 
     monkeypatch.setattr(server, "_cache", {})
-    monkeypatch.setattr(server, "SEARCH_SECONDS", 0.15)
+    # The deadline also covers creating the HTTP client (TLS setup), which can take
+    # several hundred milliseconds on Windows; only the enrichment may run into it.
+    monkeypatch.setattr(server, "SEARCH_SECONDS", 2.0)
     monkeypatch.setattr(server, "providers", providers)
     monkeypatch.setattr(server, "enrich", slow)
-    result = await asyncio.wait_for(server.web_search("Example"), 2)
+    result = await asyncio.wait_for(server.web_search("Example"), 10)
     assert result["errors"]["Search"] == "Timeout"
     assert result["hits"] == await hits()
 
